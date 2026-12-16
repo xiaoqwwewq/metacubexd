@@ -1,12 +1,16 @@
+import type { NodePerformanceData } from '~/stores/nodeRecommendation'
 import { describe, expect, it } from 'vitest'
 import {
+  BUILTIN_PROXY_NAMES,
   calculateLatencyScore,
   calculateNodeScore,
   calculateStabilityScore,
   calculateSuccessRateScore,
+  findRecommendedNode,
   formatTimeSince,
   getScoreBgClass,
   getScoreColorClass,
+  isBuiltinProxyName,
   SCORE_THRESHOLDS,
 } from '../nodeScoring'
 
@@ -208,6 +212,82 @@ describe('nodeScoring', () => {
     it('clamps future timestamps to 0s instead of showing negatives', () => {
       const now = Date.now()
       expect(formatTimeSince(now + 120000)).toBe('0s ago')
+    })
+  })
+
+  describe('findRecommendedNode', () => {
+    const perf = (
+      nodeName: string,
+      latencies: (number | null)[],
+    ): NodePerformanceData => ({
+      nodeName,
+      history: latencies.map((latency, index) => ({
+        timestamp: index,
+        latency,
+        success: latency !== null && latency > 0,
+      })),
+      lastTestTime: latencies.length,
+      score: null,
+    })
+
+    const performanceData = new Map<string, NodePerformanceData>([
+      ['DIRECT', perf('DIRECT', [1, 1, 1])],
+      ['REJECT', perf('REJECT', [1, 1, 1])],
+      ['COMPATIBLE', perf('COMPATIBLE', [1, 1, 1])],
+      ['GLOBAL', perf('GLOBAL', [1, 1, 1])],
+      ['fast-node', perf('fast-node', [60, 62, 61])],
+      ['slow-node', perf('slow-node', [900, 950, 920])],
+    ])
+
+    it('flags built-in scheduling targets', () => {
+      expect([...BUILTIN_PROXY_NAMES].sort()).toEqual([
+        'COMPATIBLE',
+        'DIRECT',
+        'GLOBAL',
+        'PASS',
+        'REJECT',
+        'REJECT-DROP',
+      ])
+      expect(isBuiltinProxyName('DIRECT')).toBe(true)
+      expect(isBuiltinProxyName('GLOBAL')).toBe(true)
+      expect(isBuiltinProxyName('fast-node')).toBe(false)
+    })
+
+    it('never recommends DIRECT even when it has the best score', () => {
+      const recommended = findRecommendedNode(
+        ['DIRECT', 'fast-node', 'slow-node'],
+        performanceData,
+        [],
+      )
+      expect(recommended).toBe('fast-node')
+    })
+
+    it('never recommends any built-in target as a candidate', () => {
+      expect(findRecommendedNode(['DIRECT'], performanceData, [])).toBeNull()
+      expect(
+        findRecommendedNode(
+          ['REJECT', 'COMPATIBLE', 'GLOBAL'],
+          performanceData,
+          [],
+        ),
+      ).toBeNull()
+    })
+
+    it('returns null when no candidate has performance history', () => {
+      expect(
+        findRecommendedNode(['untested-node'], performanceData, []),
+      ).toBeNull()
+    })
+
+    it('honours the exclusion list and the strict-best comparison', () => {
+      expect(
+        findRecommendedNode(['fast-node', 'slow-node'], performanceData, [
+          'fast-node',
+        ]),
+      ).toBe('slow-node')
+      expect(
+        findRecommendedNode(['fast-node', 'slow-node'], performanceData, []),
+      ).toBe('fast-node')
     })
   })
 
