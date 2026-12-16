@@ -253,11 +253,12 @@ class EngineMetricsTest(unittest.TestCase):
             req = urllib.request.Request(
                 "http://127.0.0.1:%d/api/metrics/groups" % port, data=b"{}", method="POST"
             )
+            # POST only exists on the control endpoints; metric paths reject it.
             try:
                 urllib.request.urlopen(req, timeout=5)
                 self.fail("POST must be rejected")
             except urllib.error.HTTPError as exc:
-                self.assertEqual(exc.code, 405)
+                self.assertEqual(exc.code, 404)
         finally:
             server.stop()
 

@@ -47,6 +47,26 @@ class MihomoClient:
     def connections(self) -> Dict[str, Any]:
         return self._get("/connections")
 
+    def put_proxy(self, group: str, name: str) -> None:
+        """Select ``name`` inside ``group`` (mihomo PUT /proxies/{group}).
+
+        This is the only mutating call the engine ever makes. It changes runtime
+        state only; mihomo's config.yaml is never rewritten.
+        """
+        body = json.dumps({"name": name}).encode("utf-8")
+        url = self.base + "/proxies/" + url_quote(group)
+        req = urllib.request.Request(url, data=body, method="PUT")
+        req.add_header("Content-Type", "application/json")
+        if self.secret:
+            req.add_header("Authorization", "Bearer " + self.secret)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                resp.read()
+        except urllib.error.HTTPError as exc:  # pragma: no cover
+            raise MihomoError("HTTP %s selecting %s in %s" % (exc.code, name, group)) from exc
+        except Exception as exc:  # pragma: no cover
+            raise MihomoError("select failed for %s in %s: %s" % (name, group, exc)) from exc
+
 
 def url_quote(name: str) -> str:
     return urllib.parse.quote(name, safe="")

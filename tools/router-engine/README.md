@@ -1,13 +1,16 @@
-# Router-side smart-switch engine (M2 — read-only)
+# Router-side smart-switch engine (M2 + M3)
 
 Runs on the router (openwrt-style procd, Python 3.9+, **stdlib only**) next to
 mihomo. It reads mihomo's external controller (loopback), computes node / group /
 provider metrics from the kernel's own latency history, accounts traffic from
-`/connections`, stores everything in SQLite and serves a read-only HTTP API on
+`/connections`, stores everything in SQLite and serves an HTTP API on
 `127.0.0.1:9095`.
 
-**M2 is read-only**: no rule evaluation, no `/proxies` PUT, no config edits. It is
-the data layer the M3 rule engine and the dashboard's "智能切换" page will use.
+**M2** is the read-only data layer (metrics, traffic, diagnostics).
+**M3** adds the decision layer: rules + candidate pools, dry-run / real switching
+(`PUT /proxies/{group}` only), switch log, cooldown / dwell / hysteresis, manual
+freeze, pause/resume and rule editing via the API. **Dry-run is the default** —
+nothing is written to mihomo until you explicitly turn it off.
 
 ## What it touches
 
@@ -87,6 +90,76 @@ Defaults are in `config.example.json` / `smartswitch/config.py`. Notable keys:
 - **Traffic**: `chains[0]` is the outbound node, `chains[1:]` every traversed group. Deltas are accumulated per minute in memory (last 180 min for charts) and flushed as hourly rows to SQLite; a gap between summed connection deltas and the controller's global `downloadTotal/uploadTotal` is kept as `unattributed` instead of being silently dropped.
 - **Provider refresh**: nodes are keyed by `provider + name` (L1). Added/removed sets are diffed every poll and logged; unchanged nodes keep their history because metrics are computed per node from `history[]` and traffic buckets are keyed the same way. (L2 fingerprint inheritance for renamed nodes is a planned P1.)
 
+## Rules (M3)
+
+`rules.json` (in the data dir) holds a list of rules. Defaults are created on
+first start: one rule `top-exit` controlling only `🚀 节点选择`, with the pool
+`🔄 所有自动`, `🔄 机场高级节点自动`, `auto-openai-jc`, `auto-openai-cf` (dry-run
+on, pool gates minScore 70/65, minAvailable 3/2, cooldown 1800 s, dwell 3600 s,
+hysteresis 8, manual freeze 6 h, fallback `config-order`).
+
+```jsonc
+{
+  "id": "top-exit",
+  "name": "总出口选自动组",
+  "enabled": true,
+  "priority": 10,
+  "scope": {
+    "groups": ["🚀 节点选择"],
+    "types": ["Selector"],
+    "mode": "switchable",
+  },
+  "pool": [
+    {
+      "member": "🔄 所有自动",
+      "weight": 100,
+      "minScore": 70,
+      "minAvailable": 3,
+      "maxTrafficDay": 0,
+      "maxTrafficMonth": 0,
+      "timeWindows": ["22:00-08:00"],
+    },
+  ],
+  "hardGates": [{ "metric": "trafficToday", "op": "<=", "value": 26843545600 }],
+  "when": {
+    "op": "AND",
+    "children": [{ "metric": "qualifiedCount", "op": ">=", "value": 2 }],
+  },
+  "action": { "type": "bestOfGroup", "cascade": false },
+  "cooldownSec": 1800,
+  "minDwellSec": 3600,
+  "hysteresis": 8,
+  "manualFreezeHours": 6,
+  "fallback": "config-order",
+}
+```
+
+Safe-rails implemented in `smartswitch/switcher.py`:
+
+- only groups listed in `scope.groups` are ever written; built-ins
+  (`DIRECT/REJECT/REJECT-DROP/PASS/COMPATIBLE`), `GLOBAL`, `follow` groups and
+  empty / builtin-only groups can never be selected;
+- candidate pool members must already exist in the controlled group's `members`
+  (the API rejects the save with a "需先在 config.yaml …" error otherwise);
+- per-member gates: `minScore`, `minAvailable`, daily/monthly traffic caps, time windows
+  (with midnight wrap); rule-level `hardGates` evaluated on the same metrics;
+- `when` AND/OR tree evaluated on the controlled group's own metrics
+  (`bestScore`, `availableCount`, `qualifiedCount`, `trafficToday`, `connectionCount`);
+- ordering: pass gates → score desc → weight desc → traffic asc → name;
+- hysteresis (must beat current by ≥ N), cooldown and min dwell (persisted via `switch_log`),
+  manual freeze (set when a selection change is observed that the engine did not make);
+- `fallback: "config-order"`: if no pool candidate passes, walk the controlled group's
+  `members` in config order (skipping builtins/follow/empty, requiring available ≥ 1 and
+  score ≥ 50); `"none"` disables the fallback;
+- `dry_run: true` (default) logs `would-switch` and never calls `PUT`;
+- `paused` stops all execution (emergency stop) while collection continues;
+- every decision — including `skipped` / `no-candidate` — is written to `switch_log`
+  with reasons (metric / op / value / actual / ok), candidate top-5 and flags.
+
+`POST /api/switch` performs a manual switch using the same client (no dry-run gate),
+logged with `trigger=manual`; the engine treats it as its own switch, so it does not
+start a manual-freeze.
+
 ## Layout
 
 ```
@@ -100,8 +173,11 @@ tools/router-engine/
 │   ├── traffic.py             /connections delta accounting
 │   ├── store.py               SQLite schema + queries
 │   ├── diagnostics.py         report-only config diagnostics
+│   ├── rules.py               rule model, validation, persistence + backups
+│   ├── switcher.py            evaluation, safety rails, execution, switch log
 │   └── api.py                 HTTP API + EngineState
-├── tests/test_engine.py       local unittest suite (no router needed)
+├── tests/test_engine.py       local unittest suite (metrics/traffic/API)
+├── tests/test_switcher.py     local unittest suite (rules/decision/switch)
 ├── install.sh / uninstall.sh  additive install / clean removal
 ├── metacubexd-switch.init     procd service (not enabled by installer)
 └── config.example.json
@@ -113,13 +189,18 @@ tools/router-engine/
 python3 tools/router-engine/tests/test_engine.py
 ```
 
-Covers scoring parity with `packages/ui/utils/nodeScoring.ts`, group recursion and
-follow detection, diagnostics, traffic attribution + SQLite flush, provider change
-detection, and the API (200 on GET, 405 on POST).
+`tests/test_engine.py` covers scoring parity with `packages/ui/utils/nodeScoring.ts`,
+group recursion and follow detection, diagnostics, traffic attribution + SQLite
+flush, provider change detection, and the read-only API.
+
+`tests/test_switcher.py` covers dry-run (no PUT), real switch + cooldown, hysteresis,
+min score / availability gates, time windows, manual freeze + manual-selection
+detection, fallback in config order, pause, manual switch, rule validation and
+persistence with backups.
 
 ## Roadmap
 
 - **M2 (this)** — data layer: collection, traffic accounting, SQLite, read-only API, diagnostics.
-- **M3** — rule/candidate-pool engine, dry-run decisions, switch log, `PUT /proxies/{group}` with cooldown/dwell/hysteresis, manual freeze, diagnostics-driven gates.
+- **M3 (done, this branch)** — rule/candidate-pool engine, dry-run decisions, switch log, `PUT /proxies/{group}` with cooldown/dwell/hysteresis, manual freeze.
 - **M4** — dashboard page + charts (C1–C12).
 - **M5** — deploy: 9095 first, dry-run 24 h, then cover `/cus/mihomo/ui`.

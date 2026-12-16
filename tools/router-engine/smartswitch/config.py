@@ -17,6 +17,7 @@ DEFAULTS: Dict[str, Any] = {
     "secret": "",
     # Poll cadence (seconds).
     "poll_seconds": 30,
+    "decision_seconds": 60,
     "connections_seconds": 2,
     "connections_seconds_busy": 5,
     "connections_busy_threshold": 100,

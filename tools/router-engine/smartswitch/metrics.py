@@ -226,6 +226,7 @@ class Collector:
                     "fixed": group["fixed"],
                     "hidden": group["hidden"],
                     "memberCount": len(group["members"]),
+                    "members": group["members"],
                     "nestedCount": len(nested),
                     "leafCount": len(real),
                     "bestLeaf": best["name"] if best else "",

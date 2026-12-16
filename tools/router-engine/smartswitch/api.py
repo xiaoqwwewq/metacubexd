@@ -1,7 +1,10 @@
-"""Read-only HTTP API for the router engine (stdlib http.server).
+"""HTTP API for the router engine (stdlib http.server).
 
-M2 exposes metrics/diagnostics/traffic only. Rule editing and switching land in
-M3; POST requests are rejected with 405 so nothing can mutate state yet.
+Read endpoints expose metrics/logs/rules; control endpoints are limited to:
+  PUT  rules                (validated against the live group structure)
+  POST /api/switch          (manual switch, always logged)
+  POST /api/dryrun          (toggle dry-run)
+  POST /api/pause|resume    (emergency stop)
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional
 
 from .config import public_config
 
@@ -32,10 +35,12 @@ class EngineState:
             "diagnostics": [],
         }
         self.traffic: Dict[str, Any] = {}
+        self.decisions: list = []
+        self.last_decision_at = 0.0
         self.last_error = ""
         self.last_poll_at = 0.0
         self.last_traffic_at = 0.0
-        self.version = "0.1.0"
+        self.version = "0.2.0"
         self.store: Any = None
 
     def update(self, **kwargs: Any) -> None:
@@ -50,20 +55,26 @@ class EngineState:
                 "lastError": self.last_error,
                 "lastPollAt": self.last_poll_at,
                 "lastTrafficAt": self.last_traffic_at,
+                "decisions": list(self.decisions),
+                "lastDecisionAt": self.last_decision_at,
             }
 
 
-def make_handler(state: EngineState, cfg: Dict[str, Any]) -> Callable[..., BaseHTTPRequestHandler]:
+def make_handler(
+    state: EngineState,
+    cfg: Dict[str, Any],
+    switcher: Any = None,
+    persist_state: Optional[Callable[[], None]] = None,
+) -> Callable[..., BaseHTTPRequestHandler]:
     token = str(cfg.get("token") or "")
     allow_origin = "*" if cfg.get("lan") else ""
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "smartswitch/0.1"
+        server_version = "smartswitch/0.2"
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # keep journald quiet
+        def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        # -- helpers ---------------------------------------------------
         def _send(self, payload: Any, status: int = 200) -> None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
@@ -84,7 +95,17 @@ def make_handler(state: EngineState, cfg: Dict[str, Any]) -> Callable[..., BaseH
             header = self.headers.get("X-Engine-Token") or query.get("token") or ""
             return header == token
 
-        # -- routes ----------------------------------------------------
+        def _json_body(self) -> Any:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if length else b""
+            if not raw:
+                return {}
+            return json.loads(raw.decode("utf-8", "replace"))
+
+        # -- GET --------------------------------------------------------
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
@@ -103,16 +124,24 @@ def make_handler(state: EngineState, cfg: Dict[str, Any]) -> Callable[..., BaseH
                             "uptime": int(time.time() - state.started_at),
                             "lastPollAt": snapshot["lastPollAt"],
                             "lastTrafficAt": snapshot["lastTrafficAt"],
+                            "lastDecisionAt": snapshot["lastDecisionAt"],
                             "lastError": snapshot["lastError"],
                             "dryRun": bool(cfg.get("dry_run", True)),
                             "paused": bool(cfg.get("paused")),
                             "lan": bool(cfg.get("lan")),
-                            "mode": "read-only (M2)",
+                            "rules": len(getattr(switcher, "rules", []) or []),
+                            "mode": "control (M3)",
                         }
                     )
                     return
                 if path == "/api/config":
                     self._send(public_config(cfg))
+                    return
+                if path == "/api/rules":
+                    self._send({"rules": getattr(switcher, "rules", [])})
+                    return
+                if path == "/api/decisions":
+                    self._send({"ts": snapshot["lastDecisionAt"], "decisions": snapshot["decisions"]})
                     return
                 if path == "/api/metrics/nodes":
                     nodes = snap.get("nodes", [])
@@ -155,24 +184,113 @@ def make_handler(state: EngineState, cfg: Dict[str, Any]) -> Callable[..., BaseH
                         }
                     )
                     return
+                if path == "/api/logs":
+                    dry = query.get("dryRun")
+                    dry_flag = None if dry in (None, "", "all") else dry in ("1", "true", "yes")
+                    now = int(time.time())
+                    since = int(query.get("since") or 0)
+                    if not since and query.get("granularity"):
+                        span = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}.get(
+                            query.get("granularity"), 0
+                        )
+                        since = now - span
+                    logs = state.store.switch_logs(
+                        limit=int(query.get("limit") or 100),
+                        group=query.get("group") or "",
+                        dry_run=dry_flag,
+                        since=since,
+                    )
+                    counts = state.store.switch_counts(now - 86400)
+                    self._send({"logs": logs, "todayCounts": counts})
+                    return
                 self._send({"error": "not found", "path": path}, 404)
-            except Exception as exc:  # pragma: no cover - defensive
+            except Exception as exc:  # pragma: no cover
                 self._send({"error": str(exc)}, 500)
 
+        # -- POST / PUT -------------------------------------------------
         def do_POST(self) -> None:  # noqa: N802
-            self._send(
-                {
-                    "error": "read-only",
-                    "detail": "M2 engine only collects metrics; rule editing and switching arrive with M3",
-                },
-                405,
-            )
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            if not self._authorized(query):
+                self._send({"error": "unauthorized"}, 401)
+                return
+            try:
+                body = self._json_body()
+            except ValueError:
+                self._send({"error": "invalid json"}, 400)
+                return
+            try:
+                if path == "/api/dryrun":
+                    cfg["dry_run"] = bool(body.get("enabled", True))
+                    if persist_state:
+                        persist_state()
+                    self._send({"dryRun": cfg["dry_run"]})
+                    return
+                if path == "/api/pause":
+                    cfg["paused"] = True
+                    if persist_state:
+                        persist_state()
+                    self._send({"paused": True})
+                    return
+                if path == "/api/resume":
+                    cfg["paused"] = False
+                    if persist_state:
+                        persist_state()
+                    self._send({"paused": False})
+                    return
+                if path == "/api/rules/validate":
+                    from . import rules as rules_mod
+
+                    groups = {g["name"]: g for g in state.read()["snapshot"].get("groups", [])}
+                    normalized = [
+                        rules_mod.normalize_rule(r, i) for i, r in enumerate(body.get("rules", body if isinstance(body, list) else []))
+                    ]
+                    errors = rules_mod.validate_rules(normalized, groups)
+                    self._send({"ok": not errors, "errors": errors})
+                    return
+                if path == "/api/rules":
+                    if switcher is None:
+                        self._send({"error": "switcher unavailable"}, 503)
+                        return
+                    rules = body.get("rules") if isinstance(body, dict) else body
+                    groups = {g["name"]: g for g in state.read()["snapshot"].get("groups", [])}
+                    errors = switcher.save(rules if isinstance(rules, list) else [], groups)
+                    if errors:
+                        self._send({"ok": False, "errors": errors}, 400)
+                    else:
+                        self._send({"ok": True, "rules": switcher.rules})
+                    return
+                if path == "/api/switch":
+                    if switcher is None:
+                        self._send({"error": "switcher unavailable"}, 503)
+                        return
+                    group = str(body.get("group") or "")
+                    node = str(body.get("node") or "")
+                    snap = state.read()["snapshot"]
+                    groups = {g["name"]: g for g in snap.get("groups", [])}
+                    if group not in groups:
+                        self._send({"error": "unknown group"}, 400)
+                        return
+                    if node not in (groups[group].get("members") or []):
+                        self._send({"error": "node is not a member of that group"}, 400)
+                        return
+                    decision = switcher.manual_switch(group, node, groups)
+                    self._send({"ok": True, "decision": decision})
+                    return
+                self._send({"error": "not found", "path": path}, 404)
+            except Exception as exc:  # pragma: no cover
+                self._send({"error": str(exc)}, 500)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self.do_POST()
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
             if allow_origin:
                 self.send_header("Access-Control-Allow-Origin", allow_origin)
                 self.send_header("Access-Control-Allow-Headers", "X-Engine-Token, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
             self.end_headers()
 
     return Handler
@@ -210,12 +328,12 @@ def _traffic(state: EngineState, query: Dict[str, str]) -> Dict[str, Any]:
 
 
 class EngineServer:
-    def __init__(self, state: EngineState, cfg: Dict[str, Any]):
+    def __init__(self, state: EngineState, cfg: Dict[str, Any], switcher: Any = None, persist_state: Optional[Callable[[], None]] = None):
         self.cfg = cfg
         self.state = state
         host = str(cfg.get("listen_host") or "127.0.0.1")
         port = int(cfg.get("listen_port") or 9095)
-        self.httpd = ThreadingHTTPServer((host, port), make_handler(state, cfg))
+        self.httpd = ThreadingHTTPServer((host, port), make_handler(state, cfg, switcher, persist_state))
         self.httpd.daemon_threads = True
         self.thread: Optional[threading.Thread] = None
 

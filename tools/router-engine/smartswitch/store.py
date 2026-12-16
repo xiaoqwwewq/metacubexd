@@ -6,6 +6,7 @@ file (plus its own log), never mihomo's config or the router's system config.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -63,6 +64,22 @@ CREATE TABLE IF NOT EXISTS provider_change_log (
   renamed INTEGER NOT NULL,
   note TEXT
 );
+CREATE TABLE IF NOT EXISTS switch_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  trigger TEXT NOT NULL,
+  rule_id TEXT,
+  rule_name TEXT,
+  group_name TEXT NOT NULL,
+  from_node TEXT,
+  to_node TEXT,
+  cascade INTEGER NOT NULL DEFAULT 0,
+  dry_run INTEGER NOT NULL DEFAULT 0,
+  result TEXT NOT NULL,
+  reasons_json TEXT,
+  candidates_json TEXT,
+  traffic_json TEXT
+);
 CREATE TABLE IF NOT EXISTS engine_event (
   ts INTEGER NOT NULL,
   level TEXT NOT NULL,
@@ -70,6 +87,7 @@ CREATE TABLE IF NOT EXISTS engine_event (
 );
 CREATE INDEX IF NOT EXISTS idx_node_metrics_name ON node_metrics (name, ts);
 CREATE INDEX IF NOT EXISTS idx_traffic_hour_time ON traffic_hour (ts_hour);
+CREATE INDEX IF NOT EXISTS idx_switch_log_group ON switch_log (group_name, ts);
 """
 
 
@@ -172,6 +190,82 @@ class Store:
                 [(ts_hour, kind, provider, name, up, down) for kind, provider, name, up, down in rows],
             )
             self._conn.commit()
+
+    def log_switch(
+        self,
+        trigger: str,
+        group: str,
+        from_node: str,
+        to_node: str,
+        result: str,
+        rule_id: str = "",
+        rule_name: str = "",
+        cascade: bool = False,
+        dry_run: bool = False,
+        reasons: Any = None,
+        candidates: Any = None,
+        traffic: Any = None,
+    ) -> None:
+        self._exec(
+            "INSERT INTO switch_log(ts, trigger, rule_id, rule_name, group_name, from_node,"
+            " to_node, cascade, dry_run, result, reasons_json, candidates_json, traffic_json)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                int(time.time()),
+                trigger,
+                rule_id,
+                rule_name,
+                group,
+                from_node,
+                to_node,
+                1 if cascade else 0,
+                1 if dry_run else 0,
+                result,
+                json.dumps(reasons or [], ensure_ascii=False),
+                json.dumps(candidates or [], ensure_ascii=False),
+                json.dumps(traffic or {}, ensure_ascii=False),
+            ),
+        )
+
+    def switch_logs(
+        self,
+        limit: int = 100,
+        group: str = "",
+        dry_run: Optional[bool] = None,
+        since: int = 0,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM switch_log WHERE ts >= ?"
+        params: List[Any] = [since]
+        if group:
+            sql += " AND group_name = ?"
+            params.append(group)
+        if dry_run is not None:
+            sql += " AND dry_run = ?"
+            params.append(1 if dry_run else 0)
+        sql += " ORDER BY ts DESC LIMIT ?"
+        params.append(limit)
+        rows = self._query(sql, tuple(params))
+        for row in rows:
+            for key in ("reasons_json", "candidates_json", "traffic_json"):
+                try:
+                    row[key.replace("_json", "")] = json.loads(row.pop(key) or "[]")
+                except ValueError:
+                    row[key.replace("_json", "")] = []
+        return rows
+
+    def last_switch_ts(self, group: str, include_dry_run: bool = False) -> int:
+        sql = "SELECT MAX(ts) AS ts FROM switch_log WHERE group_name = ? AND result IN ('switched'"
+        if include_dry_run:
+            sql += ",'would-switch'"
+        sql += ")"
+        rows = self._query(sql, (group,))
+        return int(rows[0]["ts"] or 0) if rows else 0
+
+    def switch_counts(self, since: int = 0) -> Dict[str, int]:
+        rows = self._query(
+            "SELECT result, COUNT(*) AS n FROM switch_log WHERE ts >= ? GROUP BY result", (since,)
+        )
+        return {row["result"]: row["n"] for row in rows}
 
     def log_provider_change(
         self, provider: str, added: int, removed: int, renamed: int, note: str = ""

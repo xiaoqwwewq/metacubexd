@@ -12,6 +12,7 @@ never touches files outside its own data directory.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -30,6 +31,7 @@ from smartswitch.diagnostics import diagnose  # noqa: E402
 from smartswitch.metrics import Collector  # noqa: E402
 from smartswitch.mihomo import MihomoClient, MihomoError  # noqa: E402
 from smartswitch.store import Store  # noqa: E402
+from smartswitch.switcher import Switcher  # noqa: E402
 from smartswitch.traffic import TrafficTracker  # noqa: E402
 
 log = logging.getLogger("smartswitch")
@@ -58,10 +60,41 @@ class Engine:
         self.state.store = self.store
         self.collector = Collector(cfg, self.store)
         self.traffic = TrafficTracker(cfg, self.store)
+        self.rules_path = os.path.join(cfg["data_dir"], "rules.json")
+        self.switcher = Switcher(cfg, self.store, self.client, self.rules_path)
         self.stop_event = threading.Event()
         self.last_snapshot_write = 0.0
         self.last_cleanup = 0.0
+        self.last_decision = 0.0
         self.server: Optional[EngineServer] = None
+        self._load_control_state()
+
+    # -- control state (dry-run / pause survive restarts) -------------------
+    def _control_state_path(self) -> str:
+        return os.path.join(self.cfg["data_dir"], "state.json")
+
+    def _load_control_state(self) -> None:
+        path = self._control_state_path()
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+                for key in ("dry_run", "paused"):
+                    if key in state:
+                        self.cfg[key] = bool(state[key])
+            except (ValueError, OSError):
+                log.warning("could not read %s, keeping defaults", path)
+
+    def _persist_control_state(self) -> None:
+        path = self._control_state_path()
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"dry_run": bool(self.cfg.get("dry_run", True)), "paused": bool(self.cfg.get("paused"))},
+                    fh,
+                )
+        except OSError:
+            log.warning("could not write %s", path)
 
     # -- one metrics poll -------------------------------------------------
     def poll_metrics(self) -> bool:
@@ -121,6 +154,15 @@ class Engine:
         self.state.last_poll_at = now
         issues = diagnose(snapshot, changes, controller_ok=True)
         self.state.update(diagnostics=issues, **snapshot)
+        self.switcher.observe(snapshot)
+        now_ts = time.time()
+        if now_ts - self.last_decision >= float(self.cfg.get("decision_seconds", 60)):
+            decisions = self.switcher.evaluate(snapshot, trigger="tick")
+            self.switcher.apply(decisions, paused=bool(self.cfg.get("paused")))
+            self.last_decision = now_ts
+            with self.state.lock:
+                self.state.decisions = decisions
+            self.state.last_decision_at = now_ts
 
         if now - self.last_snapshot_write >= float(self.cfg.get("snapshot_seconds", 900)):
             try:
@@ -202,7 +244,7 @@ class Engine:
         self.poll_traffic()
         threading.Thread(target=self._metrics_loop, name="metrics", daemon=True).start()
         threading.Thread(target=self._traffic_loop, name="traffic", daemon=True).start()
-        self.server = EngineServer(self.state, self.cfg)
+        self.server = EngineServer(self.state, self.cfg, self.switcher, self._persist_control_state)
         self.server.start()
         log.info(
             "engine started: api http://%s:%s, controller %s, dry_run=%s",
@@ -221,7 +263,7 @@ class Engine:
         self.poll_metrics()
         self.poll_traffic()
         print(
-            __import__("json").dumps(
+            json.dumps(
                 {
                     "nodes": len(self.state.snapshot["nodes"]),
                     "groups": len(self.state.snapshot["groups"]),
@@ -245,7 +287,7 @@ def main(argv: Optional[list] = None) -> int:
     _setup_logging(cfg["data_dir"])
 
     if args.check:
-        print(__import__("json").dumps(public_config(cfg), ensure_ascii=False, indent=2))
+        print(json.dumps(public_config(cfg), ensure_ascii=False, indent=2))
         return 0
 
     engine = Engine(cfg)
