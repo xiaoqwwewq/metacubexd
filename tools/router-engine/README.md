@@ -51,20 +51,20 @@ sh uninstall.sh
 
 Defaults are in `config.example.json` / `smartswitch/config.py`. Notable keys:
 
-| key                           | default                 | meaning                                                          |
-| ----------------------------- | ----------------------- | ---------------------------------------------------------------- |
-| `controller`                  | `http://127.0.0.1:9090` | mihomo external controller                                       |
-| `secret`                      | `""`                    | controller secret if you set one (never returned by the API)     |
-| `poll_seconds`                | `30`                    | `/providers/proxies` + `/proxies` cadence                        |
-| `connections_seconds`         | `2`                     | `/connections` cadence (auto-slows to 5 s above 100 connections) |
-| `window_minutes`              | `30`                    | only kernel latency samples newer than this count                |
-| `weights`                     | 50/30/20                | latency / stability / success-rate weights (same as UI)          |
-| `min_samples`                 | `2`                     | successful samples needed before a node is rankable              |
-| `qualified_score`             | `70`                    | node score needed for "qualified"                                |
-| `snapshot_seconds`            | `900`                   | how often node/group snapshots are written to SQLite             |
-| `traffic_flush_seconds`       | `3600`                  | minute buckets stay in memory, hourly rows are flushed           |
-| `listen_host` / `listen_port` | `127.0.0.1` / `9095`    | API bind                                                         |
-| `lan` / `token`               | `false` / `""`          | expose to LAN + optional `X-Engine-Token`                        |
+| key                           | default                 | meaning                                                                                                                                                                     |
+| ----------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `controller`                  | `http://127.0.0.1:9090` | mihomo external controller                                                                                                                                                  |
+| `secret`                      | `""`                    | controller secret if you set one (never returned by the API)                                                                                                                |
+| `poll_seconds`                | `30`                    | `/providers/proxies` + `/proxies` cadence                                                                                                                                   |
+| `connections_seconds`         | `2`                     | `/connections` cadence (auto-slows to 5 s above 100 connections)                                                                                                            |
+| `window_minutes`              | `30`                    | only kernel latency samples newer than this count                                                                                                                           |
+| `weights`                     | 50/30/20                | latency / stability / success-rate weights (same as UI)                                                                                                                     |
+| `min_samples`                 | `2`                     | successful samples needed before a node is rankable                                                                                                                         |
+| `qualified_score`             | `70`                    | node score needed for "qualified"                                                                                                                                           |
+| `snapshot_seconds`            | `900`                   | how often node/group snapshots are written to SQLite                                                                                                                        |
+| `traffic_flush_seconds`       | `3600`                  | minute buckets stay in memory, hourly rows are flushed                                                                                                                      |
+| `listen_host` / `listen_port` | `127.0.0.1` / `9095`    | API bind                                                                                                                                                                    |
+| `lan` / `token`               | `false` / `""`          | `lan: true` binds `0.0.0.0` and sends CORS headers so the panel can read the engine from another device; `token` then guards it via `X-Engine-Token` (strongly recommended) |
 
 ## API (GET only in M2; POST returns 405)
 
