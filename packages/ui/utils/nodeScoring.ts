@@ -149,8 +149,32 @@ export function formatTimeSince(timestamp: number): string {
 }
 
 /**
+ * Names mihomo exposes as scheduling builtins instead of real upstream nodes.
+ * They must never win a recommendation:
+ * - `DIRECT` is probed kernel-locally, so its latency is near zero and it would
+ *   otherwise outrank every real node (a `select` group such as `🎬 MediaVideo`
+ *   whose members are sub-groups + DIRECT would jump to DIRECT).
+ * - `REJECT`/`REJECT-DROP`/`PASS`/`COMPATIBLE` are not usable outbounds.
+ * - `GLOBAL` is the built-in catch-all group, not a node.
+ */
+export const BUILTIN_PROXY_NAMES: ReadonlySet<string> = new Set([
+  'DIRECT',
+  'REJECT',
+  'REJECT-DROP',
+  'PASS',
+  'COMPATIBLE',
+  'GLOBAL',
+])
+
+export function isBuiltinProxyName(nodeName: string): boolean {
+  return BUILTIN_PROXY_NAMES.has(nodeName)
+}
+
+/**
  * Find recommended node from a list of nodes
- * Returns the node with highest score that is not excluded
+ * Returns the node with highest score that is not excluded.
+ * Built-in scheduling targets (DIRECT, REJECT, GLOBAL, …) are always skipped —
+ * see BUILTIN_PROXY_NAMES.
  */
 export function findRecommendedNode(
   nodeNames: string[],
@@ -162,6 +186,7 @@ export function findRecommendedNode(
   let bestScore = -1
 
   for (const nodeName of nodeNames) {
+    if (isBuiltinProxyName(nodeName)) continue
     if (excludedNodes.includes(nodeName)) continue
 
     const data = performanceData.get(nodeName)
