@@ -10,6 +10,7 @@ import {
   IconRuler,
   IconServerCog,
   IconSettings,
+  IconWand,
   IconX,
 } from '@tabler/icons-vue'
 import { MOBILE_NAV_RESELECT_EVENT, ROUTES } from '~/constants'
@@ -34,6 +35,7 @@ const secondaryItems = computed(() => {
   const items = [
     { href: '/traffic', name: t('dataUsage'), icon: IconChartAreaLine },
     { href: '/logs', name: t('logs'), icon: IconFileStack },
+    { href: '/smart-switch', name: t('smartSwitch.nav'), icon: IconWand },
     { href: '/config', name: t('config'), icon: IconSettings },
   ]
   // Desktop/server only: keep the Control Center reachable on narrow viewports

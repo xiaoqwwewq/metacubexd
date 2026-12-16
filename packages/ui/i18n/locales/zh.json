@@ -689,5 +689,96 @@
   "dnsYamlObjectRequired": "YAML 顶层只能包含 dns 映射（或使用 {'{}'} 删除此段）。",
   "dnsYamlInvalid": "YAML 无效。请修正 DNS 草稿后再应用。",
   "dnsValidationFailed": "合成配置校验失败。请在完整配置编辑器中查看诊断。",
-  "dnsLoading": "正在读取 DNS 配置…"
+  "dnsLoading": "正在读取 DNS 配置…",
+  "smartSwitch": {
+    "nav": "智能切换",
+    "title": "智能切换",
+    "online": "引擎在线",
+    "offline": "引擎离线",
+    "offlineHint": "无法连接路由器上的切换引擎。请确认引擎已启动，并在「设置」里填写正确的引擎地址。",
+    "baseHint": "当前引擎地址：",
+    "refresh": "刷新",
+    "dryRun": "干跑中",
+    "paused": "已暂停",
+    "pause": "暂停",
+    "resume": "恢复",
+    "endDryRun": "结束干跑",
+    "startDryRun": "开启干跑",
+    "settings": "设置",
+    "apiBase": "引擎地址",
+    "apiToken": "访问令牌（可选）",
+    "apiTokenHint": "引擎未设置 token 时留空",
+    "save": "保存",
+    "lastSync": "最后同步",
+    "kpi": {
+      "current": "当前在用",
+      "best": "最佳候选",
+      "qualified": "合格节点",
+      "switches": "今日切换",
+      "traffic": "今日流量"
+    },
+    "tabs": {
+      "overview": "概览",
+      "rules": "规则",
+      "logs": "日志",
+      "diagnostics": "诊断"
+    },
+    "decision": {
+      "title": "最近一次判定"
+    },
+    "groups": {
+      "group": "组",
+      "type": "类型",
+      "now": "当前指向",
+      "bestLeaf": "最佳节点",
+      "score": "分数",
+      "available": "可用",
+      "qualified": "合格",
+      "connections": "连接",
+      "traffic": "今日流量",
+      "mode": "角色",
+      "loadHistory": "加载分数趋势"
+    },
+    "actions": {
+      "switchToBest": "手动切到最佳节点",
+      "confirmSwitch": "确认把「{from}」切换到「{to}」？",
+      "switched": "已切换"
+    },
+    "rules": {
+      "hint": "这里是引擎实际执行的规则 JSON。scope.groups 决定哪些组会被改写；候选池只能放该组已有成员。保存前会校验组成员与结构。",
+      "validate": "校验",
+      "save": "保存",
+      "reset": "还原",
+      "valid": "规则校验通过",
+      "saved": "规则已保存，引擎下一个 tick 生效",
+      "saveFailed": "保存失败",
+      "noChanges": "无未保存修改"
+    },
+    "logs": {
+      "time": "时间",
+      "group": "组",
+      "fromTo": "切换",
+      "result": "结果",
+      "rule": "规则",
+      "reasons": "判断依据",
+      "noLogs": "暂无日志",
+      "filters": {
+        "all": "全部",
+        "dry": "干跑",
+        "real": "真实"
+      }
+    },
+    "diag": {
+      "noIssues": "未发现问题"
+    },
+    "results": {
+      "switched": "已切换",
+      "would-switch": "本应切换",
+      "skipped": "保持不动",
+      "no-candidate": "无候选",
+      "paused": "已暂停",
+      "error": "失败",
+      "manual": "手动"
+    }
+  }
 }

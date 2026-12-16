@@ -18,6 +18,7 @@ import {
   IconRuler,
   IconServerCog,
   IconSettings,
+  IconWand,
 } from '@tabler/icons-vue'
 import { toast } from 'vue-sonner'
 import { useMenuKeyboard } from '~/composables/useMenuKeyboard'
@@ -42,6 +43,7 @@ const navItems = computed(() => {
     { href: '/connections', name: t('connections'), icon: IconNetwork },
     { href: '/traffic', name: t('dataUsage'), icon: IconChartAreaLine },
     { href: '/logs', name: t('logs'), icon: IconFileStack },
+    { href: '/smart-switch', name: t('smartSwitch.nav'), icon: IconWand },
     { href: '/config', name: t('config'), icon: IconSettings },
   ]
   if (hasFeature('profiles')) {

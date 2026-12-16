@@ -689,5 +689,96 @@
   "dnsYamlObjectRequired": "Используйте YAML, содержащий только объект dns (или {'{}'} для удаления).",
   "dnsYamlInvalid": "Некорректный YAML. Исправьте черновик DNS перед применением.",
   "dnsValidationFailed": "Итоговая конфигурация не прошла проверку. Откройте диагностику в полном редакторе.",
-  "dnsLoading": "Загрузка конфигурации DNS…"
+  "dnsLoading": "Загрузка конфигурации DNS…",
+  "smartSwitch": {
+    "nav": "Smart switch",
+    "title": "Smart switch",
+    "online": "Engine online",
+    "offline": "Engine offline",
+    "offlineHint": "Cannot reach the switch engine on the router. Start the engine and set its URL in Settings.",
+    "baseHint": "Engine URL:",
+    "refresh": "Refresh",
+    "dryRun": "Dry run",
+    "paused": "Paused",
+    "pause": "Pause",
+    "resume": "Resume",
+    "endDryRun": "End dry run",
+    "startDryRun": "Start dry run",
+    "settings": "Settings",
+    "apiBase": "Engine URL",
+    "apiToken": "Access token (optional)",
+    "apiTokenHint": "Leave empty when the engine has no token",
+    "save": "Save",
+    "lastSync": "Last sync",
+    "kpi": {
+      "current": "In use",
+      "best": "Best candidate",
+      "qualified": "Qualified nodes",
+      "switches": "Switches today",
+      "traffic": "Traffic today"
+    },
+    "tabs": {
+      "overview": "Overview",
+      "rules": "Rules",
+      "logs": "Logs",
+      "diagnostics": "Diagnostics"
+    },
+    "decision": {
+      "title": "Latest decision"
+    },
+    "groups": {
+      "group": "Group",
+      "type": "Type",
+      "now": "Selected",
+      "bestLeaf": "Best node",
+      "score": "Score",
+      "available": "Available",
+      "qualified": "Qualified",
+      "connections": "Conns",
+      "traffic": "Traffic today",
+      "mode": "Role",
+      "loadHistory": "Load score trend"
+    },
+    "actions": {
+      "switchToBest": "Switch to best node",
+      "confirmSwitch": "Switch “{from}” to “{to}”?",
+      "switched": "Switched"
+    },
+    "rules": {
+      "hint": "This is the rule JSON the engine executes. scope.groups decides which groups may be written; pool members must already exist in that group. Membership and structure are validated before saving.",
+      "validate": "Validate",
+      "save": "Save",
+      "reset": "Reset",
+      "valid": "Rules are valid",
+      "saved": "Rules saved; the engine applies them on its next tick",
+      "saveFailed": "Save failed",
+      "noChanges": "No unsaved changes"
+    },
+    "logs": {
+      "time": "Time",
+      "group": "Group",
+      "fromTo": "Switch",
+      "result": "Result",
+      "rule": "Rule",
+      "reasons": "Why",
+      "noLogs": "No logs yet",
+      "filters": {
+        "all": "All",
+        "dry": "Dry",
+        "real": "Real"
+      }
+    },
+    "diag": {
+      "noIssues": "No issues found"
+    },
+    "results": {
+      "switched": "Switched",
+      "would-switch": "Would switch",
+      "skipped": "Hold",
+      "no-candidate": "No candidate",
+      "paused": "Paused",
+      "error": "Failed",
+      "manual": "Manual"
+    }
+  }
 }
