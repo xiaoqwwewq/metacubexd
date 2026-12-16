@@ -474,7 +474,7 @@ switch_log(id, ts, trigger, rule_id, rule_name, scope, group_name, from_node, to
 | M1   | ✅ 已完成基础部分：内置策略/GLOBAL 不参与推荐（`dcb9d4a`，PR #1 https://github.com/xiaoqwwewq/metacubexd/pull/1）；白名单/follow 随 M4 一起 | PR #1（可独立合并）                   |
 | M2   | ✅ 已完成：引擎 v0（采集 + 流量记账 + SQLite + 只读 API + 诊断），`tools/router-engine/`，提交 `a1bb5f7`                                    | 引擎 0.1（安装不启用）                |
 | M3   | ✅ 已完成：规则/候选池评估、干跑、切换日志、冷却/驻留/迟滞、手动冻结、暂停/恢复（`smartswitch/rules.py` + `switcher.py`）                   | 引擎 0.2 + 单测                       |
-| M4   | 面板「智能切换」页 + 8 语言 + 设置说明文案                                                                                                  | PR #2                                 |
+| M4   | ◐ 已落地：`/smart-switch` 页面（引擎状态、KPI、组排行、最近判定、规则编辑、切换日志、诊断）+ `useSmartSwitchApi` + 8 语言；图表 C1–C12 待续 | PR #2                                 |
 | M5   | 阶段 A 部署 9095 → 干跑 24 h → 确认 → 阶段 B 覆盖 `/cus/mihomo/ui`                                                                          | 验收报告 + 回滚演练                   |
 
 ---
