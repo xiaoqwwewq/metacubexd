@@ -332,6 +332,11 @@ class EngineServer:
         self.cfg = cfg
         self.state = state
         host = str(cfg.get("listen_host") or "127.0.0.1")
+        # `lan: true` is the switch that makes the panel reachable from other
+        # devices, so it must also widen the bind address: keeping 127.0.0.1
+        # while answering CORS would still refuse every remote connection.
+        if cfg.get("lan") and host in ("127.0.0.1", "localhost"):
+            host = "0.0.0.0"
         port = int(cfg.get("listen_port") or 9095)
         self.httpd = ThreadingHTTPServer((host, port), make_handler(state, cfg, switcher, persist_state))
         self.httpd.daemon_threads = True
