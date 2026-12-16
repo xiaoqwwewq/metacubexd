@@ -217,7 +217,7 @@ class Collector:
                 status = "builtin-only"
             else:
                 status = "ok"
-            traffic = (group_traffic or {}).get(name) or self._sum_leaf_traffic(real, node_map)
+            traffic = self._normalize_traffic((group_traffic or {}).get(name), real, node_map)
             out.append(
                 {
                     "name": name,
@@ -246,6 +246,19 @@ class Collector:
             )
         out.sort(key=lambda g: (-g["bestScore"], g["name"]))
         return out
+
+    @staticmethod
+    def _normalize_traffic(
+        value: Any,
+        leaves: List[str],
+        node_map: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Traffic may arrive as {up, down}, a (up, down) pair or nothing."""
+        if isinstance(value, dict):
+            return {"up": int(value.get("up", 0) or 0), "down": int(value.get("down", 0) or 0)}
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
+            return {"up": int(value[0] or 0), "down": int(value[1] or 0)}
+        return Collector._sum_leaf_traffic(leaves, node_map)
 
     @staticmethod
     def _sum_leaf_traffic(leaves: List[str], node_map: Dict[str, Dict[str, Any]]) -> Dict[str, int]:

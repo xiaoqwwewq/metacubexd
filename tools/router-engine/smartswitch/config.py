@@ -46,6 +46,8 @@ DEFAULTS: Dict[str, Any] = {
     "paused": False,
     # Where the SQLite database and log live.
     "data_dir": "",
+    # Built panel served on the API port (phase A). Empty = <data_dir>/ui.
+    "ui_dir": "",
 }
 
 CONFIG_NAME = "config.json"

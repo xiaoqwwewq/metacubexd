@@ -212,7 +212,13 @@ class Engine:
         interval = float(self.cfg.get("poll_seconds", 30))
         while not self.stop_event.is_set():
             started = time.time()
-            self.poll_metrics()
+            # A single bad payload must never kill the collector thread: log it
+            # and keep polling on the next tick.
+            try:
+                self.poll_metrics()
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("metrics loop error: %s", exc)
+                self.state.last_error = str(exc)
             now = time.time()
             if now - self.last_cleanup >= 86400:
                 try:
@@ -229,7 +235,10 @@ class Engine:
     def _traffic_loop(self) -> None:
         while not self.stop_event.is_set():
             started = time.time()
-            self.poll_traffic()
+            try:
+                self.poll_traffic()
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("traffic loop error: %s", exc)
             with self.state.lock:
                 conns = int((getattr(self.traffic, "last_connections", {}) or {}).get("connections", 0))
             base = float(self.cfg.get("connections_seconds", 2))

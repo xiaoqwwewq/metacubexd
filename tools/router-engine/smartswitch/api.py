@@ -10,6 +10,8 @@ Read endpoints expose metrics/logs/rules; control endpoints are limited to:
 from __future__ import annotations
 
 import json
+import mimetypes
+import os
 import threading
 import time
 import urllib.parse
@@ -68,6 +70,7 @@ def make_handler(
 ) -> Callable[..., BaseHTTPRequestHandler]:
     token = str(cfg.get("token") or "")
     allow_origin = "*" if cfg.get("lan") else ""
+    ui_dir = os.path.abspath(str(cfg.get("ui_dir") or os.path.join(cfg.get("data_dir", ""), "ui")))
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "smartswitch/0.2"
@@ -130,6 +133,7 @@ def make_handler(
                             "paused": bool(cfg.get("paused")),
                             "lan": bool(cfg.get("lan")),
                             "rules": len(getattr(switcher, "rules", []) or []),
+                            "ui": os.path.isdir(ui_dir),
                             "mode": "control (M3)",
                         }
                     )
@@ -203,9 +207,51 @@ def make_handler(
                     counts = state.store.switch_counts(now - 86400)
                     self._send({"logs": logs, "todayCounts": counts})
                     return
+                # static UI (the built panel is served on the engine port so
+                # phase A needs no change to mihomo's external-ui)
+                if not path.startswith("/api"):
+                    self._serve_static(ui_dir, path)
+                    return
                 self._send({"error": "not found", "path": path}, 404)
             except Exception as exc:  # pragma: no cover
                 self._send({"error": str(exc)}, 500)
+
+        def _serve_static(self, root: str, path: str) -> None:  # pragma: no cover - file serving
+            if not os.path.isdir(root):
+                self._send({"error": "ui not installed"}, 404)
+                return
+            rel = (path.lstrip("/") or "index.html").replace("\\", "/")
+            if ".." in rel.split("/"):
+                self._send({"error": "bad path"}, 400)
+                return
+            target = os.path.normpath(os.path.join(root, rel))
+            if not (target == root or target.startswith(root + os.sep)):
+                self._send({"error": "bad path"}, 400)
+                return
+            if os.path.isdir(target):
+                target = os.path.join(target, "index.html")
+            if not os.path.isfile(target) and "." not in os.path.basename(rel):
+                target = os.path.join(root, "index.html")
+            if not os.path.isfile(target):
+                self._send({"error": "not found"}, 404)
+                return
+            ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+            try:
+                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+                    ctype += "; charset=utf-8"
+                with open(target, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send({"error": "read failed"}, 500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         # -- POST / PUT -------------------------------------------------
         def do_POST(self) -> None:  # noqa: N802

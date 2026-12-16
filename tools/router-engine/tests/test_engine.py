@@ -197,6 +197,20 @@ class EngineMetricsTest(unittest.TestCase):
         self.assertIn("group-single-member", codes)
         self.assertIn("group-builtin-only", codes)
 
+    def test_group_traffic_accepts_pair_or_dict(self):
+        snap, _ = self._snapshot()
+        groups_map = Collector.split_groups(PROXIES)
+        pair = self.collector.build_groups(
+            groups_map, {n["name"]: n for n in snap["nodes"]}, group_traffic={"A自动": [10, 20]},
+        )
+        self.assertEqual(next(g for g in pair if g["name"] == "A自动")["trafficToday"], 30)
+        as_dict = self.collector.build_groups(
+            groups_map,
+            {n["name"]: n for n in snap["nodes"]},
+            group_traffic={"A自动": {"up": 5, "down": 7}},
+        )
+        self.assertEqual(next(g for g in as_dict if g["name"] == "A自动")["trafficToday"], 12)
+
     def test_traffic_attribution_and_flush(self):
         info = self.traffic.update(CONNECTIONS)
         self.assertEqual(info["connections"], 1)
