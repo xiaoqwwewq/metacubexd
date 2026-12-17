@@ -613,6 +613,10 @@ class Engine:
         fallback = profile.get("fallback_group")
         return bool(fallback and fallback in direct)
 
+    def rule_controlled(self, name):
+        profile = self.group_profile(name)
+        return self.pool_configured(name) or bool(profile.get("rule_only"))
+
     def direct_groups_of(self, name):
         groups = self.groups()
         direct = (self.proxies.get(name) or {}).get("all") or []
@@ -853,6 +857,8 @@ class Engine:
             return False
         if not self.pool_active(name):
             return False
+        if self.pool_configured(name) or self.rule_controlled(name):
+            return False
         pool = self.candidates(name)
         current = group.get("now")
         if current in pool:
@@ -894,6 +900,8 @@ class Engine:
         state = self.db.get_group_state(name)
         now_ts = int(time.time())
         current = group.get("now")
+        if self.rule_controlled(name):
+            return
         if self.pool_active(name) and current not in self.candidates(name):
             self.pool_correct(name, groups)
             return
@@ -1629,6 +1637,12 @@ class Engine:
         result = {"ok": True, "group": group, "frozen_until": None}
         groups = self.groups()
         if group in groups:
+            if self.rule_controlled(group):
+                self.evaluate_rules_v2()
+                result["rules_evaluated"] = True
+                if evaluate:
+                    result["evaluated"] = True
+                return result
             corrected = self.pool_correct(group, groups, force=True)
             result["pool_corrected"] = bool(corrected)
             if evaluate:
@@ -2736,6 +2750,7 @@ class Engine:
                     "fallback_group": profile.get("fallback_group") or "",
                     "pool_active": pool_active,
                     "pool_members": pool_members,
+                    "rule_controlled": self.rule_controlled(name),
                     "current_in_pool": (
                         (not pool_active) or current in pool_members
                     ),
@@ -3051,6 +3066,7 @@ class Engine:
                     "fallback_group": profile.get("fallback_group") or "",
                     "pool_active": pool_active,
                     "pool_members": pool_members,
+                    "rule_controlled": self.rule_controlled(name),
                     "current_in_pool": (
                         (not pool_active) or current in pool_members
                     ),

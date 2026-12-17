@@ -255,6 +255,9 @@ onMounted(load)
         <span v-if="row.pool_active" class="badge badge-ghost badge-xs">
           候选 {{ row.pool_members?.length ?? 0 }} 个
         </span>
+        <span v-if="row.rule_controlled" class="badge badge-xs badge-info">
+          由规则选择
+        </span>
         <span
           v-if="row.pool_active && row.current_in_pool === false"
           class="badge badge-xs badge-warning"
@@ -304,7 +307,12 @@ onMounted(load)
         class="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-warning/40 bg-warning/10 p-2 text-xs"
       >
         <span class="text-warning">
-          当前节点不在候选池：有可用候选时会自动切到池内最佳；池内无可用则保持当前。
+          <template v-if="row.rule_controlled">
+            当前节点不在候选池。该组父组由规则选择，自动评分不会切父组；请检查规则或手动切换。
+          </template>
+          <template v-else>
+            当前节点不在候选池：有可用候选时会自动切到池内最佳；池内无可用则保持当前。
+          </template>
         </span>
         <button
           v-if="row.current"

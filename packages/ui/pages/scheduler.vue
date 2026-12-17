@@ -64,6 +64,7 @@ interface GroupInfo {
   fallback_group?: string
   pool_active?: boolean
   pool_members?: string[]
+  rule_controlled?: boolean
   current_in_pool?: boolean
   pool_unavailable?: boolean
 }
@@ -327,6 +328,9 @@ function ensureForms() {
     }
     if (settings.value.groups[name].fallback_group === undefined) {
       settings.value.groups[name].fallback_group = ''
+    }
+    if (settings.value.groups[name].rule_only === undefined) {
+      settings.value.groups[name].rule_only = false
     }
   }
   if (!settings.value.providers_manual) settings.value.providers_manual = {}
@@ -1445,6 +1449,12 @@ onBeforeUnmount(() => {
                   <span v-if="g.pool_active" class="badge badge-ghost badge-xs">
                     候选 {{ g.pool_members?.length ?? 0 }} 个
                   </span>
+                  <span
+                    v-if="g.rule_controlled"
+                    class="badge badge-xs badge-info"
+                  >
+                    由规则选择
+                  </span>
                 </div>
               </td>
               <td class="text-base-content/50">{{ g.type }}</td>
@@ -2256,6 +2266,17 @@ onBeforeUnmount(() => {
                   class="checkbox checkbox-xs"
                 />
                 <span>冻结</span>
+              </label>
+              <label
+                class="flex cursor-pointer items-center gap-1"
+                title="关闭自动评分选择，只由规则切换该组"
+              >
+                <input
+                  v-model="settings.groups[name].rule_only"
+                  type="checkbox"
+                  class="checkbox checkbox-xs"
+                />
+                <span>仅规则</span>
               </label>
               <span class="truncate" :title="name">{{ name }}</span>
             </div>
