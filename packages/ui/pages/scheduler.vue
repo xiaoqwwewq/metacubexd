@@ -226,7 +226,9 @@ const frozenGroups = computed(() =>
 )
 
 const poolGroups = computed(() =>
-  groups.value.filter((g) => (g.direct_groups?.length || 0) > 0),
+  groups.value.filter(
+    (g) => g.name !== 'GLOBAL' && (g.direct_groups?.length || 0) > 0,
+  ),
 )
 
 const actionTargets = computed(() =>
