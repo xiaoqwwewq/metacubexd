@@ -75,6 +75,18 @@ class Mihomo:
         except Exception:
             return 0
 
+    def group_delay(self, group, url, timeout_ms=5000):
+        """Test all selectable members of a group; works for provider nodes."""
+        query = urllib.parse.urlencode({"url": url, "timeout": int(timeout_ms)})
+        path = "/group/%s/delay?%s" % (
+            urllib.parse.quote(group, safe=""),
+            query,
+        )
+        data = self._request(
+            "GET", path, timeout=max(20, timeout_ms / 1000.0 + 25)
+        )
+        return data or {}
+
     def select(self, group, node):
         self._request(
             "PUT",

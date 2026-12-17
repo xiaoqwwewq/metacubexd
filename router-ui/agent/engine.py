@@ -4,7 +4,6 @@ import json
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from .config import Config, deep_merge
 from .db import DB
@@ -191,78 +190,115 @@ class Engine:
         max_nodes = int(
             (cfg.get("idle_max_nodes") if idle else cfg.get("max_nodes")) or 20
         )
-        workers = int(
-            (cfg.get("idle_concurrency") if idle else cfg.get("concurrency")) or 4
-        )
         stale_sec = int(cfg.get("stale_minutes") or 10) * 60
         url = cfg.get("test_url") or self.cfg.data["sampling"]["test_url"]
         timeout_ms = int(cfg.get("timeout_ms") or 5000)
-        pending = []
-        pool = self.probe_pool()
-        if not pool:
-            self.active_probe_note = "没有已启用的策略组节点（先在设置 → 按组管理勾选）"
-            return {"ok": False, "note": self.active_probe_note}
-        for node in pool:
-            latest = self.db.latest_sample_ts(node, url)
-            age = now - latest if latest else 10 ** 9
-            if latest and age < stale_sec:
+        groups = self.groups()
+        candidates = []
+        for gname, group in groups.items():
+            if gname == "GLOBAL" or not self.group_enabled(gname):
                 continue
-            pending.append((age, node))
-        if not pending:
+            direct = group.get("all") or []
+            leaves = [
+                n for n in direct if n not in groups and not is_builtin(n)
+            ]
+            if not leaves:
+                continue
+            stale = []
+            for node in leaves:
+                latest = self.db.latest_sample_ts(node, url)
+                age = now - latest if latest else 10 ** 9
+                if not latest or age >= stale_sec:
+                    stale.append(age)
+            if stale:
+                candidates.append(
+                    (max(stale), gname, len(leaves), len(stale))
+                )
+        if not candidates:
             self.active_probe_note = "已启用组的节点数据都很新（阈值 %s 分钟）" % cfg.get(
                 "stale_minutes"
             )
             return {"ok": True, "note": self.active_probe_note, "count": 0}
-        pending.sort(reverse=True)
-        batch = [node for _age, node in pending[:max_nodes]]
-        provider_of = self._node_provider_map()
-        rows = []
-
-        def probe(node):
-            return node, self.client.delay(node, url, timeout_ms)
-
-        try:
-            with ThreadPoolExecutor(max_workers=max(1, min(workers, 8))) as executor:
-                for node, delay in executor.map(probe, batch):
-                    if self.db.sample_near(node, url, now, 30):
-                        continue
-                    rows.append(
-                        (
-                            node,
-                            self.fp_map.get(node, ""),
-                            provider_of.get(node, ""),
-                            url,
-                            now,
-                            delay,
-                            1 if delay > 0 else 0,
-                            "active",
-                        )
-                    )
-            self.db.insert_samples(rows)
-            self.last_active_probe = now
-            self.active_probe_note = "补测 %d/%d 个节点（%s）" % (
-                len(rows),
-                len(batch),
-                "闲时" if idle else "常规",
-            )
-            if rows:
-                self.db.add_decision(
-                    "probe",
-                    "-",
-                    "",
-                    "",
-                    "active_probe",
-                    {"count": len(rows), "idle": idle, "nodes": batch[:20], "manual": bool(force)},
+        candidates.sort(reverse=True)
+        chosen = []
+        total = 0
+        for _age, gname, size, stale_count in candidates:
+            if chosen and total >= max_nodes:
+                break
+            chosen.append((gname, size, stale_count))
+            total += size
+        tested = []
+        errors = []
+        for gname, size, stale_count in chosen:
+            try:
+                result = self.client.group_delay(gname, url, timeout_ms)
+                tested.append(
+                    {
+                        "group": gname,
+                        "nodes": size,
+                        "stale": stale_count,
+                        "results": len(result or {}),
+                    }
                 )
-            return {
-                "ok": True,
-                "note": self.active_probe_note,
-                "count": len(rows),
-                "batch": len(batch),
-            }
+            except Exception as exc:
+                errors.append("%s: %s" % (gname, exc))
+        collected = 0
+        try:
+            providers = self.client.get_providers()
+            rows = collect_samples(
+                self.proxies,
+                providers,
+                self.cfg.data["sampling"]["test_url"],
+            )
+            filled = []
+            for node, fp, provider, test_url, ts, delay, ok, source in rows:
+                filled.append(
+                    (
+                        node,
+                        fp or self.fp_map.get(node, ""),
+                        provider,
+                        test_url,
+                        ts,
+                        delay,
+                        ok,
+                        source,
+                    )
+                )
+            collected = self.db.insert_samples(filled)
+            self.providers = providers
         except Exception as exc:
-            self.active_probe_note = "补测失败: %s" % exc
-            return {"ok": False, "note": self.active_probe_note}
+            errors.append("collect: %s" % exc)
+        self.last_active_probe = now
+        self.active_probe_note = "组测速 %d 组 / %d 个节点（%s）" % (
+            len(tested),
+            total,
+            "闲时" if idle else "常规",
+        )
+        if errors:
+            self.active_probe_note += "；" + "；".join(errors[:2])
+        self.db.add_decision(
+            "probe",
+            "-",
+            "",
+            "",
+            "active_probe",
+            {
+                "groups": tested,
+                "count": total,
+                "new_samples": collected,
+                "idle": idle,
+                "manual": bool(force),
+                "errors": errors,
+            },
+        )
+        return {
+            "ok": True,
+            "note": self.active_probe_note,
+            "count": len(tested),
+            "nodes": total,
+            "groups": tested,
+            "errors": errors,
+        }
 
     # ---- reminders ------------------------------------------------------
     def tick(self):
