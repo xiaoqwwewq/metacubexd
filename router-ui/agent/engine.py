@@ -1,0 +1,3008 @@
+import calendar
+import datetime
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from .config import Config, deep_merge
+from .db import DB
+from .mihomo import (
+    Mihomo,
+    MihomoError,
+    build_fingerprint_map,
+    collect_samples,
+)
+from .notify import Notifier
+from .rules import compare, eval_condition, validate_rule
+
+BUILTIN_POLICIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
+
+
+def is_builtin(name):
+    return (name or "").strip().upper() in BUILTIN_POLICIES
+
+
+def latency_score(values):
+    vals = [v for v in values if v and v > 0]
+    if not vals:
+        return 0
+    avg = sum(vals) / len(vals)
+    if avg <= 50:
+        return 100
+    if avg >= 5000:
+        return 0
+    import math
+
+    min_log = math.log(50)
+    max_log = math.log(5000)
+    return round(100 * (1 - (math.log(avg) - min_log) / (max_log - min_log)))
+
+
+def stability_score(values):
+    vals = [v for v in values if v and v > 0]
+    if not vals:
+        return 0
+    if len(vals) < 2:
+        return 50
+    mean = sum(vals) / len(vals)
+    if mean <= 0:
+        return 0
+    var = sum((v - mean) ** 2 for v in vals) / len(vals)
+    cv = (var ** 0.5) / mean
+    if cv <= 0.1:
+        return 100
+    if cv >= 0.5:
+        return 0
+    return round(100 * (1 - (cv - 0.1) / 0.4))
+
+
+class Engine:
+    def __init__(self, config_path):
+        self.config_path = config_path
+        self.cfg = Config(config_path)
+        self.data_dir = self.cfg.data["data_dir"]
+        os.makedirs(self.data_dir, exist_ok=True)
+        db_cfg = self.cfg.data.get("database") or {}
+        db_path = (db_cfg.get("path") or "").strip()
+        if not db_path:
+            db_path = os.path.join(self.data_dir, "agent.db")
+        db_path = os.path.abspath(db_path)
+        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+        self.db_path = db_path
+        self.db = DB(db_path)
+        m = self.cfg.data["mihomo"]
+        self.client = Mihomo(m.get("base_url"), m.get("secret", ""))
+        self.notifier = Notifier(self.cfg, self.db)
+        self.lock = threading.RLock()
+        self.proxies = {}
+        self.providers = {}
+        self.fp_map = {}
+        self.now_map = {}
+        self.agent_targets = {}
+        self.score_cache = {}
+        self.group_cache = {}
+        self.qualified_cache = {}
+        self.last_logged = {}
+        self.last_tick = 0
+        self.last_error = ""
+        self.mihomo_ok = False
+        self.version = ""
+        self.resource_paused = False
+        self.resource_info = {}
+        self.connections_cache = {}
+        self.conn_prev = {}
+        self.conn_last_fetch = 0
+        self.last_rule_hit = None
+        self.last_group_metrics = 0
+        self.last_prune = 0
+        self.last_node_snapshots = 0
+        self.last_active_probe = 0
+        self.active_probe_note = ""
+        self.set_cache = {}
+        self.group_summary_cache = None
+        self.paused = False
+        self._stop = threading.Event()
+        self._thread = None
+
+    # ---- lifecycle -----------------------------------------------------
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="engine", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self.tick()
+            except Exception as exc:  # never let the scheduler die
+                self.last_error = str(exc)
+            interval = int(self.cfg.data["sampling"]["poll_seconds"])
+            self._stop.wait(max(10, interval))
+
+    # ---- resource guard -------------------------------------------------
+    def _resource_state(self):
+        info = {}
+        ok = True
+        try:
+            load = os.getloadavg()[0]
+            info["loadavg"] = round(load, 2)
+            if load > float(self.cfg.data["resource"]["max_loadavg"]):
+                ok = False
+        except (AttributeError, OSError):
+            pass
+        try:
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        kb = int(line.split()[1])
+                        mb = kb // 1024
+                        info["mem_available_mb"] = mb
+                        if mb < int(self.cfg.data["resource"]["min_mem_available_mb"]):
+                            ok = False
+                        break
+        except OSError:
+            pass
+        return ok, info
+
+    # ---- active probing -------------------------------------------------
+    def group_enabled(self, name):
+        if self.cfg.data.get("manage_all_groups"):
+            return True
+        return self.group_profile(name).get("enabled") is True
+
+    def _in_window(self, window):
+        text = (window or "").strip()
+        if "-" not in text:
+            return False
+        start, end = text.split("-", 1)
+        start = start.strip()[:5]
+        end = end.strip()[:5]
+        now_hm = time.strftime("%H:%M")
+        if start <= end:
+            return start <= now_hm <= end
+        return now_hm >= start or now_hm <= end
+
+    def probe_pool(self):
+        pool = set()
+        for name in self.groups():
+            if name == "GLOBAL" or not self.group_enabled(name):
+                continue
+            for leaf in self._leaf_names(name):
+                if leaf and not is_builtin(leaf):
+                    pool.add(leaf)
+        return sorted(pool)
+
+    def active_probe(self, force=False):
+        cfg = (self.cfg.data.get("sampling") or {}).get("active") or {}
+        if not force and not cfg.get("enabled"):
+            return {"ok": False, "note": "主动补测未开启"}
+        now = int(time.time())
+        interval = max(10, int(cfg.get("min_interval_sec") or 60))
+        if not force and now - self.last_active_probe < interval:
+            return {"ok": False, "note": "距离上次补测不足最小间隔"}
+        idle = self._in_window(cfg.get("idle_window"))
+        max_nodes = int(
+            (cfg.get("idle_max_nodes") if idle else cfg.get("max_nodes")) or 20
+        )
+        workers = int(
+            (cfg.get("idle_concurrency") if idle else cfg.get("concurrency")) or 4
+        )
+        stale_sec = int(cfg.get("stale_minutes") or 10) * 60
+        url = cfg.get("test_url") or self.cfg.data["sampling"]["test_url"]
+        timeout_ms = int(cfg.get("timeout_ms") or 5000)
+        pending = []
+        pool = self.probe_pool()
+        if not pool:
+            self.active_probe_note = "没有已启用的策略组节点（先在设置 → 按组管理勾选）"
+            return {"ok": False, "note": self.active_probe_note}
+        for node in pool:
+            latest = self.db.latest_sample_ts(node, url)
+            age = now - latest if latest else 10 ** 9
+            if latest and age < stale_sec:
+                continue
+            pending.append((age, node))
+        if not pending:
+            self.active_probe_note = "已启用组的节点数据都很新（阈值 %s 分钟）" % cfg.get(
+                "stale_minutes"
+            )
+            return {"ok": True, "note": self.active_probe_note, "count": 0}
+        pending.sort(reverse=True)
+        batch = [node for _age, node in pending[:max_nodes]]
+        provider_of = self._node_provider_map()
+        rows = []
+
+        def probe(node):
+            return node, self.client.delay(node, url, timeout_ms)
+
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, min(workers, 8))) as executor:
+                for node, delay in executor.map(probe, batch):
+                    if self.db.sample_near(node, url, now, 30):
+                        continue
+                    rows.append(
+                        (
+                            node,
+                            self.fp_map.get(node, ""),
+                            provider_of.get(node, ""),
+                            url,
+                            now,
+                            delay,
+                            1 if delay > 0 else 0,
+                            "active",
+                        )
+                    )
+            self.db.insert_samples(rows)
+            self.last_active_probe = now
+            self.active_probe_note = "补测 %d/%d 个节点（%s）" % (
+                len(rows),
+                len(batch),
+                "闲时" if idle else "常规",
+            )
+            if rows:
+                self.db.add_decision(
+                    "probe",
+                    "-",
+                    "",
+                    "",
+                    "active_probe",
+                    {"count": len(rows), "idle": idle, "nodes": batch[:20], "manual": bool(force)},
+                )
+            return {
+                "ok": True,
+                "note": self.active_probe_note,
+                "count": len(rows),
+                "batch": len(batch),
+            }
+        except Exception as exc:
+            self.active_probe_note = "补测失败: %s" % exc
+            return {"ok": False, "note": self.active_probe_note}
+
+    # ---- reminders ------------------------------------------------------
+    def tick(self):
+        now = int(time.time())
+        started = time.time()
+        ok_tick = True
+        with self.lock:
+            self.score_cache = {}
+            self.group_cache = {}
+            self.qualified_cache = {}
+            self.set_cache = {}
+            self.group_summary_cache = None
+            ok, info = self._resource_state()
+            self.resource_paused = not ok
+            self.resource_info = info
+        try:
+            self.refresh()
+            self.refresh_connections()
+            if not self.resource_paused and not self.paused:
+                self.active_probe()
+            if (
+                self.cfg.data["mode"] != "off"
+                and not self.resource_paused
+                and not self.paused
+            ):
+                self.evaluate_all()
+                if self.cfg.data.get("rule_engine", "v2") == "v2":
+                    hit = self.evaluate_rules_v2()
+                    legacy = self.evaluate_rules()
+                    self.last_rule_hit = hit or legacy
+                else:
+                    self.last_rule_hit = self.evaluate_rules()
+            self.record_group_metrics(now)
+            self.record_node_snapshots(now)
+            self.last_tick = now
+            self.last_error = ""
+        except Exception as exc:
+            ok_tick = False
+            self.last_error = str(exc)
+            self.notifier.send("error", "调度器异常: %s" % exc)
+        finally:
+            self.db.add_metrics(
+                [
+                    (now, "tick_ms", int((time.time() - started) * 1000)),
+                    (now, "tick_ok", 1 if ok_tick else 0),
+                ]
+            )
+        if now - self.last_prune > 300:
+            dbc = self.cfg.data["database"]
+            self.db.prune(
+                samples_days=dbc["samples_days"],
+                decisions_days=dbc["decisions_days"],
+                max_mb=dbc["max_mb"],
+                snapshots_days=dbc.get("snapshots_days", 3),
+            )
+            self.last_prune = now
+
+    # ---- data refresh ---------------------------------------------------
+    def refresh(self):
+        proxies = self.client.get_proxies()
+        providers = self.client.get_providers()
+        mcfg = self.cfg.data["mihomo"]
+        self.fp_map = build_fingerprint_map(
+            mcfg.get("config_path", ""), self.cfg.data["provider_dir"]
+        )
+        rows = collect_samples(
+            proxies, providers, self.cfg.data["sampling"]["test_url"]
+        )
+        filled = []
+        for node, fp, provider, url, ts, delay, ok, source in rows:
+            filled.append(
+                (
+                    node,
+                    fp or self.fp_map.get(node, ""),
+                    provider,
+                    url,
+                    ts,
+                    delay,
+                    ok,
+                    source,
+                )
+            )
+        self.db.insert_samples(filled)
+        with self.lock:
+            if self.proxies:
+                self.detect_manual(proxies)
+            self.proxies = proxies
+            self.providers = providers
+            self.mihomo_ok = True
+            try:
+                self.version = str(self.client.version().get("version", ""))
+            except Exception:
+                pass
+        self.update_providers(providers)
+
+    def detect_manual(self, proxies):
+        now_ts = int(time.time())
+        freeze = self.cfg.data["freeze"]
+        for name, group in proxies.items():
+            if not group.get("all"):
+                continue
+            # url-test/fallback groups change `now` on their own; only a
+            # selector's change can be a human action.
+            if group.get("type") != "Selector":
+                self.now_map[name] = group.get("now")
+                continue
+            current = group.get("now")
+            previous = self.now_map.get(name)
+            if previous and current and current != previous:
+                if self.agent_targets.get(name) != current:
+                    state = self.db.get_group_state(name)
+                    state["last_manual_switch_at"] = now_ts
+                    profile = self.group_profile(name)
+                    if freeze.get("enabled", True) and profile.get(
+                        "freeze_enabled", True
+                    ):
+                        state["frozen_until"] = now_ts + int(freeze["hours"]) * 3600
+                    self.db.save_group_state(state)
+                    self.db.add_decision(
+                        "manual",
+                        name,
+                        previous,
+                        current,
+                        "manual_switch_detected",
+                        {},
+                    )
+                    self.notifier.send(
+                        "freeze", "手动切换：%s → %s，已冻结 %s 小时"
+                        % (name, current, freeze.get("hours")),
+                    )
+            self.now_map[name] = current
+
+    def update_providers(self, providers):
+        for pname, provider in (providers or {}).items():
+            if provider.get("vehicleType") == "Compatible":
+                continue
+            nodes = sorted(
+                [n.get("name") for n in provider.get("proxies") or [] if n.get("name")]
+            )
+            snapshot = self.db.get_provider_snapshot(pname)
+            if snapshot is None:
+                self.db.save_provider_snapshot(
+                    pname, provider.get("updatedAt", ""), nodes, {}
+                )
+                continue
+            if snapshot["nodes"] == nodes and snapshot["updated_at"] == provider.get(
+                "updatedAt", ""
+            ):
+                continue
+            added = set(nodes) - set(snapshot["nodes"])
+            removed = set(snapshot["nodes"]) - set(nodes)
+            renamed = []
+            for old in list(removed):
+                old_fp = self.fp_map.get(old)
+                if not old_fp:
+                    continue
+                for new in list(added):
+                    if self.fp_map.get(new) == old_fp:
+                        renamed.append([old, new])
+                        self.db.rename_node_samples(old, new)
+                        removed.discard(old)
+                        added.discard(new)
+                        break
+            diff = {
+                "added": sorted(added),
+                "removed": sorted(removed),
+                "renamed": renamed,
+            }
+            self.db.save_provider_snapshot(
+                pname, provider.get("updatedAt", ""), nodes, diff
+            )
+            if added or removed or renamed:
+                self.db.add_decision(
+                    "provider_update", pname, "", "", "provider_update", diff
+                )
+
+    # ---- scoring --------------------------------------------------------
+    def _score_payload(self, node, cfg, score_rows, gate_rows, now):
+        mode = cfg.get("score_mode", "window")
+        recent_n = max(1, int(cfg.get("recent_n") or 4))
+        gate = cfg.get("health_gate") or {}
+        gate_enabled = bool(gate.get("enabled", False))
+        last_n = max(1, int(gate.get("last_n") or 4))
+        delays = [
+            r["delay"] for r in score_rows if r["ok"] and r["delay"]
+        ]
+        total = len(score_rows)
+        ok_count = len(delays)
+        last_ts = gate_rows[-1]["ts"] if gate_rows else (
+            score_rows[-1]["ts"] if score_rows else 0
+        )
+        age = now - last_ts if last_ts else 10 ** 9
+        stale = age > int(self.cfg.data["sampling"]["stale_minutes"]) * 60
+        vals = sorted(delays)
+        median_ms = vals[len(vals) // 2] if vals else None
+        mean = (sum(vals) / len(vals)) if vals else 0
+        cv = None
+        if len(vals) >= 2 and mean > 0:
+            var = sum((v - mean) ** 2 for v in vals) / len(vals)
+            cv = round((var ** 0.5) / mean, 3)
+        success_pct = round(100.0 * ok_count / total, 1) if total else None
+        recent = gate_rows
+        recent_total = len(recent)
+        recent_ok = sum(1 for r in recent if r["ok"] and r["delay"])
+        recent_success_pct = (
+            round(100.0 * recent_ok / recent_total, 1) if recent_total else 0
+        )
+        max_fail = max(0, int(gate.get("max_fail") or 0))
+        min_recent_pct = float(gate.get("min_success_pct") or 100)
+        recent_pass = True
+        if gate_enabled:
+            recent_pass = (
+                recent_total >= last_n
+                and recent_total - recent_ok <= max_fail
+                and recent_success_pct >= min_recent_pct
+            )
+        result = {
+            "node": node,
+            "samples": total,
+            "ok": ok_count,
+            "last_ts": last_ts,
+            "age_sec": age,
+            "stale": stale,
+            "score_mode": mode,
+            "recent_n": recent_n,
+            "latency": None,
+            "stability": None,
+            "success": None,
+            "median_ms": median_ms,
+            "cv": cv,
+            "success_pct": success_pct,
+            "recent_total": recent_total,
+            "recent_ok": recent_ok,
+            "recent_success_pct": recent_success_pct,
+            "recent_pass": recent_pass,
+            "score": None,
+            "qualified": False,
+            "eligible": False,
+        }
+        required = (
+            min(int(cfg["min_samples"]), recent_n)
+            if mode == "recent"
+            else int(cfg["min_samples"])
+        )
+        if total >= required:
+            l_score = latency_score(delays)
+            s_score = stability_score(delays)
+            r_score = round(100.0 * ok_count / total) if total else 0
+            weights = cfg["weights"]
+            total_w = (
+                float(weights["latency"])
+                + float(weights["stability"])
+                + float(weights["successRate"])
+            )
+            if total_w > 0:
+                score = round(
+                    l_score * float(weights["latency"]) / total_w
+                    + s_score * float(weights["stability"]) / total_w
+                    + r_score * float(weights["successRate"]) / total_w
+                )
+            else:
+                score = 0
+            min_lat = float(gate.get("min_latency_score") or 0)
+            min_stab = float(gate.get("min_stability_score") or 0)
+            if gate_enabled and (l_score < min_lat or s_score < min_stab):
+                recent_pass = False
+                result["recent_pass"] = False
+            result.update(
+                {
+                    "latency": l_score,
+                    "stability": s_score,
+                    "success": r_score,
+                    "score": score,
+                }
+            )
+            result["qualified"] = score >= int(
+                cfg["qualified_score"]
+            ) and recent_pass
+        result["eligible"] = (
+            result["score"] is not None and not stale and recent_pass
+        )
+        return result
+
+    def compute_node_score(self, node, cfg=None):
+        cfg = cfg or self.cfg.data["scoring"]
+        url = self.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        mode = cfg.get("score_mode", "window")
+        recent_n = max(1, int(cfg.get("recent_n") or 4))
+        gate = cfg.get("health_gate") or {}
+        last_n = max(1, int(gate.get("last_n") or 4))
+        if mode == "recent":
+            rows = self.db.latest_samples(node, url, max(recent_n, last_n))
+            score_rows = rows[-recent_n:]
+            gate_rows = rows[-last_n:]
+        else:
+            since = now - int(cfg.get("window_minutes") or 45) * 60
+            rows = self.db.samples_since(node, url, since)
+            score_rows = rows
+            gate_rows = rows[-last_n:]
+        return self._score_payload(node, cfg, score_rows, gate_rows, now)
+
+    def node_score(self, node):
+        if node in self.score_cache:
+            return self.score_cache[node]
+        result = self.compute_node_score(node)
+        self.score_cache[node] = result
+        return result
+
+    def eligible(self, node):
+        score = self.node_score(node)
+        return bool(score.get("eligible"))
+
+    # ---- group resolution ----------------------------------------------
+    def groups(self):
+        return {
+            name: proxy
+            for name, proxy in self.proxies.items()
+            if proxy.get("all")
+        }
+
+    def group_profile(self, name):
+        return (self.cfg.data.get("groups") or {}).get(name) or {}
+
+    def candidates(self, name):
+        group = self.proxies.get(name) or {}
+        profile = self.group_profile(name)
+        pool = profile.get("candidates")
+        if isinstance(pool, list) and pool:
+            return [n for n in pool if n in (group.get("all") or [])]
+        return list(group.get("all") or [])
+
+    def _candidate_score(self, name, depth):
+        groups = self.groups()
+        if name in groups:
+            child = self.resolve(name, depth + 1)
+            if not child or child["score"] is None:
+                return None
+            return {
+                "target": name,
+                "kind": "group",
+                "score": child["score"],
+                "path": [name] + child["path"],
+                "child": child,
+            }
+        if is_builtin(name):
+            return None
+        node = self.node_score(name)
+        if node["score"] is None or node["stale"] or not node["recent_pass"]:
+            return None
+        return {
+            "target": name,
+            "kind": "leaf",
+            "score": node["score"],
+            "path": [name],
+            "child": None,
+        }
+
+    def resolve(self, name, depth=0):
+        if depth > 4:
+            return None
+        if name in self.group_cache:
+            return self.group_cache[name]
+        group = self.proxies.get(name)
+        if not group or not group.get("all"):
+            node = self.node_score(name)
+            out = None
+            if (
+                node["score"] is not None
+                and not node["stale"]
+                and node["recent_pass"]
+            ):
+                out = {
+                    "name": name,
+                    "target": name,
+                    "kind": "leaf",
+                    "score": node["score"],
+                    "path": [name],
+                    "qualified_count": 1 if node["qualified"] else 0,
+                }
+            self.group_cache[name] = out
+            return out
+
+        best = None
+        for member in self.candidates(name):
+            cand = self._candidate_score(member, depth)
+            if not cand:
+                continue
+            if best is None or cand["score"] > best["score"]:
+                best = cand
+        out = {
+            "name": name,
+            "target": best["target"] if best else None,
+            "kind": best["kind"] if best else None,
+            "score": best["score"] if best else None,
+            "path": best["path"] if best else [],
+            "qualified_count": len(self.qualified_leaves(name, depth)),
+        }
+        self.group_cache[name] = out
+        return out
+
+    def qualified_leaves(self, name, depth=0):
+        if name in self.qualified_cache:
+            return self.qualified_cache[name]
+        if depth > 4:
+            return set()
+        group = self.proxies.get(name)
+        if not group or not group.get("all"):
+            node = self.node_score(name)
+            out = set()
+            if node["score"] is not None and not node["stale"] and node["qualified"]:
+                out.add(name)
+            self.qualified_cache[name] = out
+            return out
+        groups = self.groups()
+        leaves = set()
+        for member in self.candidates(name):
+            if is_builtin(member):
+                continue
+            if member in groups:
+                leaves |= self.qualified_leaves(member, depth + 1)
+            else:
+                node = self.node_score(member)
+                if node["score"] is not None and not node["stale"] and node["qualified"]:
+                    leaves.add(member)
+        self.qualified_cache[name] = leaves
+        return leaves
+
+    def all_dead(self, name):
+        groups = self.groups()
+        for member in self.candidates(name):
+            if is_builtin(member):
+                continue
+            if member in groups:
+                child = self.resolve(member, 1)
+                if child and child["score"] is not None:
+                    return False
+            else:
+                node = self.node_score(member)
+                if (
+                    node["ok"] > 0
+                    and not node["stale"]
+                    and node["recent_pass"]
+                ):
+                    return False
+        return True
+
+    def current_score(self, name):
+        group = self.proxies.get(name) or {}
+        current = group.get("now")
+        if not current:
+            return 0
+        if current in self.groups():
+            child = self.resolve(current, 1)
+            return child["score"] if child and child["score"] is not None else 0
+        node = self.node_score(current)
+        return node["score"] if node["score"] is not None else 0
+
+    def fallback(self, name):
+        group = self.proxies.get(name) or {}
+        allow_direct = bool(self.cfg.data["fallback"]["allow_direct"])
+        for member in group.get("all") or []:
+            if is_builtin(member):
+                if member.upper() == "DIRECT" and allow_direct:
+                    return {
+                        "target": member,
+                        "kind": "builtin",
+                        "score": 0,
+                        "path": [member],
+                        "qualified_count": 0,
+                    }
+                continue
+            cand = self._candidate_score(member, 1)
+            if cand:
+                return cand
+        return None
+
+    # ---- switching ------------------------------------------------------
+    def dry_run_active(self, now_ts):
+        cfg = self.cfg.data["dry_run"]
+        until = cfg.get("until")
+        if not until:
+            hours = int(cfg.get("hours") or 0)
+            if hours <= 0:
+                return False
+            until = now_ts + hours * 3600
+            cfg["until"] = until
+            self.cfg.save()
+        return now_ts < int(until)
+
+    def evaluate_all(self):
+        groups = self.groups()
+        ordered = sorted(groups.keys(), key=lambda n: -self._group_depth(n, groups))
+        for name in ordered:
+            try:
+                self.evaluate_group(name, groups)
+            except Exception as exc:
+                self.last_error = "evaluate %s: %s" % (name, exc)
+
+    def _group_depth(self, name, groups, seen=None):
+        seen = seen or set()
+        if name in seen or name not in groups:
+            return 0
+        seen.add(name)
+        depth = 0
+        for member in groups[name].get("all") or []:
+            if member in groups:
+                depth = max(depth, 1 + self._group_depth(member, groups, seen))
+        return depth
+
+    def evaluate_group(self, name, groups):
+        cfg = self.cfg.data
+        mode = cfg["mode"]
+        if mode == "off":
+            return
+        group = groups.get(name)
+        if name == "GLOBAL":
+            return
+        if not group or group.get("type") != "Selector":
+            return
+        profile = self.group_profile(name)
+        if not cfg.get("manage_all_groups") and profile.get("enabled") is not True:
+            return
+        state = self.db.get_group_state(name)
+        now_ts = int(time.time())
+        best = self.resolve(name)
+        reason = "score"
+        if not best or best["score"] is None:
+            current_member = group.get("now") in (group.get("all") or [])
+            if current_member and not self.all_dead(name):
+                return
+            best = self.fallback(name)
+            reason = "fallback"
+        if not best or not best.get("target"):
+            return
+        current = group.get("now")
+        if best["target"] == current:
+            if state.get("confirm_count"):
+                state["confirm_count"] = 0
+                self.db.save_group_state(state)
+            return
+        if reason != "fallback" and best.get("score") is not None and best["score"] < int(
+            profile.get("min_score", cfg["scoring"]["qualified_score"])
+        ):
+            return
+        if reason != "fallback" and best.get("qualified_count", 0) < int(
+            profile.get("min_qualified", 0)
+        ):
+            return
+        anti = cfg["anti_flap"]
+        margin = float(profile.get("margin", anti["margin"]))
+        if reason != "fallback" and best.get("score") is not None:
+            delta = float(best["score"]) - float(self.current_score(name))
+            if delta < margin:
+                return
+        frozen = state.get("frozen_until") and now_ts < int(state["frozen_until"])
+        if frozen:
+            return
+        if state.get("last_switch_at") and now_ts - int(
+            state["last_switch_at"]
+        ) < int(anti["cooldown_sec"]):
+            return
+        switches = [t for t in state.get("switches", []) if now_ts - int(t) < 3600]
+        if len(switches) >= int(anti["max_switches_per_hour"]):
+            return
+        if state.get("last_target") == best["target"]:
+            state["confirm_count"] = int(state.get("confirm_count") or 0) + 1
+        else:
+            state["last_target"] = best["target"]
+            state["confirm_count"] = 1
+        self.db.save_group_state(state)
+        if state["confirm_count"] < int(anti["confirm_rounds"]):
+            return
+
+        dry = self.dry_run_active(now_ts) if mode == "switch" else False
+        log_mode = "recommend" if mode == "recommend" else ("dry_run" if dry else "switch")
+        detail = {
+            "scores": best.get("score"),
+            "from": current,
+            "path": best.get("path"),
+            "qualified": best.get("qualified_count"),
+        }
+        if mode == "recommend" or dry:
+            if self.last_logged.get(name) != (best["target"], log_mode):
+                self.db.add_decision(
+                    log_mode, name, current, best["target"], reason, detail
+                )
+                self.last_logged[name] = (best["target"], log_mode)
+            return
+        try:
+            self.client.select(name, best["target"])
+        except Exception as exc:
+            self.last_error = "switch %s: %s" % (name, exc)
+            self.notifier.send("error", "切换失败：%s → %s（%s）" % (name, best["target"], exc))
+            return
+        self.agent_targets[name] = best["target"]
+        switches.append(now_ts)
+        state["last_switch_at"] = now_ts
+        state["switches"] = switches[-20:]
+        state["confirm_count"] = 0
+        self.db.save_group_state(state)
+        self.now_map[name] = best["target"]
+        self.db.add_decision("switch", name, current, best["target"], reason, detail)
+        self.notifier.send(
+            "switch",
+            "已切换：%s\n%s → %s\n分数 %s"
+            % (name, current, best["target"], best.get("score")),
+        )
+
+    # ---- node universe / custom sets -----------------------------------
+    def all_node_map(self):
+        out = {}
+        groups = {
+            name for name, proxy in (self.proxies or {}).items() if proxy.get("all")
+        }
+        for pname, provider in (self.providers or {}).items():
+            if provider.get("vehicleType") == "Compatible":
+                continue
+            for node in provider.get("proxies") or []:
+                name = node.get("name")
+                if name and name not in groups:
+                    out[name] = {"provider": pname}
+        for name, proxy in (self.proxies or {}).items():
+            if not proxy.get("all") and name not in out:
+                out[name] = {"provider": ""}
+        return out
+
+    def get_set(self, set_id):
+        for item in self.cfg.data.get("sets") or []:
+            if item.get("id") == set_id or item.get("name") == set_id:
+                return item
+        return None
+
+    def set_members(self, set_def, seen=None, depth=0):
+        if not set_def:
+            return set()
+        seen = set(seen or set())
+        sid = set_def.get("id") or set_def.get("name") or "?"
+        if sid in seen:
+            raise ValueError("集合循环引用: %s" % sid)
+        if depth > 7:
+            raise ValueError("集合嵌套超过 7 层")
+        seen.add(sid)
+        universe = set(self.all_node_map().keys())
+        op = set_def.get("op")
+        operands = set_def.get("operands") or []
+        if op and operands:
+            results = []
+            for oid in operands:
+                child = self.get_set(oid)
+                if not child:
+                    raise ValueError("集合不存在: %s" % oid)
+                results.append(self.set_members(child, seen, depth + 1))
+            if op == "intersect":
+                members = set(results[0])
+                for item in results[1:]:
+                    members &= item
+            elif op == "diff":
+                members = set(results[0])
+                for item in results[1:]:
+                    members -= item
+            else:
+                members = set()
+                for item in results:
+                    members |= item
+        else:
+            members = set(universe)
+        if set_def.get("manual_only") and not (op and operands):
+            members = set()
+
+        node_map = self.all_node_map()
+        providers = set(set_def.get("include_providers") or [])
+        if providers:
+            members = {
+                n
+                for n in members
+                if node_map.get(n, {}).get("provider") in providers
+            }
+        keywords = [k for k in (set_def.get("include_keywords") or []) if k]
+        if keywords:
+            members = {
+                n
+                for n in members
+                if any(str(k).lower() in n.lower() for k in keywords)
+            }
+        regions = [k for k in (set_def.get("regions") or []) if k]
+        if regions:
+            members = {
+                n
+                for n in members
+                if any(str(k).lower() in n.lower() for k in regions)
+            }
+        excludes = [k for k in (set_def.get("exclude_keywords") or []) if k]
+        if excludes:
+            members = {
+                n
+                for n in members
+                if not any(str(k).lower() in n.lower() for k in excludes)
+            }
+        smin = set_def.get("score_min")
+        smax = set_def.get("score_max")
+        if smin is not None or smax is not None:
+            filtered = set()
+            for node in members:
+                score = self.node_score(node)["score"]
+                if score is None:
+                    continue
+                if smin is not None and float(score) < float(smin):
+                    continue
+                if smax is not None and float(score) > float(smax):
+                    continue
+                filtered.add(node)
+            members = filtered
+        manual_include = set(set_def.get("manual_include") or [])
+        manual_exclude = set(set_def.get("manual_exclude") or [])
+        members |= manual_include & universe
+        members -= manual_exclude
+        return members
+
+    def set_metrics(self, set_def):
+        sid = set_def.get("id") or set_def.get("name") or "?"
+        if sid in self.set_cache:
+            return self.set_cache[sid]
+        members = sorted(self.set_members(set_def))
+        scores = []
+        latency_scores = []
+        stability_scores = []
+        success_scores = []
+        qualified = 0
+        fail = total = 0
+        medians = []
+        url = self.cfg.data["sampling"]["test_url"]
+        since = int(time.time()) - int(
+            self.cfg.data["scoring"]["window_minutes"]
+        ) * 60
+        for node in members:
+            info = self.node_score(node)
+            if info["score"] is not None:
+                scores.append(info["score"])
+            if info["latency"] is not None:
+                latency_scores.append(info["latency"])
+            if info["stability"] is not None:
+                stability_scores.append(info["stability"])
+            if info["success"] is not None:
+                success_scores.append(info["success"])
+            if info["qualified"]:
+                qualified += 1
+            rows = self.db.samples_since(node, url, since)
+            total += len(rows)
+            fail += sum(1 for row in rows if not row["ok"])
+            delays = sorted(r["delay"] for r in rows if r["ok"] and r["delay"])
+            if delays:
+                medians.append(delays[len(delays) // 2])
+        up, down = self.traffic_bytes(members, "today", 1)
+        month_up, month_down = self.traffic_bytes(members, "month", 1)
+        out = {
+            "id": sid,
+            "name": set_def.get("name") or sid,
+            "count": len(members),
+            "qualified": qualified,
+            "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
+            "best_score": max(scores) if scores else None,
+            "min_score": min(scores) if scores else None,
+            "fail_rate": round(100.0 * fail / total, 1) if total else None,
+            "avg_latency_ms": round(sum(medians) / len(medians)) if medians else None,
+            "best_latency_ms": min(medians) if medians else None,
+            "connections": sum(self.connections_cache.get(n, 0) for n in members),
+            "traffic_today_gb": round((up + down) / (1024.0 ** 3), 3),
+            "traffic_month_gb": round((month_up + month_down) / (1024.0 ** 3), 3),
+            "members": members,
+        }
+        self.set_cache[sid] = out
+        return out
+
+    def sets_summary(self):
+        out = []
+        for item in self.cfg.data.get("sets") or []:
+            try:
+                out.append(self.set_metrics(item))
+            except Exception as exc:
+                out.append(
+                    {
+                        "id": item.get("id") or item.get("name"),
+                        "name": item.get("name"),
+                        "error": str(exc),
+                    }
+                )
+        return out
+
+    def scope_nodes(self, scope_type, scope_name):
+        scope_type = (scope_type or "kernel").lower()
+        if scope_type == "group":
+            return sorted(set(self._leaf_names(scope_name)))
+        if scope_type == "provider":
+            return [
+                n.get("name")
+                for n in (self.providers.get(scope_name, {}) or {}).get(
+                    "proxies"
+                )
+                or []
+                if n.get("name")
+            ]
+        if scope_type == "set":
+            set_def = self.get_set(scope_name)
+            return sorted(self.set_members(set_def)) if set_def else []
+        if scope_type == "node":
+            return [scope_name] if scope_name else []
+        return list(self.all_node_map().keys())
+
+    # ---- traffic / quota ------------------------------------------------
+    def month_window(self, reset_day=1):
+        today = datetime.date.today()
+        reset = max(1, int(reset_day or 1))
+
+        def clamped(year, month):
+            return min(reset, calendar.monthrange(year, month)[1])
+
+        if today.day >= reset:
+            start = datetime.date(
+                today.year, today.month, clamped(today.year, today.month)
+            )
+        else:
+            year, month = today.year, today.month - 1
+            if month == 0:
+                year, month = year - 1, 12
+            start = datetime.date(year, month, clamped(year, month))
+        return start.isoformat(), today.isoformat()
+
+    def traffic_bytes(self, nodes, period="today", reset_day=1):
+        today = datetime.date.today().isoformat()
+        if period == "month":
+            start, end = self.month_window(reset_day)
+        else:
+            start = end = today
+        return self.db.traffic_sum(nodes, start, end)
+
+    def quota_key(self, scope_type, scope_name):
+        if (scope_type or "kernel") in ("kernel", "global", ""):
+            return "global"
+        return "%s:%s" % (scope_type, scope_name)
+
+    def quota_usage(self, scope_type, scope_name, period="today"):
+        key = self.quota_key(scope_type, scope_name)
+        quota = (self.cfg.data.get("traffic_quotas") or {}).get(key) or {}
+        nodes = self.scope_nodes(scope_type, scope_name)
+        reset_day = quota.get("reset_day") or 1
+        up, down = self.traffic_bytes(nodes, period, reset_day)
+        auto_gb = round((up + down) / (1024.0 ** 3), 3)
+        if period == "month":
+            limit = quota.get("monthly_limit_gb")
+            manual = quota.get("manual_used_monthly_gb")
+            manual_key = quota.get("manual_monthly_key")
+            current_key = self.month_window(reset_day)[0]
+        else:
+            limit = quota.get("daily_limit_gb")
+            manual = quota.get("manual_used_daily_gb")
+            manual_key = quota.get("manual_daily_key")
+            current_key = datetime.date.today().isoformat()
+        used = (
+            float(manual)
+            if manual is not None and manual_key == current_key
+            else auto_gb
+        )
+        remaining = None
+        pct = None
+        if limit:
+            remaining = round(float(limit) - used, 3)
+            pct = round(100.0 * remaining / float(limit), 1)
+        return {
+            "key": key,
+            "period": period,
+            "limit_gb": limit,
+            "auto_used_gb": auto_gb,
+            "used_gb": round(used, 3),
+            "remaining_gb": remaining,
+            "remaining_pct": pct,
+            "manual": manual is not None and manual_key == current_key,
+            "expire_days": self._days_until(quota.get("expire_at")),
+        }
+
+    # ---- rules ----------------------------------------------------------
+    def _leaf_names(self, name, depth=0, seen=None):
+        seen = seen or set()
+        if depth > 5 or name in seen:
+            return []
+        seen.add(name)
+        group = self.proxies.get(name)
+        if not group or not group.get("all"):
+            return [name]
+        out = []
+        for member in self.candidates(name):
+            if is_builtin(member):
+                continue
+            out.extend(self._leaf_names(member, depth + 1, seen))
+        return out
+
+    def leaf_scores(self, name, depth=0):
+        if depth > 5:
+            return {}
+        group = self.proxies.get(name)
+        if not group or not group.get("all"):
+            node = self.node_score(name)
+            if (
+                node["score"] is not None
+                and not node["stale"]
+                and node["recent_pass"]
+            ):
+                return {name: node}
+            return {}
+        out = {}
+        groups = self.groups()
+        for member in self.candidates(name):
+            if is_builtin(member):
+                continue
+            if member in groups:
+                out.update(self.leaf_scores(member, depth + 1))
+            else:
+                node = self.node_score(member)
+                if (
+                    node["score"] is not None
+                    and not node["stale"]
+                    and node["recent_pass"]
+                ):
+                    out[member] = node
+        return out
+
+    def _node_provider_map(self):
+        mapping = {}
+        for pname, provider in (self.providers or {}).items():
+            for node in provider.get("proxies") or []:
+                name = node.get("name")
+                if name:
+                    mapping[name] = pname
+        return mapping
+
+    def refresh_connections(self, force=False):
+        now = time.time()
+        if not force and now - self.conn_last_fetch < 15:
+            return
+        self.conn_last_fetch = now
+        try:
+            data = self.client.get_connections() or {}
+            provider_of = self._node_provider_map()
+            conns = data.get("connections") or []
+            up = down = 0
+            counts = {}
+            provider_delta = {}
+            node_delta = {}
+            prev_map = {}
+            for conn in conns:
+                cid = str(conn.get("id") or "")
+                cur_up = int(conn.get("upload") or 0)
+                cur_down = int(conn.get("download") or 0)
+                prev = self.conn_prev.get(cid)
+                if prev:
+                    delta_up = max(0, cur_up - prev[0])
+                    delta_down = max(0, cur_down - prev[1])
+                else:
+                    # Start counting from the next poll so bytes transferred
+                    # before the agent started are not charged to today's quota.
+                    delta_up = 0
+                    delta_down = 0
+                up += delta_up
+                down += delta_down
+                prev_map[cid] = (cur_up, cur_down)
+                chain = (conn.get("chains") or [""])[0]
+                if chain:
+                    counts[chain] = counts.get(chain, 0) + 1
+                    item = node_delta.setdefault(chain, [0, 0])
+                    item[0] += delta_up
+                    item[1] += delta_down
+                provider = provider_of.get(chain, "")
+                if provider:
+                    item = provider_delta.setdefault(provider, [0, 0])
+                    item[0] += delta_up
+                    item[1] += delta_down
+            self.conn_prev = prev_map
+            self.connections_cache = counts
+            ts = int(time.time())
+            rows = [
+                (ts, "traffic_up", up),
+                (ts, "traffic_down", down),
+                (ts, "connections", len(conns)),
+            ]
+            for provider, (p_up, p_down) in provider_delta.items():
+                rows.append((ts, "provider_up:" + provider, p_up))
+                rows.append((ts, "provider_down:" + provider, p_down))
+            self.db.add_metrics(rows)
+            today = time.strftime("%Y-%m-%d")
+            self.db.add_traffic_daily(today, node_delta)
+        except Exception as exc:
+            self.last_error = "connections: %s" % exc
+
+    def record_group_metrics(self, now):
+        if now - self.last_group_metrics < 300:
+            return
+        self.last_group_metrics = now
+        rows = []
+        selections = []
+        for name, group in self.groups().items():
+            if name == "GLOBAL":
+                continue
+            resolved = self.resolve(name)
+            if resolved and resolved.get("score") is not None:
+                rows.append((now, "group_score:" + name, float(resolved["score"])))
+            rows.append(
+                (
+                    now,
+                    "group_qualified:" + name,
+                    float((resolved or {}).get("qualified_count") or 0),
+                )
+            )
+            rows.append(
+                (
+                    now,
+                    "group_connections:" + name,
+                    float(self.group_connection_count(name)),
+                )
+            )
+            current = group.get("now")
+            if current:
+                selections.append((name, current))
+        for set_def in self.cfg.data.get("sets") or []:
+            try:
+                metrics = self.set_metrics(set_def)
+            except Exception:
+                continue
+            sid = metrics.get("id")
+            if not sid:
+                continue
+            if metrics.get("avg_score") is not None:
+                rows.append((now, "set_score:" + sid, float(metrics["avg_score"])))
+            rows.append((now, "set_qualified:" + sid, float(metrics.get("qualified") or 0)))
+            rows.append((now, "set_connections:" + sid, float(metrics.get("connections") or 0)))
+        self.db.add_metrics(rows)
+        self.db.add_selections(now, selections)
+
+    def record_node_snapshots(self, now):
+        interval = max(
+            60,
+            int(self.cfg.data["sampling"].get("snapshot_interval_sec") or 300),
+        )
+        if now - self.last_node_snapshots < interval:
+            return
+        self.last_node_snapshots = now
+        groups = self.groups()
+        rows = []
+        for node in self.all_node_map():
+            if node in groups or is_builtin(node):
+                continue
+            info = self.node_score(node)
+            if info["score"] is None:
+                continue
+            rows.append(
+                (
+                    now,
+                    node,
+                    info["score"],
+                    info["latency"],
+                    info["stability"],
+                    info["success"],
+                    info["samples"],
+                    1 if info["recent_pass"] else 0,
+                )
+            )
+        if rows:
+            self.db.insert_node_snapshots(rows)
+
+    def group_connection_count(self, name):
+        return sum(self.connections_cache.get(n, 0) for n in self._leaf_names(name))
+
+    def _days_until(self, value):
+        if not value:
+            return None
+        try:
+            as_str = str(value)
+            if as_str.isdigit():
+                ts = float(as_str)
+                if ts > 10 ** 12:
+                    ts /= 1000
+                return round((ts - time.time()) / 86400, 1)
+            from datetime import datetime
+
+            dt = datetime.strptime(as_str[:10], "%Y-%m-%d")
+            return round((dt.timestamp() - time.time()) / 86400, 1)
+        except Exception:
+            return None
+
+    def rule_metrics(self, rule):
+        group_name = rule.get("group") or ""
+        metrics = {"time_window": time.strftime("%H:%M")}
+        leaves = self.leaf_scores(group_name) if group_name else {}
+        scores = [v["score"] for v in leaves.values()]
+        metrics["group_avg_score"] = (
+            round(sum(scores) / len(scores), 1) if scores else None
+        )
+        metrics["group_min_score"] = min(scores) if scores else None
+        metrics["group_qualified_count"] = (
+            len(self.qualified_leaves(group_name)) if group_name else 0
+        )
+        metrics["group_connections"] = (
+            self.group_connection_count(group_name) if group_name else 0
+        )
+        resolved = self.resolve(group_name) if group_name else None
+        metrics["current_score"] = (
+            self.current_score(group_name) if group_name else None
+        )
+        if (
+            resolved
+            and resolved.get("score") is not None
+            and metrics["current_score"] is not None
+        ):
+            metrics["score_delta"] = round(
+                float(resolved["score"]) - float(metrics["current_score"]), 1
+            )
+        else:
+            metrics["score_delta"] = None
+        total = fail = 0
+        if group_name:
+            url = self.cfg.data["sampling"]["test_url"]
+            since = int(time.time()) - int(
+                self.cfg.data["scoring"]["window_minutes"]
+            ) * 60
+            for node in set(self._leaf_names(group_name)):
+                rows = self.db.samples_since(node, url, since)
+                total += len(rows)
+                fail += sum(1 for row in rows if not row["ok"])
+        metrics["group_fail_rate"] = (
+            round(100.0 * fail / total, 1) if total else None
+        )
+        provider_name = rule.get("provider") or ""
+        if provider_name:
+            info = (self.cfg.data.get("providers_manual") or {}).get(
+                provider_name
+            ) or {}
+            total_gb = float(info.get("total_gb") or 0)
+            used_gb = float(info.get("used_gb") or 0)
+            metrics["provider_remaining_pct"] = (
+                round(100.0 * (total_gb - used_gb) / total_gb, 1)
+                if total_gb > 0
+                else None
+            )
+            metrics["provider_expire_days"] = self._days_until(
+                info.get("expire_at")
+            )
+        return metrics
+
+    def evaluate_rules(self):
+        # Legacy rules (no `actions` list). v2 rules are handled by
+        # evaluate_rules_v2; both can coexist while the UI migrates.
+        rules = [
+            r
+            for r in (self.cfg.data.get("rules") or [])
+            if not r.get("actions")
+        ]
+        if not rules:
+            return None
+        if "group_connections" in json.dumps(rules):
+            self.refresh_connections()
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("enabled") is False:
+                continue
+            try:
+                metrics = self.rule_metrics(rule)
+                if not eval_condition(rule.get("condition"), metrics):
+                    continue
+            except Exception as exc:
+                self.last_error = "rule: %s" % exc
+                continue
+            self.execute_rule_action(rule, metrics)
+            return rule.get("name") or rule.get("id")
+        return None
+
+    def rules_test(self, rules=None):
+        rules = rules if rules is not None else self.cfg.data.get("rules") or []
+        if "group_connections" in json.dumps(rules):
+            self.refresh_connections(force=True)
+        out = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            metrics = self.rule_metrics(rule)
+            out.append(
+                {
+                    "name": rule.get("name") or rule.get("id"),
+                    "matched": eval_condition(rule.get("condition"), metrics),
+                    "metrics": metrics,
+                }
+            )
+        return out
+
+    def execute_rule_action(self, rule, metrics):
+        action = rule.get("action") or {}
+        action_type = action.get("type") or "switch"
+        name = rule.get("name") or rule.get("id") or "rule"
+        target_group = action.get("group") or rule.get("group")
+        if action_type == "alert":
+            self.db.add_decision(
+                "recommend", target_group or "-", "", "", "rule_alert:%s" % name, metrics
+            )
+            self.notifier.send("rule", "规则命中：%s" % name)
+            return
+        if self.cfg.data["mode"] == "off" or not target_group:
+            return
+        to = action.get("to") or "best_leaf"
+        target = None
+        if isinstance(to, str) and to.startswith("group:"):
+            target = to.split(":", 1)[1]
+        elif isinstance(to, str) and to.startswith("node:"):
+            target = to.split(":", 1)[1]
+        elif to == "best_child":
+            resolved = self.resolve(target_group)
+            target = resolved["target"] if resolved else None
+        elif to == "best_leaf":
+            leaves = self.leaf_scores(target_group)
+            target = (
+                max(leaves, key=lambda node: leaves[node]["score"])
+                if leaves
+                else None
+            )
+        elif isinstance(to, dict):
+            target = to.get("name")
+        elif isinstance(to, str) and to not in ("best_child", "best_leaf"):
+            target = to
+        if not target:
+            return
+        self.apply_switch(
+            target_group,
+            target,
+            "rule:%s" % name,
+            {"rule": name, "metrics": metrics},
+        )
+
+    def unfreeze_group(self, group, reset_anti_flap=False, evaluate=False):
+        state = self.db.get_group_state(group)
+        state["frozen_until"] = None
+        if reset_anti_flap:
+            state["last_switch_at"] = None
+            state["switches"] = []
+            state["confirm_count"] = 0
+            state["last_target"] = None
+        self.db.save_group_state(state)
+        self.db.add_decision(
+            "manual",
+            group,
+            "",
+            "",
+            "manual_unfreeze",
+            {"reset_anti_flap": reset_anti_flap, "evaluate": evaluate},
+        )
+        self.notifier.send("freeze", "已解除冻结：%s" % group)
+        result = {"ok": True, "group": group, "frozen_until": None}
+        if evaluate:
+            groups = self.groups()
+            if group in groups:
+                self.evaluate_group(group, groups)
+                result["evaluated"] = True
+        return result
+
+    def apply_switch(self, group_name, target, reason, detail, ignore_freeze=False):
+        group = self.proxies.get(group_name) or {}
+        if not group or group.get("type") != "Selector":
+            return False
+        if target == group.get("now"):
+            return False
+        if self.resource_paused or self.cfg.data["mode"] == "off":
+            return False
+        now_ts = int(time.time())
+        state = self.db.get_group_state(group_name)
+        if (
+            not ignore_freeze
+            and state.get("frozen_until")
+            and now_ts < int(state["frozen_until"])
+        ):
+            return False
+        mode = self.cfg.data["mode"]
+        dry = self.dry_run_active(now_ts) if mode == "switch" else False
+        log_mode = "recommend" if mode == "recommend" else ("dry_run" if dry else "switch")
+        if self.cfg.data["mode"] == "recommend" or dry:
+            self.db.add_decision(
+                log_mode, group_name, group.get("now"), target, reason, detail
+            )
+            return False
+        anti = self.cfg.data["anti_flap"]
+        if state.get("last_switch_at") and now_ts - int(
+            state["last_switch_at"]
+        ) < int(anti["cooldown_sec"]):
+            return False
+        switches = [t for t in state.get("switches", []) if now_ts - int(t) < 3600]
+        if len(switches) >= int(anti["max_switches_per_hour"]):
+            return False
+        try:
+            self.client.select(group_name, target)
+        except Exception as exc:
+            self.last_error = "rule switch %s: %s" % (group_name, exc)
+            self.notifier.send(
+                "error", "规则切换失败：%s → %s（%s）" % (group_name, target, exc)
+            )
+            return False
+        self.agent_targets[group_name] = target
+        switches.append(now_ts)
+        state["last_switch_at"] = now_ts
+        state["switches"] = switches[-20:]
+        state["confirm_count"] = 0
+        self.db.save_group_state(state)
+        self.now_map[group_name] = target
+        self.db.add_decision(
+            "switch", group_name, group.get("now"), target, reason, detail
+        )
+        self.notifier.send(
+            "switch",
+            "规则切换：%s\n%s → %s\n原因 %s"
+            % (group_name, group.get("now"), target, reason),
+        )
+        return True
+
+    # ---- rules v2 -------------------------------------------------------
+    def rule_by_id(self, rule_id):
+        for rule in self.cfg.data.get("rules") or []:
+            if rule.get("id") == rule_id or rule.get("name") == rule_id:
+                return rule
+        return None
+
+    def _children(self, node):
+        if not isinstance(node, dict):
+            return []
+        return node.get("items") or node.get("conditions") or []
+
+    def _cond_depth(self, node, depth=1):
+        if not isinstance(node, dict):
+            return depth
+        children = self._children(node)
+        if not children:
+            return depth
+        return max(self._cond_depth(child, depth + 1) for child in children)
+
+    def _collect_refs(self, node, out=None):
+        out = out if out is not None else []
+        if not isinstance(node, dict):
+            return out
+        if node.get("type") == "ref" and node.get("rule_id"):
+            out.append(node["rule_id"])
+        for child in self._children(node):
+            self._collect_refs(child, out)
+        return out
+
+    def _ref_chain_depth(self, rule, stack=None, depth=1):
+        stack = list(stack or [])
+        rid = rule.get("id") or rule.get("name")
+        if rid in stack:
+            return 999
+        stack.append(rid)
+        result = depth
+        for ref_id in self._collect_refs(rule.get("condition") or {}):
+            child = self.rule_by_id(ref_id)
+            if child:
+                result = max(
+                    result, self._ref_chain_depth(child, stack, depth + 1)
+                )
+        return result
+
+    def _has_ref_cycle(self, rule, stack=None):
+        stack = list(stack or [])
+        rid = rule.get("id") or rule.get("name")
+        if rid in stack:
+            return True
+        stack.append(rid)
+        for ref_id in self._collect_refs(rule.get("condition") or {}):
+            child = self.rule_by_id(ref_id)
+            if child and self._has_ref_cycle(child, stack):
+                return True
+        return False
+
+    def validate_rule_v2(self, rule):
+        errors = []
+        warnings = []
+        if not isinstance(rule, dict):
+            return ["规则必须是对象"], []
+        name = rule.get("name") or rule.get("id") or "未命名"
+        priority = rule.get("priority")
+        if priority is not None:
+            try:
+                value = int(priority)
+                if value < 1 or value > 9:
+                    errors.append("%s: 优先级必须在 1–9 之间" % name)
+            except (TypeError, ValueError):
+                errors.append("%s: 优先级必须是 1–9 的整数" % name)
+        condition = rule.get("condition")
+        if not isinstance(condition, dict):
+            errors.append("%s: 缺少条件" % name)
+        elif self._cond_depth(condition) > 7:
+            errors.append("%s: 条件嵌套超过 7 层" % name)
+        refs = self._collect_refs(condition)
+        if len(refs) > 7:
+            errors.append("%s: 引用的子规则超过 7 个" % name)
+        for ref_id in refs:
+            if not self.rule_by_id(ref_id):
+                errors.append("%s: 子规则不存在 %s" % (name, ref_id))
+        if self._has_ref_cycle(rule):
+            errors.append("%s: 子规则循环引用" % name)
+        elif self._ref_chain_depth(rule) > 7:
+            errors.append("%s: 子规则嵌套超过 7 层" % name)
+        actions = rule.get("actions") or []
+        if not actions:
+            errors.append("%s: 没有动作" % name)
+        global_rule = rule.get("rule_type") == "global"
+        for action in actions:
+            if action.get("type") == "switch_group":
+                group = action.get("group")
+                if not group:
+                    errors.append("%s: 切换动作没有目标组" % name)
+                    continue
+                if self.proxies:
+                    if group not in self.groups():
+                        errors.append("%s: 目标组不存在 %s" % (name, group))
+                    elif not self.group_enabled(group):
+                        errors.append(
+                            "%s: 目标组未启用（先在“设置 → 按组管理”勾选）: %s"
+                            % (name, group)
+                        )
+                    else:
+                        to = action.get("to") or ""
+                        groups_now = self.groups()
+                        direct = self._direct_members(group)
+                        if isinstance(to, str):
+                            if to == "best_leaf":
+                                if not [
+                                    n for n in direct if n not in groups_now
+                                ]:
+                                    errors.append(
+                                        "%s: %s 没有可直接选择的叶子节点，请改用“最佳子组”或“沿路径切换”"
+                                        % (name, group)
+                                    )
+                            elif to == "best_child":
+                                if not [n for n in direct if n in groups_now]:
+                                    errors.append(
+                                        "%s: %s 没有可直接选择的子组，请改用“最佳叶子”或“沿路径切换”"
+                                        % (name, group)
+                                    )
+                            elif to == "best_path":
+                                detail = self.resolve_action_target_detail(
+                                    group, to
+                                )
+                                if not detail.get("steps"):
+                                    warnings.append(
+                                        "%s: %s 当前没有可用路径：%s"
+                                        % (
+                                            name,
+                                            group,
+                                            detail.get("note") or "无可用成员",
+                                        )
+                                    )
+                            elif to.startswith("group:"):
+                                target = to.split(":", 1)[1]
+                                if target not in direct or target not in groups_now:
+                                    errors.append(
+                                        "%s: %s 不是 %s 的直接子组"
+                                        % (name, target, group)
+                                    )
+                            elif to.startswith("node:"):
+                                target = to.split(":", 1)[1]
+                                if target not in direct or target in groups_now:
+                                    errors.append(
+                                        "%s: %s 不是 %s 的直接叶子节点"
+                                        % (name, target, group)
+                                    )
+                        if isinstance(to, str) and to.startswith("set:"):
+                            set_def = self.get_set(to.split(":", 1)[1])
+                            if set_def:
+                                try:
+                                    members = self.set_members(set_def)
+                                except Exception as exc:
+                                    errors.append("%s: %s" % (name, exc))
+                                    members = set()
+                                selectable = set(
+                                    (self.proxies.get(group) or {}).get("all") or []
+                                )
+                                if members and not (members & selectable):
+                                    warnings.append(
+                                        "%s: 集合里没有属于 %s 的节点，执行时会跳过"
+                                        % (name, group)
+                                    )
+        for node in self._walk_metric_nodes(condition):
+            scope = node.get("scope") or {}
+            if global_rule and not node.get("scope"):
+                errors.append(
+                    "%s: 全局规则的条件必须显式选择数据源（组/机场/集合）" % name
+                )
+            if scope.get("type") == "set":
+                set_def = self.get_set(scope.get("name"))
+                if not set_def:
+                    errors.append("%s: 集合不存在 %s" % (name, scope.get("name")))
+                else:
+                    try:
+                        if not self.set_members(set_def):
+                            warnings.append(
+                                "%s: 集合 %s 当前没有命中节点"
+                                % (name, scope.get("name"))
+                            )
+                    except Exception as exc:
+                        errors.append("%s: %s" % (name, exc))
+            metric = node.get("metric") or ""
+            if metric.startswith("traffic_"):
+                key = self.quota_key(
+                    (scope or {}).get("type") or "", (scope or {}).get("name") or ""
+                )
+                quota = (self.cfg.data.get("traffic_quotas") or {}).get(key) or {}
+                period = node.get("period") or "today"
+                limit = (
+                    quota.get("daily_limit_gb")
+                    if period == "today"
+                    else quota.get("monthly_limit_gb")
+                )
+                if not limit:
+                    warnings.append(
+                        "%s: %s 未配置额度，该条件不会成立"
+                        % (name, key)
+                    )
+            try:
+                value = float(node.get("value"))
+                if metric in ("group_avg_score", "avg_score", "current_score") and not (
+                    -100 <= value <= 100
+                ):
+                    warnings.append("%s: 分数阈值超出 0-100" % name)
+                if metric and "pct" in metric and not (-100 <= value <= 100):
+                    warnings.append("%s: 百分比阈值超出 0-100" % name)
+            except (TypeError, ValueError):
+                pass
+        return errors, warnings
+
+    def _walk_metric_nodes(self, node):
+        if not isinstance(node, dict):
+            return
+        if node.get("metric"):
+            yield node
+        for child in self._children(node):
+            yield from self._walk_metric_nodes(child)
+
+    def _metric_rows(self, node, window_minutes=None):
+        cfg = self.cfg.data["scoring"]
+        url = self.cfg.data["sampling"]["test_url"]
+        if cfg.get("score_mode") == "recent":
+            return self.db.latest_samples(
+                node, url, max(1, int(cfg.get("recent_n") or 4))
+            )
+        minutes = int(window_minutes or cfg["window_minutes"])
+        return self.db.samples_since(node, url, int(time.time()) - minutes * 60)
+
+    def metric_value_v2(
+        self,
+        metric,
+        scope,
+        period="today",
+        window_minutes=None,
+        compare_scope=None,
+    ):
+        scope_type = (scope or {}).get("type") or "group"
+        scope_name = (scope or {}).get("name") or ""
+        nodes = self.scope_nodes(scope_type, scope_name)
+        infos = [self.node_score(node) for node in nodes]
+        scores = [i["score"] for i in infos if i["score"] is not None]
+        eligible_scores = [
+            i["score"]
+            for i in infos
+            if i["score"] is not None and i.get("eligible")
+        ]
+        qualified = sum(1 for i in infos if i["qualified"])
+        avg = round(sum(scores) / len(scores), 1) if scores else None
+        if metric in ("connections", "group_connections"):
+            return sum(self.connections_cache.get(n, 0) for n in nodes)
+        if metric in ("group_avg_score", "avg_score"):
+            return avg
+        if metric == "best_score":
+            return max(eligible_scores) if eligible_scores else None
+        if metric in ("group_min_score", "min_score"):
+            return min(scores) if scores else None
+        if metric in ("group_qualified_count", "qualified_count"):
+            return qualified
+        if metric in ("best_score_delta", "avg_score_delta"):
+            other = compare_scope or {}
+            other_type = (other.get("type") or scope_type) or "group"
+            other_name = other.get("name") or ""
+            other_infos = [
+                self.node_score(node)
+                for node in self.scope_nodes(other_type, other_name)
+            ]
+            other_scores = [
+                i["score"] for i in other_infos if i["score"] is not None
+            ]
+            other_eligible = [
+                i["score"]
+                for i in other_infos
+                if i["score"] is not None and i.get("eligible")
+            ]
+            if metric == "best_score_delta":
+                left = max(eligible_scores) if eligible_scores else None
+                right = max(other_eligible) if other_eligible else None
+            else:
+                left = avg
+                right = (
+                    round(sum(other_scores) / len(other_scores), 1)
+                    if other_scores
+                    else None
+                )
+            if left is None or right is None:
+                return None
+            return round(float(left) - float(right), 1)
+        if metric in ("avg_latency_ms", "best_latency_ms"):
+            medians = []
+            for node in nodes:
+                rows = self._metric_rows(node, window_minutes)
+                delays = sorted(
+                    r["delay"] for r in rows if r["ok"] and r["delay"]
+                )
+                if delays:
+                    medians.append(delays[len(delays) // 2])
+            if not medians:
+                return None
+            if metric == "best_latency_ms":
+                return min(medians)
+            return round(sum(medians) / len(medians))
+        if metric in ("group_fail_rate", "fail_rate"):
+            total = fail = 0
+            for node in nodes:
+                rows = self._metric_rows(node, window_minutes)
+                total += len(rows)
+                fail += sum(1 for row in rows if not row["ok"])
+            return round(100.0 * fail / total, 1) if total else None
+        if metric == "time_window":
+            return time.strftime("%H:%M")
+        if metric == "current_score":
+            return self.current_score(scope_name) if scope_type == "group" else None
+        if metric == "score_delta":
+            if scope_type != "group":
+                return None
+            resolved = self.resolve(scope_name)
+            current = self.current_score(scope_name)
+            if resolved and resolved.get("score") is not None:
+                return round(float(resolved["score"]) - float(current), 1)
+            return None
+        if metric in (
+            "traffic_used_gb",
+            "traffic_remaining_gb",
+            "traffic_remaining_pct",
+        ):
+            usage = self.quota_usage(scope_type, scope_name, period)
+            key = {
+                "traffic_used_gb": "used_gb",
+                "traffic_remaining_gb": "remaining_gb",
+                "traffic_remaining_pct": "remaining_pct",
+            }[metric]
+            return usage.get(key)
+        if metric in ("provider_remaining_pct", "provider_expire_days"):
+            usage = self.quota_usage(scope_type, scope_name, period)
+            return (
+                usage.get("remaining_pct")
+                if metric == "provider_remaining_pct"
+                else usage.get("expire_days")
+            )
+        groups = self.groups()
+        if scope_type == "group" and scope_name in groups:
+            direct = [
+                n for n in self.candidates(scope_name) if not is_builtin(n)
+            ]
+            direct_leaves = [n for n in direct if n not in groups]
+            child_groups = [n for n in direct if n in groups]
+            usable_leaves = [
+                n
+                for n in direct_leaves
+                if self.node_score(n).get("eligible")
+            ]
+            usable_children = []
+            for child in child_groups:
+                resolved = self.resolve(child)
+                if resolved and resolved.get("score") is not None:
+                    usable_children.append(child)
+            usable = len(usable_leaves) + len(usable_children)
+            healthy = len(self.leaf_scores(scope_name))
+            if metric == "group_usable_count":
+                return usable
+            if metric == "group_healthy_count":
+                return healthy
+            if metric == "group_direct_leaf_count":
+                return len(direct_leaves)
+            if metric == "group_child_count":
+                return len(child_groups)
+        if metric in ("group_usable_count", "set_usable_count"):
+            return len([i for i in infos if i.get("eligible")])
+        if metric in ("group_healthy_count", "set_healthy_count"):
+            return len([i for i in infos if i.get("eligible")])
+        if metric == "node_count":
+            return len(nodes)
+        return None
+
+    def eval_condition_v2(
+        self, node, rule, depth=0, stack=None, annotate=True
+    ):
+        stack = stack or []
+        if depth > 8 or not isinstance(node, dict):
+            return {"type": "invalid", "pass": False}
+        node_type = node.get("type")
+        if node_type in ("and", "or", "not") or self._children(node):
+            children = []
+            for child in self._children(node):
+                children.append(
+                    self.eval_condition_v2(child, rule, depth + 1, stack, annotate)
+                )
+            if node_type == "not" or node.get("logic") == "not":
+                passed = not (children[0]["pass"] if children else False)
+            elif node_type == "or" or node.get("logic") == "any":
+                passed = any(child["pass"] for child in children)
+            else:
+                passed = all(child["pass"] for child in children)
+            return {
+                "type": node_type or "and",
+                "pass": passed,
+                "items": children,
+            }
+        if node_type == "ref":
+            ref_id = node.get("rule_id")
+            if not ref_id or ref_id in stack or len(stack) >= 7:
+                return {"type": "ref", "rule_id": ref_id, "pass": False}
+            ref_rule = self.rule_by_id(ref_id)
+            if not ref_rule:
+                return {"type": "ref", "rule_id": ref_id, "pass": False}
+            result = self.eval_condition_v2(
+                ref_rule.get("condition") or {},
+                ref_rule,
+                depth + 1,
+                stack + [ref_id],
+                annotate,
+            )
+            return {"type": "ref", "rule_id": ref_id, "pass": result["pass"], "child": result}
+        # metric leaf (new or legacy)
+        metric = node.get("metric")
+        scope = node.get("scope") or {
+            "type": "group",
+            "name": rule.get("group") or "",
+        }
+        actual = self.metric_value_v2(
+            metric,
+            scope,
+            node.get("period") or "today",
+            node.get("window_minutes"),
+            node.get("compare_scope"),
+        )
+        passed = compare(actual, node.get("op", "lt"), node.get("value"))
+        out = {
+            "type": "metric",
+            "metric": metric,
+            "scope": scope,
+            "compare_scope": node.get("compare_scope"),
+            "op": node.get("op", "lt"),
+            "value": node.get("value"),
+            "actual": actual,
+            "pass": passed,
+        }
+        if scope.get("type") == "set":
+            set_def = self.get_set(scope.get("name"))
+            if set_def:
+                try:
+                    members = sorted(self.set_members(set_def))
+                    out["matched_nodes"] = members[:50]
+                    out["matched_count"] = len(members)
+                except Exception:
+                    out["matched_nodes"] = []
+        return out
+
+    def rule_targets(self, rule):
+        targets = []
+        for action in rule.get("actions") or []:
+            if action.get("type") == "switch_group" and action.get("group"):
+                if action["group"] not in targets:
+                    targets.append(action["group"])
+        return targets
+
+    def check_rule_v2(self, rule, update_state=True):
+        rule_id = rule.get("id") or rule.get("name") or "?"
+        now = int(time.time())
+        result = self.eval_condition_v2(
+            rule.get("condition") or {}, rule, 0, [], True
+        )
+        state = self.db.get_rule_state(rule_id)
+        for_minutes = int(rule.get("for_minutes") or 0)
+        ready = bool(result["pass"])
+        reason = "ok" if ready else "condition_false"
+        if ready and for_minutes > 0:
+            true_since = state.get("true_since") or now
+            if update_state and not state.get("true_since"):
+                state["true_since"] = true_since
+                self.db.save_rule_state(state)
+            if now - int(true_since) < for_minutes * 60:
+                ready = False
+                reason = "waiting_duration"
+        if not ready and not result["pass"] and update_state and state.get("true_since"):
+            state["true_since"] = None
+            self.db.save_rule_state(state)
+        cooldown = int(rule.get("cooldown_sec") or 0)
+        if ready and cooldown and state.get("last_fire"):
+            if now - int(state["last_fire"]) < cooldown:
+                ready = False
+                reason = "cooldown"
+        return {
+            "ready": ready,
+            "reason": reason,
+            "annotated": result,
+            "state": state,
+            "now": now,
+        }
+
+    def _direct_members(self, group):
+        proxy = self.proxies.get(group) or {}
+        if not proxy.get("all"):
+            return []
+        return [n for n in self.candidates(group) if not is_builtin(n)]
+
+    def resolve_action_target(self, group, to):
+        return self.resolve_action_target_detail(group, to).get("target")
+
+    def resolve_action_target_detail(self, group, to):
+        mode = to or "best_leaf"
+        out = {"target": None, "mode": mode, "note": ""}
+        if isinstance(to, dict):
+            out["target"] = to.get("name")
+            return out
+        text = str(mode)
+        if text.startswith("group:"):
+            out["target"] = text.split(":", 1)[1]
+            return out
+        if text.startswith("node:"):
+            out["target"] = text.split(":", 1)[1]
+            return out
+        if text.startswith("set:"):
+            set_id = text.split(":", 1)[1]
+            set_def = self.get_set(set_id)
+            if not set_def:
+                out["note"] = "集合不存在：%s" % set_id
+                return out
+            members = self.set_members(set_def)
+            if not members:
+                out["note"] = "集合 %s 当前没有命中节点" % set_id
+                return out
+            group_def = self.proxies.get(group) or {}
+            selectable = set(group_def.get("all") or [])
+            in_group = [n for n in members if n in selectable]
+            if not in_group:
+                out["note"] = (
+                    "集合 %s 里没有属于 %s 的节点，已跳过" % (set_id, group)
+                )
+                return out
+            valid = [
+                n
+                for n in in_group
+                if self.node_score(n).get("eligible")
+            ]
+            if not valid:
+                out["note"] = (
+                    "集合 %s 在 %s 里的节点最近未通过健康门槛，已跳过"
+                    % (set_id, group)
+                )
+                return out
+            best = None
+            best_score = -1
+            for node in valid:
+                score = self.node_score(node)["score"]
+                if score is not None and score > best_score:
+                    best, best_score = node, score
+            out["target"] = best
+            if best is None:
+                out["note"] = "集合 %s 在 %s 里的节点都没有评分数据" % (set_id, group)
+            return out
+        groups = self.groups()
+        if text == "best_child":
+            children = [n for n in self._direct_members(group) if n in groups]
+            if not children:
+                out["note"] = (
+                    "%s 没有可直接选择的子组（可能只有叶子节点），请用最佳叶子或沿路径切换"
+                    % group
+                )
+                return out
+            best = None
+            best_score = -1
+            for child in children:
+                resolved = self.resolve(child)
+                if (
+                    resolved
+                    and resolved.get("score") is not None
+                    and resolved["score"] > best_score
+                ):
+                    best, best_score = child, resolved["score"]
+            out["target"] = best
+            if not best:
+                out["note"] = "%s 的可选子组最近都没有通过健康门槛" % group
+            return out
+        if text == "best_leaf":
+            direct_leaves = [
+                n for n in self._direct_members(group) if n not in groups
+            ]
+            if not direct_leaves:
+                out["note"] = (
+                    "%s 没有可直接选择的叶子节点（只包含子组），请用“最佳子组”或“沿路径切换”"
+                    % group
+                )
+                return out
+            best = None
+            best_score = -1
+            for node in direct_leaves:
+                info = self.node_score(node)
+                if (
+                    info.get("eligible")
+                    and info["score"] is not None
+                    and info["score"] > best_score
+                ):
+                    best, best_score = node, info["score"]
+            out["target"] = best
+            if not best:
+                out["note"] = (
+                    "%s 的直接叶子节点最近都没有通过健康门槛或没有评分" % group
+                )
+            return out
+        if text == "best_path":
+            origin = group
+            steps = []
+            path = [origin]
+            current = origin
+            seen = set()
+            for _ in range(6):
+                if current in seen:
+                    break
+                seen.add(current)
+                proxy = self.proxies.get(current) or {}
+                if not proxy.get("all") or proxy.get("type") != "Selector":
+                    break
+                best = None
+                best_score = -1
+                for member in self._direct_members(current):
+                    if member in groups:
+                        resolved = self.resolve(member)
+                        score = resolved.get("score") if resolved else None
+                    else:
+                        info = self.node_score(member)
+                        score = (
+                            info["score"] if info.get("eligible") else None
+                        )
+                    if score is not None and score > best_score:
+                        best, best_score = member, score
+                if best is None:
+                    break
+                steps.append({"group": current, "target": best})
+                path.append(best)
+                if best in groups:
+                    current = best
+                    continue
+                current = None
+                break
+            if not steps:
+                out["note"] = (
+                    "%s 没有可用路径（没有通过健康门槛的可选成员）" % origin
+                )
+                return out
+            out["steps"] = steps
+            out["path"] = path
+            out["target"] = steps[-1]["target"]
+            return out
+        out["target"] = text
+        return out
+
+    def execute_actions_v2(
+        self, rule, annotated, allowed_targets=None, emergency=False
+    ):
+        results = []
+        name = rule.get("name") or rule.get("id") or "rule"
+        for action in rule.get("actions") or []:
+            action_type = action.get("type") or "switch_group"
+            if action_type == "switch_group":
+                group = action.get("group")
+                if allowed_targets is not None and group not in allowed_targets:
+                    results.append(
+                        {"type": "switch_group", "group": group, "ok": False, "reason": "priority_limit"}
+                    )
+                    continue
+                detail = self.resolve_action_target_detail(group, action.get("to"))
+                target = detail.get("target")
+                steps = detail.get("steps") or []
+                ok = False
+                if action.get("to") == "best_path":
+                    if steps:
+                        ok = True
+                        step_results = []
+                        for step in steps:
+                            step_group = step.get("group")
+                            step_target = step.get("target")
+                            current = (self.proxies.get(step_group) or {}).get("now")
+                            if step_target == current:
+                                step_ok = True
+                            else:
+                                step_ok = self.apply_switch(
+                                    step_group,
+                                    step_target,
+                                    "rule:%s" % name,
+                                    {
+                                        "rule": name,
+                                        "priority": self.rule_priority(rule),
+                                        "condition": annotated,
+                                        "emergency": emergency,
+                                        "path": detail.get("path"),
+                                    },
+                                    ignore_freeze=emergency,
+                                )
+                            step_results.append(
+                                {
+                                    "group": step_group,
+                                    "target": step_target,
+                                    "ok": bool(step_ok),
+                                }
+                            )
+                            if not step_ok:
+                                ok = False
+                                break
+                        detail["step_results"] = step_results
+                    results.append(
+                        {
+                            "type": "switch_group",
+                            "group": group,
+                            "target": target,
+                            "steps": steps,
+                            "path": detail.get("path"),
+                            "step_results": detail.get("step_results") or [],
+                            "ok": bool(ok),
+                            "note": detail.get("note") or "",
+                        }
+                    )
+                else:
+                    if target:
+                        ok = self.apply_switch(
+                            group,
+                            target,
+                            "rule:%s" % name,
+                            {
+                                "rule": name,
+                                "priority": self.rule_priority(rule),
+                                "condition": annotated,
+                                "emergency": emergency,
+                            },
+                            ignore_freeze=emergency,
+                        )
+                    results.append(
+                        {
+                            "type": "switch_group",
+                            "group": group,
+                            "target": target,
+                            "ok": bool(ok),
+                            "note": detail.get("note") or "",
+                        }
+                    )
+            elif action_type == "notify":
+                message = action.get("message") or "规则命中：%s" % name
+                sent = self.notifier.send("rule", message)
+                results.append({"type": "notify", "ok": sent})
+            elif action_type == "pause":
+                self.paused = True
+                self.db.add_decision(
+                    "rule", action.get("group") or "-", "", "", "rule_pause:%s" % name, annotated
+                )
+                results.append({"type": "pause", "ok": True})
+            elif action_type == "resume":
+                self.paused = False
+                results.append({"type": "resume", "ok": True})
+            elif action_type == "alert":
+                self.db.add_decision(
+                    "rule", action.get("group") or "-", "", "", "rule_alert:%s" % name, annotated
+                )
+                results.append({"type": "alert", "ok": True})
+        state = self.db.get_rule_state(rule.get("id") or name)
+        state["last_fire"] = int(time.time())
+        state["true_since"] = None
+        self.db.save_rule_state(state)
+        return results
+
+    def rule_priority(self, rule):
+        try:
+            value = int(rule.get("priority") or 5)
+        except (TypeError, ValueError):
+            value = 5
+        return min(9, max(1, value))
+
+    def evaluate_rules_v2(self):
+        if self.paused:
+            return None
+        rules = [
+            r
+            for r in (self.cfg.data.get("rules") or [])
+            if r.get("enabled", True) and r.get("actions")
+        ]
+        indexed = list(enumerate(rules))
+        indexed.sort(
+            key=lambda pair: (
+                0 if pair[1].get("emergency") else 1,
+                self.rule_priority(pair[1]),
+                pair[0],
+            )
+        )
+        rules = [item for _index, item in indexed]
+        mode = self.cfg.data.get("rule_priority_mode", "per_target")
+        max_targets = int(self.cfg.data.get("max_targets_per_round") or 2)
+        handled = set()
+        count = 0
+        hit = None
+        for rule in rules:
+            check = self.check_rule_v2(rule)
+            if not check["ready"]:
+                continue
+            targets = self.rule_targets(rule)
+            name = rule.get("name") or rule.get("id") or "rule"
+            priority = self.rule_priority(rule)
+            global_rule = rule.get("rule_type") == "global"
+            if mode == "global":
+                results = self.execute_actions_v2(
+                    rule, check["annotated"], None, bool(rule.get("emergency"))
+                )
+                self.db.add_decision(
+                    "rule",
+                    targets[0] if targets else "-",
+                    "",
+                    "",
+                    "rule_global:%s" % name,
+                    {
+                        "condition": check["annotated"],
+                        "results": results,
+                        "rule": name,
+                        "priority": priority,
+                    },
+                )
+                return name
+            allowed = [t for t in targets if t not in handled]
+            if targets and not allowed:
+                continue
+            if targets and not rule.get("emergency"):
+                capacity = max_targets - count
+                if capacity <= 0:
+                    continue
+                allowed = allowed[:capacity]
+            results = self.execute_actions_v2(
+                rule,
+                check["annotated"],
+                allowed if targets else None,
+                bool(rule.get("emergency")),
+            )
+            if targets:
+                handled.update(allowed)
+                count += len(allowed)
+            hit = name
+            self.db.add_decision(
+                "rule",
+                targets[0] if targets else "-",
+                "",
+                "",
+                ("rule_global:%s" if global_rule else "rule:%s") % name,
+                {
+                    "allowed": allowed,
+                    "condition": check["annotated"],
+                    "results": results,
+                    "rule": name,
+                    "priority": priority,
+                },
+            )
+            if targets and count >= max_targets and not rule.get("emergency"):
+                # keep evaluating alert/pause rules but stop switching
+                continue
+        return hit
+
+    def preview_rule_v2(self, rule):
+        errors, warnings = self.validate_rule_v2(rule)
+        check = self.check_rule_v2(rule, update_state=False)
+        actions = []
+        action_ready = True
+        for action in rule.get("actions") or []:
+            item = {"type": action.get("type"), "group": action.get("group")}
+            if action.get("type") == "switch_group":
+                detail = self.resolve_action_target_detail(
+                    action.get("group"), action.get("to")
+                )
+                item["target"] = detail.get("target")
+                item["note"] = detail.get("note") or ""
+                if detail.get("steps"):
+                    item["steps"] = detail.get("steps")
+                    item["path"] = detail.get("path") or []
+                if not detail.get("target"):
+                    action_ready = False
+            actions.append(item)
+        condition_ready = bool(check["ready"])
+        ready = condition_ready and action_ready
+        reason = check["reason"]
+        if condition_ready and not action_ready:
+            reason = "no_target"
+        targets = self.rule_targets(rule)
+        blocked_by = []
+        for other in self.cfg.data.get("rules") or []:
+            if other is rule:
+                continue
+            if (other.get("id") or other.get("name")) == (
+                rule.get("id") or rule.get("name")
+            ):
+                continue
+            if not other.get("enabled", True):
+                continue
+            if not set(targets) & set(self.rule_targets(other)):
+                continue
+            other_check = self.check_rule_v2(other, update_state=False)
+            if other_check["ready"]:
+                blocked_by.append(other.get("name") or other.get("id"))
+        return {
+            "name": rule.get("name") or rule.get("id"),
+            "ready": ready,
+            "condition_ready": condition_ready,
+            "action_ready": action_ready,
+            "reason": reason,
+            "condition": check["annotated"],
+            "targets": targets,
+            "actions": actions,
+            "blocked_by": blocked_by,
+            "last_fire": check["state"].get("last_fire"),
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    # ---- read models ----------------------------------------------------
+    def group_summary(self):
+        if self.group_summary_cache is not None:
+            return self.group_summary_cache
+        groups = self.groups()
+        out = []
+        for name, group in groups.items():
+            resolved = self.resolve(name)
+            state = self.db.get_group_state(name)
+            members = sorted(set(self._leaf_names(name)))
+            scores = []
+            for node in members:
+                score = self.node_score(node)["score"]
+                if score is not None:
+                    scores.append(score)
+            up, down = self.traffic_bytes(members, "today", 1)
+            out.append(
+                {
+                    "name": name,
+                    "type": group.get("type"),
+                    "now": group.get("now"),
+                    "score": resolved["score"] if resolved else None,
+                    "target": resolved["target"] if resolved else None,
+                    "path": resolved["path"] if resolved else [],
+                    "qualified_count": resolved["qualified_count"] if resolved else 0,
+                    "node_count": len(members),
+                    "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
+                    "min_score": min(scores) if scores else None,
+                    "connections": self.group_connection_count(name),
+                    "traffic_today_gb": round((up + down) / (1024.0 ** 3), 3),
+                    "members": members,
+                    "frozen_until": state.get("frozen_until"),
+                    "last_manual_switch_at": state.get("last_manual_switch_at"),
+                    "last_switch_at": state.get("last_switch_at"),
+                }
+            )
+        self.group_summary_cache = out
+        return out
+
+    def node_summary(self):
+        node_map = self.all_node_map()
+        out = []
+        for name in sorted(node_map):
+            if not name or is_builtin(name) or name in self.groups():
+                continue
+            info = dict(self.node_score(name))
+            info["provider"] = node_map.get(name, {}).get("provider", "")
+            out.append(info)
+        return out
+
+    def node_score_series(self, node, hours=6, bucket_sec=600):
+        url = self.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        since = now - int(hours) * 3600
+        rows = self.db.samples_range(node, url, since, now)
+        buckets = {}
+        for row in rows:
+            key = (int(row["ts"]) // bucket_sec) * bucket_sec
+            buckets.setdefault(key, []).append(row)
+        out = {"latency": [], "stability": [], "success": []}
+        for key in sorted(buckets):
+            bucket = buckets[key]
+            delays = [r["delay"] for r in bucket if r["ok"] and r["delay"]]
+            total = len(bucket)
+            ok_count = len(delays)
+            out["latency"].append([key * 1000, latency_score(delays)])
+            out["stability"].append([key * 1000, stability_score(delays)])
+            out["success"].append(
+                [key * 1000, round(100.0 * ok_count / total, 1) if total else 0]
+            )
+        return out
+
+    def score_history(self, node, cfg, hours=6, bucket_sec=300):
+        url = self.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        since = now - int(hours) * 3600
+        window_min = int(cfg.get("window_minutes") or 45)
+        fetch_from = since - max(window_min * 60, 3600)
+        rows = self.db.samples_range(node, url, fetch_from, now)
+        buckets = {}
+        for row in rows:
+            key = (int(row["ts"]) // bucket_sec) * bucket_sec
+            buckets.setdefault(key, []).append(row)
+        mode = cfg.get("score_mode", "window")
+        recent_n = max(1, int(cfg.get("recent_n") or 4))
+        gate_n = max(
+            1, int((cfg.get("health_gate") or {}).get("last_n") or 4)
+        )
+        out = {
+            "total": [],
+            "latency": [],
+            "stability": [],
+            "success": [],
+            "recent_pass": [],
+        }
+        for key in sorted(buckets):
+            end = min(key + bucket_sec, now)
+            if end < since:
+                continue
+            upto = [row for row in rows if int(row["ts"]) <= end]
+            if not upto:
+                continue
+            if mode == "recent":
+                score_rows = upto[-recent_n:]
+                gate_rows = upto[-gate_n:]
+            else:
+                start = end - window_min * 60
+                score_rows = [
+                    row for row in upto if int(row["ts"]) >= start
+                ]
+                gate_rows = score_rows[-gate_n:]
+            payload = self._score_payload(node, cfg, score_rows, gate_rows, end)
+            if payload["score"] is None:
+                continue
+            out["total"].append([key * 1000, payload["score"]])
+            out["latency"].append([key * 1000, payload["latency"]])
+            out["stability"].append([key * 1000, payload["stability"]])
+            out["success"].append([key * 1000, payload["success"]])
+            out["recent_pass"].append(
+                [key * 1000, 1 if payload["recent_pass"] else 0]
+            )
+        return out
+
+    def resolve_with_config(self, name, cfg, depth=0, cache=None, seen=None):
+        cache = cache if cache is not None else {}
+        seen = set(seen or set())
+        if name in cache:
+            return cache[name]
+        if depth > 4 or name in seen:
+            return None
+        seen.add(name)
+        group = self.proxies.get(name)
+        if not group or not group.get("all"):
+            info = self.compute_node_score(name, cfg)
+            out = None
+            if info["score"] is not None and info["eligible"]:
+                out = {
+                    "name": name,
+                    "target": name,
+                    "score": info["score"],
+                    "path": [name],
+                    "kind": "leaf",
+                }
+            cache[name] = out
+            return out
+        groups = self.groups()
+        best = None
+        for member in self.candidates(name):
+            if is_builtin(member):
+                continue
+            if member in groups:
+                child = self.resolve_with_config(
+                    member, cfg, depth + 1, cache, seen
+                )
+                if not child or child["score"] is None:
+                    continue
+                cand = {
+                    "target": member,
+                    "score": child["score"],
+                    "path": [member] + child["path"],
+                    "kind": "group",
+                }
+            else:
+                info = self.compute_node_score(member, cfg)
+                if (
+                    info["score"] is None
+                    or not info["eligible"]
+                    or info["stale"]
+                ):
+                    continue
+                cand = {
+                    "target": member,
+                    "score": info["score"],
+                    "path": [member],
+                    "kind": "leaf",
+                }
+            if best is None or cand["score"] > best["score"]:
+                best = cand
+        out = {
+            "name": name,
+            "target": best["target"] if best else None,
+            "score": best["score"] if best else None,
+            "path": best["path"] if best else [],
+            "kind": best["kind"] if best else None,
+        }
+        cache[name] = out
+        return out
+
+    def research(self, group_names, nodes, hours=6, override=None):
+        cfg = deep_merge(self.cfg.data["scoring"], override or {})
+        url = self.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        node_map = self.all_node_map()
+        groups = self.groups()
+        selected = set()
+        roles = {}
+        group_infos = []
+        for gname in group_names or []:
+            group = groups.get(gname)
+            if not group:
+                continue
+            current = group.get("now")
+            current_leaf = current
+            if current in groups:
+                cur_res = self.resolve_with_config(current, cfg)
+                current_leaf = (
+                    cur_res["path"][-1] if cur_res and cur_res["path"] else None
+                )
+            rec = self.resolve_with_config(gname, cfg)
+            rec_leaf = rec["path"][-1] if rec and rec["path"] else None
+            state = self.db.get_group_state(gname)
+            group_infos.append(
+                {
+                    "group": gname,
+                    "current": current,
+                    "current_leaf": current_leaf,
+                    "recommended": rec["target"] if rec else None,
+                    "recommended_leaf": rec_leaf,
+                    "path": [gname] + (rec["path"] if rec else []),
+                    "score": rec["score"] if rec else None,
+                    "frozen_until": state.get("frozen_until"),
+                }
+            )
+            if current_leaf:
+                roles.setdefault(current_leaf, []).append("当前 · %s" % gname)
+                selected.add(current_leaf)
+            if rec_leaf:
+                roles.setdefault(rec_leaf, []).append("推荐 · %s" % gname)
+                selected.add(rec_leaf)
+        for node in nodes or []:
+            if (
+                not node
+                or node in groups
+                or is_builtin(node)
+                or node not in node_map
+            ):
+                continue
+            roles.setdefault(node, []).append("自定义")
+            selected.add(node)
+        bucket = 60 if hours <= 1 else (300 if hours <= 6 else 900)
+        since = now - int(hours) * 3600
+        out_nodes = []
+        for node in sorted(selected):
+            info = self.compute_node_score(node, cfg)
+            info["provider"] = node_map.get(node, {}).get("provider", "")
+            info["roles"] = roles.get(node, [])
+            info["recent"] = self.db.latest_samples(node, url, 10)
+            info["history"] = self.score_history(
+                node, cfg, hours, bucket
+            )
+            snapshots = self.db.node_snapshot_history([node], since)
+            info["snapshots"] = [
+                {
+                    "ts": row["ts"],
+                    "score": row["score"],
+                    "recent_pass": row["recent_pass"],
+                }
+                for row in snapshots
+            ]
+            out_nodes.append(info)
+        return {
+            "formula": cfg,
+            "groups": group_infos,
+            "nodes": out_nodes,
+            "hours": hours,
+            "bucket_sec": bucket,
+        }
+
+    def recommendations(self):
+        url = self.cfg.data["sampling"]["test_url"]
+        node_map = self.all_node_map()
+        groups = self.groups()
+        scoring = self.cfg.data["scoring"]
+        out = []
+        for name, group in groups.items():
+            if name == "GLOBAL":
+                continue
+            resolved = self.resolve(name)
+            path = []
+            best_leaf = None
+            if resolved:
+                path = [name] + list(resolved.get("path") or [])
+                leaf = path[-1] if path else None
+                if leaf and leaf not in groups and leaf in node_map:
+                    info = dict(self.node_score(leaf))
+                    info["provider"] = node_map.get(leaf, {}).get("provider", "")
+                    info["connections"] = self.connections_cache.get(leaf, 0)
+                    info["recent"] = self.db.latest_samples(leaf, url, 10)
+                    info["score_series"] = self.node_score_series(leaf)
+                    best_leaf = info
+            current = group.get("now")
+            current_info = None
+            if current:
+                if current in groups:
+                    cres = self.resolve(current)
+                    current_info = {
+                        "name": current,
+                        "target": cres["target"] if cres else None,
+                        "score": cres["score"] if cres else None,
+                    }
+                else:
+                    ci = dict(self.node_score(current))
+                    ci["provider"] = node_map.get(current, {}).get("provider", "")
+                    current_info = ci
+            state = self.db.get_group_state(name)
+            leaf_set = {
+                n for n in self._leaf_names(name) if n and not is_builtin(n)
+            }
+            healthy_count = sum(
+                1 for n in leaf_set if self.node_score(n).get("recent_pass")
+            )
+            out.append(
+                {
+                    "group": name,
+                    "type": group.get("type"),
+                    "enabled": self.group_enabled(name),
+                    "manageable": group.get("type") == "Selector",
+                    "current": current,
+                    "current_info": current_info,
+                    "recommended": resolved.get("target") if resolved else None,
+                    "path": path,
+                    "score": resolved.get("score") if resolved else None,
+                    "qualified_count": resolved.get("qualified_count") if resolved else 0,
+                    "qualified_score": scoring.get("qualified_score"),
+                    "weights": scoring.get("weights"),
+                    "best_leaf": best_leaf,
+                    "healthy_count": healthy_count,
+                    "node_count": len(leaf_set),
+                    "gate_enabled": bool(
+                        (scoring.get("health_gate") or {}).get("enabled")
+                    ),
+                    "gate_last_n": (scoring.get("health_gate") or {}).get("last_n"),
+                    "frozen_until": state.get("frozen_until"),
+                    "last_switch_at": state.get("last_switch_at"),
+                }
+            )
+        return out
+
+    def _disk_info(self, path):
+        try:
+            st = os.statvfs(path)
+            total = st.f_blocks * st.f_frsize
+            free = st.f_bavail * st.f_frsize
+            used = total - st.f_bfree * st.f_frsize
+            return {
+                "path": path,
+                "total_gb": round(total / (1024.0 ** 3), 1),
+                "used_gb": round(used / (1024.0 ** 3), 1),
+                "free_gb": round(free / (1024.0 ** 3), 1),
+            }
+        except (OSError, AttributeError) as exc:
+            return {"path": path, "error": str(exc)}
+
+    def _db_size_mb(self):
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                total += os.path.getsize(self.db_path + suffix)
+            except OSError:
+                pass
+        return round(total / (1024.0 * 1024.0), 2)
+
+    def storage_info(self):
+        dbc = self.cfg.data.get("database") or {}
+        candidates = []
+        seen = set()
+        for path in [
+            os.path.dirname(self.db_path),
+            self.data_dir,
+            "/opt/router-ui/data",
+            "/mnt/nas/router-ui",
+            "/overlay/router-ui",
+            "/tmp/router-ui",
+        ]:
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            exists = os.path.exists(path)
+            probe = path
+            while probe and not os.path.exists(probe):
+                parent = os.path.dirname(probe)
+                if parent == probe:
+                    break
+                probe = parent
+            writable = bool(probe) and os.access(probe, os.W_OK)
+            item = self._disk_info(probe or path)
+            item.update({"exists": exists, "writable": writable})
+            candidates.append(item)
+        return {
+            "db_path": self.db_path,
+            "db_size_mb": self._db_size_mb(),
+            "limits": {
+                "max_mb": dbc.get("max_mb"),
+                "samples_days": dbc.get("samples_days"),
+                "decisions_days": dbc.get("decisions_days"),
+            },
+            "data_dir": self.data_dir,
+            "writable": os.access(os.path.dirname(self.db_path), os.W_OK),
+            "candidates": candidates,
+        }
+
+    def resource_status(self):
+        info = {"ts": int(time.time())}
+        try:
+            with open("/proc/self/status", "r") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        info["rss_mb"] = round(int(line.split()[1]) / 1024.0, 1)
+                    elif line.startswith("VmSize:"):
+                        info["vmsize_mb"] = round(int(line.split()[1]) / 1024.0, 1)
+                    elif line.startswith("Threads:"):
+                        info["threads"] = int(line.split()[1])
+        except OSError:
+            pass
+        try:
+            clk = os.sysconf("SC_CLK_TCK")
+            with open("/proc/self/stat", "r") as f:
+                parts = f.read().split()
+            cpu_seconds = (int(parts[13]) + int(parts[14])) / float(clk)
+            start_ticks = int(parts[21])
+            btime = 0
+            with open("/proc/stat", "r") as f:
+                for line in f:
+                    if line.startswith("btime "):
+                        btime = int(line.split()[1])
+                        break
+            proc_start = btime + start_ticks / float(clk)
+            uptime = time.time() - proc_start
+            info["cpu_seconds"] = round(cpu_seconds, 1)
+            info["uptime_sec"] = int(uptime)
+            info["cpu_pct_avg"] = (
+                round(100.0 * cpu_seconds / uptime, 2) if uptime > 0 else None
+            )
+        except (OSError, ValueError, IndexError, AttributeError):
+            pass
+        try:
+            info["loadavg"] = [round(v, 2) for v in os.getloadavg()]
+        except (AttributeError, OSError):
+            info["loadavg"] = []
+        try:
+            with open("/proc/meminfo", "r") as f:
+                mem = {}
+                for line in f:
+                    key, value = line.split(":", 1)
+                    mem[key] = int(value.split()[0])
+            info["mem_total_mb"] = mem.get("MemTotal", 0) // 1024
+            info["mem_available_mb"] = mem.get("MemAvailable", 0) // 1024
+        except (OSError, ValueError):
+            pass
+        info["disk"] = {
+            "opt": self._disk_info("/opt"),
+            "root": self._disk_info("/"),
+            "data": self._disk_info(os.path.dirname(self.db_path)),
+        }
+        info["db"] = {
+            "path": self.db_path,
+            "size_mb": self._db_size_mb(),
+            "max_mb": (self.cfg.data.get("database") or {}).get("max_mb"),
+        }
+        try:
+            since = int(time.time()) - 7200
+            series = self.db.metrics_series("tick_ms", since, 5000)
+            values = [row[1] for row in series if row[1] is not None]
+            info["tick"] = {
+                "last_ms": values[-1] if values else None,
+                "avg_ms": round(sum(values) / len(values), 1) if values else None,
+                "max_ms": max(values) if values else None,
+                "count": len(values),
+            }
+        except Exception:
+            info["tick"] = {}
+        info["paused"] = self.paused
+        info["resource_paused"] = self.resource_paused
+        return info
+
+    def status(self):
+        cfg = self.cfg.data
+        now_ts = int(time.time())
+        dry_until = cfg["dry_run"].get("until")
+        return {
+            "mode": cfg["mode"],
+            "paused": self.paused,
+            "rule_priority_mode": cfg.get("rule_priority_mode"),
+            "max_targets_per_round": cfg.get("max_targets_per_round"),
+            "sets": len(cfg.get("sets") or []),
+            "mihomo_ok": self.mihomo_ok,
+            "version": self.version,
+            "last_tick": self.last_tick,
+            "last_error": self.last_error,
+            "resource_paused": self.resource_paused,
+            "resource": self.resource_info,
+            "dry_run": {
+                "active": bool(dry_until and now_ts < int(dry_until)),
+                "until": dry_until,
+            },
+            "freeze": cfg["freeze"],
+            "sampling": cfg["sampling"],
+            "scoring": cfg["scoring"],
+            "last_rule_hit": self.last_rule_hit,
+            "active_probe": {
+                "enabled": bool(
+                    (cfg["sampling"].get("active") or {}).get("enabled")
+                ),
+                "last_ts": self.last_active_probe,
+                "note": self.active_probe_note,
+            },
+            "counts": {
+                "groups": len(self.groups()),
+                "providers": len(self.providers),
+                "nodes": len(self.node_summary()),
+                "rules": len(cfg.get("rules") or []),
+            },
+            "telegram": {
+                "enabled": bool(cfg["telegram"].get("enabled")),
+                "events": cfg["telegram"].get("events", {}),
+            },
+        }

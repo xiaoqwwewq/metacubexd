@@ -1,0 +1,136 @@
+import copy
+import json
+import os
+
+DEFAULT_CONFIG = {
+    "mode": "off",  # off | recommend | switch
+    "manage_all_groups": False,  # true: manage every selector; false: only groups.{name}.enabled
+    "mihomo": {
+        "base_url": "http://127.0.0.1:9090",
+        "secret": "",
+        "config_path": "/cus/mihomo/config.yaml",
+    },
+    "router": {"listen": "0.0.0.0", "port": 51890},
+    "data_dir": "/opt/router-ui/data",
+    "provider_dir": "/cus/mihomo/proxy_providers",
+    "scoring": {
+        "weights": {"latency": 50, "stability": 30, "successRate": 20},
+        "qualified_score": 65,
+        "min_samples": 5,
+        "window_minutes": 45,
+        "score_mode": "window",  # window | recent
+        "recent_n": 4,
+        "health_gate": {
+            "enabled": True,
+            "last_n": 4,
+            "max_fail": 0,
+            "min_success_pct": 100,
+            "min_latency_score": 0,
+            "min_stability_score": 0,
+        },
+    },
+    "sampling": {
+        "test_url": "http://www.gstatic.com/generate_204",
+        "poll_seconds": 60,
+        "connections_poll_seconds": 15,
+        "min_test_interval_sec": 60,
+        "active_concurrency": 4,
+        "active_max_nodes": 10,
+        "stale_minutes": 10,
+        "hot_stale_minutes": 3,
+        "snapshot_interval_sec": 300,
+        "active": {
+            "enabled": False,
+            "stale_minutes": 10,
+            "max_nodes": 20,
+            "concurrency": 4,
+            "idle_window": "02:00-06:00",
+            "idle_max_nodes": 40,
+            "idle_concurrency": 6,
+            "timeout_ms": 5000,
+            "min_interval_sec": 60,
+            "test_url": "",
+        },
+    },
+    "dry_run": {"hours": 24, "until": None},
+    "freeze": {"enabled": True, "hours": 6},
+    "anti_flap": {
+        "cooldown_sec": 900,
+        "max_switches_per_hour": 3,
+        "margin": 8,
+        "confirm_rounds": 2,
+    },
+    "fallback": {"allow_direct": True},
+    "resource": {"max_loadavg": 4.0, "min_mem_available_mb": 150},
+    "database": {
+        "path": "",
+        "max_mb": 150,
+        "samples_days": 7,
+        "decisions_days": 30,
+        "snapshots_days": 3,
+    },
+    "groups": {},
+    "rules": [],
+    "rule_engine": "v2",  # v2: graph-style rules with actions; v1: legacy
+    "rule_priority_mode": "per_target",  # per_target | global
+    "max_targets_per_round": 2,
+    "ui": {"rule_preview_refresh_sec": 15},
+    "sets": [],
+    "traffic_quotas": {},
+    "telegram": {
+        "enabled": False,
+        "token": "",
+        "chat_id": "",
+        "proxy": "http://127.0.0.1:7890",
+        "max_per_hour": 10,
+        "events": {
+            "switch": True,
+            "fallback": True,
+            "freeze": True,
+            "error": True,
+            "rule": False,
+            "failure": False,
+            "provider_update": False,
+        },
+    },
+    "providers_manual": {},
+    "builtin_exclude": ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"],
+}
+
+
+def deep_merge(base, override):
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+class Config:
+    def __init__(self, path):
+        self.path = path
+        self.data = copy.deepcopy(DEFAULT_CONFIG)
+        self.load()
+
+    def load(self):
+        if os.path.exists(self.path):
+            with open(self.path, "r", encoding="utf-8") as f:
+                user = json.load(f)
+            self.data = deep_merge(DEFAULT_CONFIG, user)
+        return self.data
+
+    def save(self, data=None):
+        if data is not None:
+            self.data = deep_merge(DEFAULT_CONFIG, data)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.path)
+
+    def update(self, patch):
+        self.data = deep_merge(self.data, patch)
+        self.save()
+        return self.data
