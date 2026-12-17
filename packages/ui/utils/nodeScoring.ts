@@ -148,6 +148,39 @@ export function formatTimeSince(timestamp: number): string {
   return `${Math.floor(seconds / 86400)}d ago`
 }
 
+// Policies provided by the kernel itself are not real proxies: selecting one
+// (especially DIRECT) bypasses every proxy in the config. They must never be
+// recommended or auto-switched to.
+const BUILT_IN_POLICIES = new Set([
+  'DIRECT',
+  'REJECT',
+  'REJECT-DROP',
+  'PASS',
+  'COMPATIBLE',
+])
+
+export function isBuiltInPolicy(name: string): boolean {
+  return BUILT_IN_POLICIES.has(name.trim().toUpperCase())
+}
+
+// Only selector groups can be switched reliably. Pinning a url-test/fallback
+// group via PUT turns its automatic selection off until it is unfixed, so the
+// automatic path leaves those groups alone.
+export function isAutoSwitchableGroupType(type: string): boolean {
+  return type === 'Selector'
+}
+
+export function isSwitchableRecommendation(
+  recommended: string | null,
+  current: string,
+  groupNames: ReadonlySet<string>,
+): recommended is string {
+  if (!recommended || recommended === current) return false
+  if (isBuiltInPolicy(recommended)) return false
+  if (groupNames.has(recommended)) return false
+  return true
+}
+
 /**
  * Find recommended node from a list of nodes
  * Returns the node with highest score that is not excluded
@@ -163,6 +196,7 @@ export function findRecommendedNode(
 
   for (const nodeName of nodeNames) {
     if (excludedNodes.includes(nodeName)) continue
+    if (isBuiltInPolicy(nodeName)) continue
 
     const data = performanceData.get(nodeName)
     if (!data || data.history.length === 0) continue

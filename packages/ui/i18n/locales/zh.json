@@ -27,6 +27,7 @@
   "logs": "日志",
   "logsSettings": "日志设置",
   "config": "配置",
+  "scheduler": "智能调度",
   "controlCenter": "控制中心",
   "controlCenterDesc": "管理内置内核与系统集成",
   "controlCenterKernel": "内核",

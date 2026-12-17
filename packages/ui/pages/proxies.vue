@@ -37,7 +37,11 @@ import {
   filterProxiesByName,
   sortProxiesByOrderingType,
 } from '~/utils'
-import { findRecommendedNode } from '~/utils/nodeScoring'
+import {
+  findRecommendedNode,
+  isAutoSwitchableGroupType,
+  isSwitchableRecommendation,
+} from '~/utils/nodeScoring'
 
 const { t } = useI18n()
 
@@ -157,6 +161,13 @@ watch([activeTab, () => configStore.proxiesDisplayMode], () => {
   showScrollToTop.value = false
 })
 
+// Names of every proxy group. A recommendation that resolves to one of these
+// is a nested group, not a leaf — selecting it would silently override the
+// user's choice for that child group.
+const groupNameSet = computed(
+  () => new Set(proxiesStore.proxies.map((group) => group.name)),
+)
+
 // Get recommended node for a proxy group
 const getRecommendedNode = (proxyGroup: ProxyType) => {
   const nodeNames = proxyGroup.all ?? []
@@ -175,14 +186,15 @@ const testAllGroups = async () => {
   autoSwitchAfterTest(renderProxies.value)
 }
 
-// Switch to recommended node in a group. No-op when there is no better node
-// than the one already selected — avoids needlessly pinning an automatic
-// (url-test/fallback) group to its current node.
+// Switch to recommended node in a group. No-op when the recommendation is the
+// current node, a built-in policy (DIRECT/REJECT/…), or another group.
 const switchToRecommended = (proxyGroup: ProxyType) => {
   const recommended = getRecommendedNode(proxyGroup)
-  if (recommended && recommended !== proxyGroup.now) {
-    proxiesStore.selectProxyInGroup(proxyGroup, recommended)
-  }
+  if (
+    !isSwitchableRecommendation(recommended, proxyGroup.now, groupNameSet.value)
+  )
+    return
+  proxiesStore.selectProxyInGroup(proxyGroup, recommended)
 }
 
 // Honor the "auto switch to recommended" setting (#1971): once a latency test
@@ -190,16 +202,23 @@ const switchToRecommended = (proxyGroup: ProxyType) => {
 // recommended node. Does nothing unless the user enabled the toggle.
 const autoSwitchAfterTest = (proxyGroups: ProxyType[]) => {
   if (!nodeRecommendationStore.autoSwitchEnabled) return
-  // A member that is itself a group (selector/url-test/…) must never be
-  // auto-selected: picking a nested group by its transitive latency silently
-  // overrides the user's manual select-group choice (#2040 — a `select` group
-  // jumping to a sub-group on test). Matches clash-verge-rev: a test never
-  // reselects. The explicit "Switch to Recommended" button still allows it.
-  const groupNames = new Set(proxiesStore.proxies.map((group) => group.name))
+  // Only selector groups are auto-switched. A built-in policy (DIRECT/REJECT/…)
+  // and a nested group member are never valid targets — picking either would
+  // bypass every proxy or silently override the user's choice for the child
+  // group (#2040). Automatic groups (url-test/fallback/load-balance) are left
+  // alone because PUT would pin their `fixed` node and suspend kernel
+  // auto-selection; the explicit "Switch to Recommended" button still allows it.
   for (const proxyGroup of proxyGroups) {
+    if (!isAutoSwitchableGroupType(proxyGroup.type)) continue
     const recommended = getRecommendedNode(proxyGroup)
-    if (!recommended || recommended === proxyGroup.now) continue
-    if (groupNames.has(recommended)) continue
+    if (
+      !isSwitchableRecommendation(
+        recommended,
+        proxyGroup.now,
+        groupNameSet.value,
+      )
+    )
+      continue
     proxiesStore.selectProxyInGroup(proxyGroup, recommended)
   }
 }

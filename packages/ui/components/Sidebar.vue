@@ -2,6 +2,7 @@
 import type { Component } from 'vue'
 import { autoUpdate, flip, offset, shift, useFloating } from '@floating-ui/vue'
 import {
+  IconAdjustmentsAlt,
   IconBolt,
   IconChartAreaLine,
   IconChevronsLeft,
@@ -43,6 +44,7 @@ const navItems = computed(() => {
     { href: '/traffic', name: t('dataUsage'), icon: IconChartAreaLine },
     { href: '/logs', name: t('logs'), icon: IconFileStack },
     { href: '/config', name: t('config'), icon: IconSettings },
+    { href: '/scheduler', name: t('scheduler'), icon: IconAdjustmentsAlt },
   ]
   if (hasFeature('profiles')) {
     items.push({ href: '/profiles', name: t('profiles'), icon: IconFileCode })

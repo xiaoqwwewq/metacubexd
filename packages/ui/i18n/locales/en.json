@@ -27,6 +27,7 @@
   "logs": "Logs",
   "logsSettings": "Logs Settings",
   "config": "Config",
+  "scheduler": "Smart Scheduling",
   "controlCenter": "Control Center",
   "controlCenterDesc": "Manage the bundled kernel and host integration",
   "controlCenterKernel": "Kernel",

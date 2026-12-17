@@ -27,6 +27,7 @@
   "logs": "گزارش‌ها",
   "logsSettings": "تنظیمات گزارش‌ها",
   "config": "پیکربندی",
+  "scheduler": "زمان‌بندی هوشمند",
   "controlCenter": "مرکز کنترل",
   "controlCenterDesc": "مدیریت هسته همراه و یکپارچگی با میزبان",
   "controlCenterKernel": "هسته",

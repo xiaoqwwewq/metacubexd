@@ -27,6 +27,7 @@
   "logs": "로그",
   "logsSettings": "로그 설정",
   "config": "구성",
+  "scheduler": "스마트 스케줄링",
   "controlCenter": "제어 센터",
   "controlCenterDesc": "번들된 커널과 호스트 통합을 관리합니다",
   "controlCenterKernel": "커널",

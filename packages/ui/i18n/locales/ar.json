@@ -27,6 +27,7 @@
   "logs": "السجلات",
   "logsSettings": "إعدادات السجلات",
   "config": "التهيئة",
+  "scheduler": "الجدولة الذكية",
   "controlCenter": "مركز التحكم",
   "controlCenterDesc": "إدارة النواة المضمّنة وتكامل النظام",
   "controlCenterKernel": "النواة",

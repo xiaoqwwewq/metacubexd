@@ -27,6 +27,7 @@
   "logs": "Журнал",
   "logsSettings": "Настройки журнала",
   "config": "Конфигурация",
+  "scheduler": "Умное планирование",
   "controlCenter": "Центр управления",
   "controlCenterDesc": "Управление встроенным ядром и интеграцией с системой",
   "controlCenterKernel": "Ядро",

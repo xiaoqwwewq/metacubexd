@@ -27,6 +27,7 @@
   "logs": "ログ",
   "logsSettings": "ログ設定",
   "config": "設定",
+  "scheduler": "スマートスケジューリング",
   "controlCenter": "コントロールセンター",
   "controlCenterDesc": "同梱カーネルとホスト連携を管理します",
   "controlCenterKernel": "カーネル",

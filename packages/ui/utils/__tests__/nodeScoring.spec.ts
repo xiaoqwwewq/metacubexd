@@ -1,12 +1,17 @@
+import type { NodePerformanceData } from '../../stores/nodeRecommendation'
 import { describe, expect, it } from 'vitest'
 import {
   calculateLatencyScore,
   calculateNodeScore,
   calculateStabilityScore,
   calculateSuccessRateScore,
+  findRecommendedNode,
   formatTimeSince,
   getScoreBgClass,
   getScoreColorClass,
+  isAutoSwitchableGroupType,
+  isBuiltInPolicy,
+  isSwitchableRecommendation,
   SCORE_THRESHOLDS,
 } from '../nodeScoring'
 
@@ -215,6 +220,67 @@ describe('nodeScoring', () => {
     it('has correct threshold values', () => {
       expect(SCORE_THRESHOLDS.good).toBe(80)
       expect(SCORE_THRESHOLDS.medium).toBe(50)
+    })
+  })
+
+  describe('recommendation safeguards', () => {
+    const now = Date.now()
+    const perf = (nodeName: string, latency: number): NodePerformanceData => ({
+      nodeName,
+      history: [
+        { timestamp: now, latency, success: true },
+        { timestamp: now, latency, success: true },
+      ],
+      lastTestTime: now,
+      score: null,
+    })
+
+    it('recognises kernel built-in policies', () => {
+      for (const name of [
+        'DIRECT',
+        'REJECT',
+        'REJECT-DROP',
+        'PASS',
+        'COMPATIBLE',
+      ]) {
+        expect(isBuiltInPolicy(name)).toBe(true)
+      }
+      expect(isBuiltInPolicy('direct')).toBe(true)
+      expect(isBuiltInPolicy('HK-01')).toBe(false)
+    })
+
+    it('only auto-switches selector groups', () => {
+      expect(isAutoSwitchableGroupType('Selector')).toBe(true)
+      expect(isAutoSwitchableGroupType('URLTest')).toBe(false)
+      expect(isAutoSwitchableGroupType('Fallback')).toBe(false)
+      expect(isAutoSwitchableGroupType('LoadBalance')).toBe(false)
+    })
+
+    it('rejects built-in, nested-group and unchanged targets', () => {
+      const groups = new Set(['🚀 节点选择'])
+      expect(isSwitchableRecommendation(null, 'HK-01', groups)).toBe(false)
+      expect(isSwitchableRecommendation('HK-01', 'HK-01', groups)).toBe(false)
+      expect(isSwitchableRecommendation('DIRECT', 'HK-01', groups)).toBe(false)
+      expect(isSwitchableRecommendation('🚀 节点选择', 'HK-01', groups)).toBe(
+        false,
+      )
+      expect(isSwitchableRecommendation('HK-02', 'HK-01', groups)).toBe(true)
+    })
+
+    it('never recommends DIRECT even when it scores highest', () => {
+      const data = new Map<string, NodePerformanceData>([
+        ['DIRECT', perf('DIRECT', 1)],
+        ['HK-01', perf('HK-01', 100)],
+      ])
+      expect(findRecommendedNode(['DIRECT', 'HK-01'], data, [])).toBe('HK-01')
+    })
+
+    it('returns null when only built-in policies have data', () => {
+      const data = new Map<string, NodePerformanceData>([
+        ['DIRECT', perf('DIRECT', 1)],
+        ['REJECT', perf('REJECT', 1)],
+      ])
+      expect(findRecommendedNode(['DIRECT', 'REJECT'], data, [])).toBeNull()
     })
   })
 })
