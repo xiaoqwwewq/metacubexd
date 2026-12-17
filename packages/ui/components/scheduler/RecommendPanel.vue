@@ -31,6 +31,49 @@ async function load() {
   }
 }
 
+async function addCurrentToPool(row: any) {
+  if (!row.current) return
+  if (
+    !confirm(
+      `把当前子组「${row.current}」加入「${row.group}」的候选池？加入后它可能再次被自动选中。`,
+    )
+  ) {
+    return
+  }
+  try {
+    await api('/api/pool', {
+      method: 'POST',
+      body: JSON.stringify({
+        group: row.group,
+        op: 'add',
+        member: row.current,
+      }),
+    })
+    toast.success(`已加入候选池：${row.current}`)
+    await load()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  }
+}
+
+async function switchPoolBest(name: string) {
+  if (!confirm(`把「${name}」切到候选池内最佳节点？`)) return
+  try {
+    const res = await api('/api/pool/switch-best', {
+      method: 'POST',
+      body: JSON.stringify({ group: name }),
+    })
+    toast.success(
+      res?.unchanged
+        ? `已经在候选池最佳：${res.target}`
+        : `已切换：${name} → ${res?.target || ''}`,
+    )
+    await load()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  }
+}
+
 const visibleRows = computed(() =>
   rows.value
     .filter((row) => (onlyEnabled.value ? row.enabled : true))
@@ -209,6 +252,18 @@ onMounted(load)
         >
           冻结至 {{ fmtTime(row.frozen_until) }}
         </span>
+        <span v-if="row.pool_active" class="badge badge-ghost badge-xs">
+          候选 {{ row.pool_members?.length ?? 0 }} 个
+        </span>
+        <span
+          v-if="row.pool_active && row.current_in_pool === false"
+          class="badge badge-xs badge-warning"
+        >
+          当前不在候选池
+        </span>
+        <span v-if="row.pool_unavailable" class="badge badge-xs badge-error">
+          候选池内无可用节点
+        </span>
         <span class="ml-auto text-xs text-base-content/50">
           推荐分
           <span
@@ -242,6 +297,28 @@ onMounted(load)
         >
           {{ row.recommended || '暂无' }}
         </span>
+      </div>
+
+      <div
+        v-if="row.pool_active && row.current_in_pool === false"
+        class="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-warning/40 bg-warning/10 p-2 text-xs"
+      >
+        <span class="text-warning">
+          当前节点不在候选池：有可用候选时会自动切到池内最佳；池内无可用则保持当前。
+        </span>
+        <button
+          v-if="row.current"
+          class="btn btn-ghost btn-xs"
+          @click="addCurrentToPool(row)"
+        >
+          加入候选池
+        </button>
+        <button class="btn btn-ghost btn-xs" @click="switchPoolBest(row.group)">
+          切到池内最佳
+        </button>
+      </div>
+      <div v-if="row.pool_unavailable" class="mt-2 text-xs text-error">
+        候选池内没有可用节点，保持当前，不会切到池外或 DIRECT。
       </div>
 
       <div
@@ -291,9 +368,7 @@ onMounted(load)
             <div class="mt-0.5 text-[11px] text-base-content/70">
               子分 {{ row.best_leaf.latency ?? '--' }} × 权重
               {{ weightPct(row, 'latency') }}% = 归一贡献
-              {{
-                weighted(row.best_leaf.latency, weightPct(row, 'latency'))
-              }}
+              {{ weighted(row.best_leaf.latency, weightPct(row, 'latency')) }}
               分
             </div>
           </div>

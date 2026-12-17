@@ -405,6 +405,28 @@ def make_handler(engine, static_dir):
                             evaluate=bool(body.get("evaluate")),
                         )
                     return self._json(result)
+                if path == "/api/pool":
+                    try:
+                        with engine.lock:
+                            result = engine.pool_update(
+                                body.get("group") or "",
+                                body.get("op") or "",
+                                body.get("member"),
+                                body.get("fallback_group"),
+                            )
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                    return self._json(result)
+                if path == "/api/pool/switch-best":
+                    name = body.get("group")
+                    if not name:
+                        return self._json({"error": "group required"}, 400)
+                    try:
+                        with engine.lock:
+                            result = engine.switch_pool_best(name)
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                    return self._json(result, 200 if result.get("ok") else 400)
                 if path == "/api/research":
                     groups = body.get("groups") or []
                     nodes = body.get("nodes") or []

@@ -357,6 +357,7 @@ class Engine:
             except Exception:
                 pass
         self.update_providers(providers)
+        self.cleanup_pools()
 
     def detect_manual(self, proxies):
         now_ts = int(time.time())
@@ -590,10 +591,66 @@ class Engine:
     def candidates(self, name):
         group = self.proxies.get(name) or {}
         profile = self.group_profile(name)
+        direct = list(group.get("all") or [])
         pool = profile.get("candidates")
         if isinstance(pool, list) and pool:
-            return [n for n in pool if n in (group.get("all") or [])]
-        return list(group.get("all") or [])
+            return [n for n in pool if n in direct]
+        fallback = profile.get("fallback_group")
+        if fallback and fallback in direct:
+            return [fallback]
+        return direct
+
+    def pool_configured(self, name):
+        profile = self.group_profile(name)
+        return bool(profile.get("candidates"))
+
+    def pool_active(self, name):
+        group = self.proxies.get(name) or {}
+        profile = self.group_profile(name)
+        direct = group.get("all") or []
+        if profile.get("candidates"):
+            return True
+        fallback = profile.get("fallback_group")
+        return bool(fallback and fallback in direct)
+
+    def direct_groups_of(self, name):
+        groups = self.groups()
+        direct = (self.proxies.get(name) or {}).get("all") or []
+        return [n for n in direct if n in groups]
+
+    def cleanup_pools(self):
+        changed = False
+        groups = self.groups()
+        for name in list((self.cfg.data.get("groups") or {}).keys()):
+            profile = self.group_profile(name)
+            if not profile:
+                continue
+            group = groups.get(name)
+            if not group:
+                continue
+            direct = group.get("all") or []
+            direct_groups = [n for n in direct if n in groups]
+            pool = profile.get("candidates")
+            if isinstance(pool, list) and pool:
+                filtered = [n for n in pool if n in direct_groups]
+                if filtered != pool:
+                    self.cfg.data["groups"][name]["candidates"] = filtered
+                    changed = True
+            fallback = profile.get("fallback_group")
+            if fallback and fallback not in direct_groups:
+                self.cfg.data["groups"][name]["fallback_group"] = ""
+                changed = True
+        if changed:
+            self.cfg.save()
+            self.db.add_decision(
+                "manual",
+                "-",
+                "",
+                "",
+                "pool_cleanup",
+                {"note": "候选池中不存在或已不是直接子组的项已自动移除"},
+            )
+        return changed
 
     def _candidate_score(self, name, depth):
         groups = self.groups()
@@ -773,6 +830,54 @@ class Engine:
                 depth = max(depth, 1 + self._group_depth(member, groups, seen))
         return depth
 
+    def log_pool_unavailable(self, name, current):
+        key = ("pool_unavailable", current)
+        if self.last_logged.get(name) == key:
+            return
+        self.last_logged[name] = key
+        self.db.add_decision(
+            "recommend",
+            name,
+            current or "",
+            "",
+            "pool_unavailable",
+            {"pool": self.candidates(name)},
+        )
+
+    def pool_correct(self, name, groups, force=False):
+        cfg = self.cfg.data
+        if cfg["mode"] == "off" or self.resource_paused or self.paused:
+            return False
+        group = groups.get(name)
+        if not group or group.get("type") != "Selector":
+            return False
+        if not self.pool_active(name):
+            return False
+        pool = self.candidates(name)
+        current = group.get("now")
+        if current in pool:
+            return False
+        best = self.resolve(name)
+        if not best or best.get("score") is None or not best.get("target"):
+            self.log_pool_unavailable(name, current)
+            return False
+        ok = self.apply_switch(
+            name,
+            best["target"],
+            "pool_correct",
+            {
+                "from": current,
+                "path": best.get("path"),
+                "score": best.get("score"),
+                "pool": pool,
+            },
+            ignore_freeze=force,
+            ignore_anti_flap=force,
+        )
+        if ok:
+            self.last_logged[name] = ("pool_correct", best["target"])
+        return ok
+
     def evaluate_group(self, name, groups):
         cfg = self.cfg.data
         mode = cfg["mode"]
@@ -788,10 +893,17 @@ class Engine:
             return
         state = self.db.get_group_state(name)
         now_ts = int(time.time())
+        current = group.get("now")
+        if self.pool_active(name) and current not in self.candidates(name):
+            self.pool_correct(name, groups)
+            return
         best = self.resolve(name)
         reason = "score"
         if not best or best["score"] is None:
-            current_member = group.get("now") in (group.get("all") or [])
+            if self.pool_active(name):
+                self.log_pool_unavailable(name, current)
+                return
+            current_member = current in (group.get("all") or [])
             if current_member and not self.all_dead(name):
                 return
             best = self.fallback(name)
@@ -1515,14 +1627,81 @@ class Engine:
         )
         self.notifier.send("freeze", "已解除冻结：%s" % group)
         result = {"ok": True, "group": group, "frozen_until": None}
-        if evaluate:
-            groups = self.groups()
-            if group in groups:
+        groups = self.groups()
+        if group in groups:
+            corrected = self.pool_correct(group, groups, force=True)
+            result["pool_corrected"] = bool(corrected)
+            if evaluate:
                 self.evaluate_group(group, groups)
                 result["evaluated"] = True
         return result
 
-    def apply_switch(self, group_name, target, reason, detail, ignore_freeze=False):
+    def pool_update(self, group, op, member=None, fallback_group=None):
+        if group not in self.groups():
+            raise ValueError("unknown group")
+        profile = dict(self.group_profile(group))
+        pool = list(profile.get("candidates") or [])
+        direct_groups = self.direct_groups_of(group)
+        if op == "add":
+            if member not in direct_groups:
+                raise ValueError("不是该组的直接子组")
+            if member not in pool:
+                pool.append(member)
+        elif op == "remove":
+            pool = [n for n in pool if n != member]
+        elif op == "set_fallback":
+            if fallback_group and fallback_group not in direct_groups:
+                raise ValueError("兜底策略组不是该组的直接子组")
+            profile["fallback_group"] = fallback_group or ""
+        elif op == "clear":
+            pool = []
+        else:
+            raise ValueError("unknown op")
+        profile["candidates"] = pool
+        self.cfg.update({"groups": {group: profile}})
+        return {
+            "ok": True,
+            "group": group,
+            "candidates": pool,
+            "fallback_group": profile.get("fallback_group") or "",
+        }
+
+    def switch_pool_best(self, group):
+        group_def = self.groups().get(group)
+        if not group_def or group_def.get("type") != "Selector":
+            raise ValueError("unknown group")
+        resolved = self.resolve(group)
+        if not resolved or not resolved.get("target"):
+            return {"ok": False, "error": "候选池内无可用节点"}
+        target = resolved["target"]
+        current = group_def.get("now")
+        if target == current:
+            return {"ok": True, "target": target, "unchanged": True}
+        self.client.select(group, target)
+        now = int(time.time())
+        state = self.db.get_group_state(group)
+        state["last_manual_switch_at"] = now
+        freeze = self.cfg.data.get("freeze") or {}
+        profile = self.group_profile(group)
+        if freeze.get("enabled", True) and profile.get("freeze_enabled", True):
+            state["frozen_until"] = now + int(freeze.get("hours", 6)) * 3600
+        self.db.save_group_state(state)
+        self.agent_targets[group] = target
+        self.now_map[group] = target
+        self.db.add_decision(
+            "manual", group, current, target, "manual_pool_switch", {}
+        )
+        return {"ok": True, "target": target}
+
+    def apply_switch(
+        self,
+        group_name,
+        target,
+        reason,
+        detail,
+        ignore_freeze=False,
+        ignore_anti_flap=False,
+    ):
         group = self.proxies.get(group_name) or {}
         if not group or group.get("type") != "Selector":
             return False
@@ -1547,13 +1726,16 @@ class Engine:
             )
             return False
         anti = self.cfg.data["anti_flap"]
-        if state.get("last_switch_at") and now_ts - int(
-            state["last_switch_at"]
-        ) < int(anti["cooldown_sec"]):
-            return False
-        switches = [t for t in state.get("switches", []) if now_ts - int(t) < 3600]
-        if len(switches) >= int(anti["max_switches_per_hour"]):
-            return False
+        switches = [
+            t for t in state.get("switches", []) if now_ts - int(t) < 3600
+        ]
+        if not ignore_anti_flap:
+            if state.get("last_switch_at") and now_ts - int(
+                state["last_switch_at"]
+            ) < int(anti["cooldown_sec"]):
+                return False
+            if len(switches) >= int(anti["max_switches_per_hour"]):
+                return False
         try:
             self.client.select(group_name, target)
         except Exception as exc:
@@ -1686,7 +1868,14 @@ class Engine:
                     else:
                         to = action.get("to") or ""
                         groups_now = self.groups()
-                        direct = self._direct_members(group)
+                        direct = [
+                            n
+                            for n in (
+                                (self.proxies.get(group) or {}).get("all")
+                                or []
+                            )
+                            if not is_builtin(n)
+                        ]
                         if isinstance(to, str):
                             if to == "best_leaf":
                                 if not [
@@ -1722,6 +1911,18 @@ class Engine:
                                         "%s: %s 不是 %s 的直接子组"
                                         % (name, target, group)
                                     )
+                                else:
+                                    pool = (
+                                        self.group_profile(group).get(
+                                            "candidates"
+                                        )
+                                        or []
+                                    )
+                                    if pool and target not in pool:
+                                        errors.append(
+                                            "%s: %s 不在 %s 的候选池内"
+                                            % (name, target, group)
+                                        )
                             elif to.startswith("node:"):
                                 target = to.split(":", 1)[1]
                                 if target not in direct or target in groups_now:
@@ -1737,12 +1938,11 @@ class Engine:
                                 except Exception as exc:
                                     errors.append("%s: %s" % (name, exc))
                                     members = set()
-                                selectable = set(
-                                    (self.proxies.get(group) or {}).get("all") or []
-                                )
-                                if members and not (members & selectable):
+                                entries = self._action_pool_entries(group)
+                                leaf_set = {leaf for leaf, _m, _s in entries}
+                                if members and not (members & leaf_set):
                                     warnings.append(
-                                        "%s: 集合里没有属于 %s 的节点，执行时会跳过"
+                                        "%s: 集合里没有属于 %s 候选池可用子组的节点，执行时会过滤并跳过"
                                         % (name, group)
                                     )
         for node in self._walk_metric_nodes(condition):
@@ -2073,6 +2273,22 @@ class Engine:
             "now": now,
         }
 
+    def _action_pool_entries(self, group):
+        groups = self.groups()
+        entries = []
+        for member in self.candidates(group):
+            if is_builtin(member):
+                continue
+            if member in groups:
+                leaves = self.leaf_scores(member)
+                for leaf, info in leaves.items():
+                    entries.append((leaf, member, info["score"]))
+            else:
+                info = self.node_score(member)
+                if info.get("eligible") and info["score"] is not None:
+                    entries.append((member, member, info["score"]))
+        return entries
+
     def _direct_members(self, group):
         proxy = self.proxies.get(group) or {}
         if not proxy.get("all"):
@@ -2105,34 +2321,23 @@ class Engine:
             if not members:
                 out["note"] = "集合 %s 当前没有命中节点" % set_id
                 return out
-            group_def = self.proxies.get(group) or {}
-            selectable = set(group_def.get("all") or [])
-            in_group = [n for n in members if n in selectable]
-            if not in_group:
+            entries = self._action_pool_entries(group)
+            if not entries:
                 out["note"] = (
-                    "集合 %s 里没有属于 %s 的节点，已跳过" % (set_id, group)
+                    "%s 当前没有通过健康门槛的可选成员" % group
                 )
                 return out
-            valid = [
-                n
-                for n in in_group
-                if self.node_score(n).get("eligible")
-            ]
-            if not valid:
+            leaf_map = {leaf: (member, score) for leaf, member, score in entries}
+            in_set = [n for n in members if n in leaf_map]
+            if not in_set:
                 out["note"] = (
-                    "集合 %s 在 %s 里的节点最近未通过健康门槛，已跳过"
+                    "集合 %s 里没有属于 %s 候选池可用子组的节点，已跳过"
                     % (set_id, group)
                 )
                 return out
-            best = None
-            best_score = -1
-            for node in valid:
-                score = self.node_score(node)["score"]
-                if score is not None and score > best_score:
-                    best, best_score = node, score
-            out["target"] = best
-            if best is None:
-                out["note"] = "集合 %s 在 %s 里的节点都没有评分数据" % (set_id, group)
+            best_leaf = max(in_set, key=lambda n: leaf_map[n][1])
+            out["target"] = leaf_map[best_leaf][0]
+            out["leaf"] = best_leaf
             return out
         groups = self.groups()
         if text == "best_child":
@@ -2460,20 +2665,21 @@ class Engine:
             reason = "no_target"
         targets = self.rule_targets(rule)
         blocked_by = []
-        for other in self.cfg.data.get("rules") or []:
-            if other is rule:
-                continue
-            if (other.get("id") or other.get("name")) == (
-                rule.get("id") or rule.get("name")
-            ):
-                continue
-            if not other.get("enabled", True):
-                continue
-            if not set(targets) & set(self.rule_targets(other)):
-                continue
-            other_check = self.check_rule_v2(other, update_state=False)
-            if other_check["ready"]:
-                blocked_by.append(other.get("name") or other.get("id"))
+        if condition_ready:
+            for other in self.cfg.data.get("rules") or []:
+                if other is rule:
+                    continue
+                if (other.get("id") or other.get("name")) == (
+                    rule.get("id") or rule.get("name")
+                ):
+                    continue
+                if not other.get("enabled", True):
+                    continue
+                if not set(targets) & set(self.rule_targets(other)):
+                    continue
+                other_check = self.check_rule_v2(other, update_state=False)
+                if other_check["ready"]:
+                    blocked_by.append(other.get("name") or other.get("id"))
         return {
             "name": rule.get("name") or rule.get("id"),
             "ready": ready,
@@ -2505,11 +2711,16 @@ class Engine:
                 if score is not None:
                     scores.append(score)
             up, down = self.traffic_bytes(members, "today", 1)
+            profile = self.group_profile(name)
+            pool_active = self.pool_active(name)
+            pool_members = self.candidates(name) if pool_active else []
+            current = group.get("now")
+            direct_groups = self.direct_groups_of(name)
             out.append(
                 {
                     "name": name,
                     "type": group.get("type"),
-                    "now": group.get("now"),
+                    "now": current,
                     "score": resolved["score"] if resolved else None,
                     "target": resolved["target"] if resolved else None,
                     "path": resolved["path"] if resolved else [],
@@ -2520,6 +2731,18 @@ class Engine:
                     "connections": self.group_connection_count(name),
                     "traffic_today_gb": round((up + down) / (1024.0 ** 3), 3),
                     "members": members,
+                    "direct_groups": direct_groups,
+                    "candidates": profile.get("candidates") or [],
+                    "fallback_group": profile.get("fallback_group") or "",
+                    "pool_active": pool_active,
+                    "pool_members": pool_members,
+                    "current_in_pool": (
+                        (not pool_active) or current in pool_members
+                    ),
+                    "pool_unavailable": bool(
+                        pool_active
+                        and (not resolved or resolved.get("score") is None)
+                    ),
                     "frozen_until": state.get("frozen_until"),
                     "last_manual_switch_at": state.get("last_manual_switch_at"),
                     "last_switch_at": state.get("last_switch_at"),
@@ -2800,6 +3023,9 @@ class Engine:
             healthy_count = sum(
                 1 for n in leaf_set if self.node_score(n).get("recent_pass")
             )
+            profile = self.group_profile(name)
+            pool_active = self.pool_active(name)
+            pool_members = self.candidates(name) if pool_active else []
             out.append(
                 {
                     "group": name,
@@ -2821,6 +3047,17 @@ class Engine:
                         (scoring.get("health_gate") or {}).get("enabled")
                     ),
                     "gate_last_n": (scoring.get("health_gate") or {}).get("last_n"),
+                    "candidates": profile.get("candidates") or [],
+                    "fallback_group": profile.get("fallback_group") or "",
+                    "pool_active": pool_active,
+                    "pool_members": pool_members,
+                    "current_in_pool": (
+                        (not pool_active) or current in pool_members
+                    ),
+                    "pool_unavailable": bool(
+                        pool_active
+                        and (not resolved or resolved.get("score") is None)
+                    ),
                     "frozen_until": state.get("frozen_until"),
                     "last_switch_at": state.get("last_switch_at"),
                 }

@@ -59,6 +59,13 @@ interface GroupInfo {
   frozen_until?: number | null
   last_manual_switch_at?: number | null
   last_switch_at?: number | null
+  direct_groups?: string[]
+  candidates?: string[]
+  fallback_group?: string
+  pool_active?: boolean
+  pool_members?: string[]
+  current_in_pool?: boolean
+  pool_unavailable?: boolean
 }
 interface Decision {
   id: number
@@ -218,6 +225,10 @@ const frozenGroups = computed(() =>
   ),
 )
 
+const poolGroups = computed(() =>
+  groups.value.filter((g) => (g.direct_groups?.length || 0) > 0),
+)
+
 const actionTargets = computed(() =>
   ['best_leaf', 'best_child', ...groupNames.value.map((n) => `group:${n}`)].map(
     (value) => ({
@@ -308,6 +319,12 @@ function ensureForms() {
     if (!settings.value.groups[name]) settings.value.groups[name] = {}
     if (settings.value.groups[name].freeze_enabled === undefined) {
       settings.value.groups[name].freeze_enabled = true
+    }
+    if (!Array.isArray(settings.value.groups[name].candidates)) {
+      settings.value.groups[name].candidates = []
+    }
+    if (settings.value.groups[name].fallback_group === undefined) {
+      settings.value.groups[name].fallback_group = ''
     }
   }
   if (!settings.value.providers_manual) settings.value.providers_manual = {}
@@ -526,6 +543,55 @@ async function unfreezeGroup(
       body: JSON.stringify({ group: name, ...options }),
     })
     toast.success(`已解除冻结：${name}`)
+    await refreshLive()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function addCurrentToPool(group: GroupInfo) {
+  if (!group.now) return
+  if (
+    !confirm(
+      `把当前子组「${group.now}」加入「${group.name}」的候选池？加入后它可能再次被自动选中。`,
+    )
+  ) {
+    return
+  }
+  saving.value = true
+  try {
+    await api('/api/pool', {
+      method: 'POST',
+      body: JSON.stringify({
+        group: group.name,
+        op: 'add',
+        member: group.now,
+      }),
+    })
+    toast.success(`已加入候选池：${group.now}`)
+    await refreshLive()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function switchPoolBest(name: string) {
+  if (!confirm(`把「${name}」切到候选池内最佳节点？`)) return
+  saving.value = true
+  try {
+    const res = await api('/api/pool/switch-best', {
+      method: 'POST',
+      body: JSON.stringify({ group: name }),
+    })
+    toast.success(
+      res?.unchanged
+        ? `已经在候选池最佳：${res.target}`
+        : `已切换：${name} → ${res?.target || ''}`,
+    )
     await refreshLive()
   } catch (e: any) {
     toast.error(String(e?.message || e))
@@ -1359,7 +1425,26 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-for="g in groups" :key="g.name">
-              <td class="font-medium">{{ g.name }}</td>
+              <td class="font-medium">
+                <div>{{ g.name }}</div>
+                <div class="mt-0.5 flex flex-wrap gap-1">
+                  <span
+                    v-if="g.pool_active && g.current_in_pool === false"
+                    class="badge badge-xs badge-warning"
+                  >
+                    当前不在候选池
+                  </span>
+                  <span
+                    v-if="g.pool_unavailable"
+                    class="badge badge-xs badge-error"
+                  >
+                    候选池内无可用节点
+                  </span>
+                  <span v-if="g.pool_active" class="badge badge-ghost badge-xs">
+                    候选 {{ g.pool_members?.length ?? 0 }} 个
+                  </span>
+                </div>
+              </td>
               <td class="text-base-content/50">{{ g.type }}</td>
               <td class="max-w-[16rem] truncate" :title="g.now">
                 {{ g.now || '--' }}
@@ -1379,15 +1464,32 @@ onBeforeUnmount(() => {
                 <span v-else class="text-base-content/30">--</span>
               </td>
               <td>
-                <button
-                  v-if="g.frozen_until && g.frozen_until * 1000 > Date.now()"
-                  class="btn btn-ghost btn-xs"
-                  :disabled="saving"
-                  @click="unfreezeGroup(g.name)"
-                >
-                  解除
-                </button>
-                <span v-else class="text-base-content/30">--</span>
+                <div class="flex flex-wrap gap-1">
+                  <button
+                    v-if="g.frozen_until && g.frozen_until * 1000 > Date.now()"
+                    class="btn btn-ghost btn-xs"
+                    :disabled="saving"
+                    @click="unfreezeGroup(g.name)"
+                  >
+                    解除
+                  </button>
+                  <button
+                    v-if="g.pool_active && g.current_in_pool === false && g.now"
+                    class="btn btn-ghost btn-xs"
+                    :disabled="saving"
+                    @click="addCurrentToPool(g)"
+                  >
+                    加入候选池
+                  </button>
+                  <button
+                    v-if="g.pool_active && g.current_in_pool === false"
+                    class="btn btn-ghost btn-xs"
+                    :disabled="saving"
+                    @click="switchPoolBest(g.name)"
+                  >
+                    切到池内最佳
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -2154,6 +2256,61 @@ onBeforeUnmount(() => {
                 <span>冻结</span>
               </label>
               <span class="truncate" :title="name">{{ name }}</span>
+            </div>
+          </div>
+          <div v-if="poolGroups.length" class="mt-4">
+            <div class="mb-1 text-xs text-base-content/50">
+              候选池（仅“组套组”的策略组）：白名单优先；候选池为空时用空池兜底；都没有则回到全部直接成员。
+            </div>
+            <div
+              v-for="g in poolGroups"
+              :key="g.name"
+              class="mb-2 rounded-xl bg-base-100/40 p-2 text-xs"
+            >
+              <details>
+                <summary class="cursor-pointer">
+                  {{ g.name }} · 已选
+                  {{ settings.groups[g.name]?.candidates?.length || 0 }} /
+                  {{ g.direct_groups?.length || 0 }}
+                  <span
+                    v-if="settings.groups[g.name]?.fallback_group"
+                    class="text-base-content/50"
+                  >
+                    · 空池兜底 {{ settings.groups[g.name].fallback_group }}
+                  </span>
+                </summary>
+                <div class="mt-2 flex flex-wrap gap-2">
+                  <label
+                    v-for="child in g.direct_groups"
+                    :key="child"
+                    class="flex cursor-pointer items-center gap-1"
+                  >
+                    <input
+                      v-model="settings.groups[g.name].candidates"
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
+                      :value="child"
+                    />
+                    <span>{{ child }}</span>
+                  </label>
+                </div>
+                <label class="mt-2 flex flex-wrap items-center gap-1">
+                  空池兜底策略组
+                  <select
+                    v-model="settings.groups[g.name].fallback_group"
+                    class="select-bordered select select-xs"
+                  >
+                    <option value="">不设置（回到全部直接成员）</option>
+                    <option
+                      v-for="child in g.direct_groups"
+                      :key="child"
+                      :value="child"
+                    >
+                      {{ child }}
+                    </option>
+                  </select>
+                </label>
+              </details>
             </div>
           </div>
         </div>

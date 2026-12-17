@@ -888,10 +888,13 @@ onBeforeUnmount(() => {
               {{ reasonLabel(previews[item.rule.id]!.reason) }}
             </span>
             <span
-              v-if="previews[item.rule.id]!.blocked_by?.length"
+              v-if="
+                previews[item.rule.id]!.condition_ready &&
+                previews[item.rule.id]!.blocked_by?.length
+              "
               class="text-warning"
             >
-              被前面的规则挡住：{{
+              条件满足，但本轮目标组已被前面的规则处理：{{
                 previews[item.rule.id]!.blocked_by!.join('、')
               }}
             </span>
@@ -1253,10 +1256,15 @@ onBeforeUnmount(() => {
               {{ reasonLabel(previews[rule.id]!.reason) }}
             </span>
             <span
-              v-if="previews[rule.id]!.blocked_by?.length"
+              v-if="
+                previews[rule.id]!.condition_ready &&
+                previews[rule.id]!.blocked_by?.length
+              "
               class="text-warning"
             >
-              被前面的规则挡住：{{ previews[rule.id]!.blocked_by!.join('、') }}
+              条件满足，但本轮目标组已被前面的规则处理：{{
+                previews[rule.id]!.blocked_by!.join('、')
+              }}
             </span>
           </div>
           <div
