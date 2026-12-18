@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { IconCircleCheckFilled, IconStar } from '@tabler/icons-vue'
 import dayjs from 'dayjs'
+import { useBackendNodesStore } from '~/stores/backendNodes'
 import { getLatencyClassName } from '~/utils'
 import { computeLatencyTrend, svgPathFromPoints } from '~/utils/latencyTrend'
 import {
@@ -30,38 +31,39 @@ const emit = defineEmits<{
   click: []
 }>()
 
-const proxiesStore = useProxiesStore()
 const configStore = useConfigStore()
 const nodeRecommendationStore = useNodeRecommendationStore()
+const backendNodesStore = useBackendNodesStore()
 const { t } = useI18n()
 
-// Node performance data
+// Backend scheduler data has priority; the browser-local history is only a
+// fallback for nodes without backend data.
+const backendNode = computed<any>(
+  () => backendNodesStore.nodes[props.proxyName],
+)
+
+// Node performance data (local fallback)
 const nodePerformance = computed(() =>
   nodeRecommendationStore.getNodePerformance(props.proxyName),
 )
 
 // Node score
 const nodeScore = computed(() => {
+  const backendScore = backendNode.value?.score
+  if (backendScore != null) return Math.round(Number(backendScore))
   const perf = nodePerformance.value
   if (!perf || perf.history.length === 0) return null
   return calculateNodeScore(perf, nodeRecommendationStore.scoringWeights)
 })
 
-// Last test time formatted
+// Last test time formatted (backend latest sample time preferred)
 const lastTestTimeFormatted = computed(() => {
+  const ts = Number(backendNode.value?.last_ts || 0)
+  if (ts > 0) return formatTimeSince(ts * 1000)
   const perf = nodePerformance.value
   if (!perf) return null
   return formatTimeSince(perf.lastTestTime)
 })
-
-// Latency trend for the mini chart — derived from the SAME kernel history the
-// detail list renders (getLatencyHistoryByName), so sparkline, stats and list
-// always agree.
-const latencyTrendData = computed(() =>
-  computeLatencyTrend(
-    proxiesStore.getLatencyHistoryByName(props.proxyName, props.testUrl),
-  ),
-)
 
 const sparklinePath = computed(() =>
   latencyTrendData.value
@@ -82,6 +84,7 @@ const {
   isTesting,
   stabilityBar,
   historyReversed,
+  history,
   runLatencyTest,
 } = useProxyNode(
   () => props.proxyName,
@@ -89,6 +92,10 @@ const {
   () => props.timeout,
   { providerName: () => props.providerName, groupName: () => props.groupName },
 )
+
+// Latency trend for the mini chart — same merged history as the pill and
+// detail list, so sparkline, stats and list always agree.
+const latencyTrendData = computed(() => computeLatencyTrend(history.value))
 
 // Anchor element for the lazily-mounted tooltip
 const reference = ref<HTMLElement | null>(null)
@@ -243,7 +250,23 @@ function handleLatencyTest() {
             <div
               v-if="nodeScore !== null"
               class="flex items-center gap-1 text-[0.625rem]"
+              :title="
+                backendNode?.color_string
+                  ? `后端评分 ${backendNode.score ?? '--'} · 方案 ${backendNode.score_plan ?? '--'} · 颜色 ${backendNode.color_string}`
+                  : undefined
+              "
             >
+              <span
+                v-if="backendNode?.latest_color"
+                class="inline-block size-1.5 shrink-0 rounded-full"
+                :class="
+                  backendNode.latest_color === 'green'
+                    ? 'bg-success'
+                    : backendNode.latest_color === 'yellow'
+                      ? 'bg-warning'
+                      : 'bg-error'
+                "
+              ></span>
               <span :class="scoreColorClass" class="font-bold">
                 {{ nodeScore }}
               </span>

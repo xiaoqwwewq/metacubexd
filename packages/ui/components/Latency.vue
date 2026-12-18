@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useEffectiveNodeData } from '~/composables/useEffectiveNodeData'
 import { getLatencyClassName } from '~/utils'
 
 interface Props {
@@ -29,8 +30,9 @@ const { t } = useI18n()
 
 const extraClass = computed(() => props.class || '')
 
-const latency = computed(() =>
-  proxiesStore.getLatencyByName(props.proxyName, props.testUrl),
+const { latency } = useEffectiveNodeData(
+  () => props.proxyName,
+  () => props.testUrl,
 )
 
 const isTesting = computed(() =>

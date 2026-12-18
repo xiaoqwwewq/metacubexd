@@ -21,7 +21,7 @@ const useOverride = ref(false)
 const override = ref<any>(null)
 const result = ref<any>(null)
 const loading = ref(false)
-const metric = ref<'total' | 'latency' | 'stability' | 'success'>('total')
+const metric = ref<string>('total')
 const showSnapshots = ref(true)
 let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -112,6 +112,25 @@ function lossItems(node: any) {
     items.push({
       loss: Number(loss(node.success, 'successRate')),
       text: `成功率分 ${node.success}（${node.success_pct ?? '--'}%，权重 ${weightPct('successRate')}%），损失 ${loss(node.success, 'successRate')} 分`,
+    })
+  }
+  if (node.color?.available) {
+    const c = node.color
+    items.push({
+      loss: Math.abs(Number(c.adj || 0)) + 1,
+      text: `颜色修正 ${c.adj > 0 ? '+' : ''}${c.adj} 分（序列 ${c.string || '--'}，最新${colorLabel(c.latest_color)}，连续绿 ${c.green_streak}，连续红 ${c.red_streak}，断档 ${c.gap_count} 处；奖励 +${c.reward} / 最新 -${c.latest_penalty} / 其他 -${c.other_penalty} / 断档 -${c.gap_penalty} / 连续红 -${c.red_penalty}）`,
+    })
+    if (node.score_plan !== 'classic') {
+      items.push({
+        loss: 0,
+        text: `方案 ${planLabel(node.score_plan)}：基础分 ${node.base_score ?? '--'}，颜色质量 ${node.color_quality ?? '--'}`,
+      })
+    }
+  }
+  if (node.only_fallback) {
+    items.push({
+      loss: 300,
+      text: `连续红次数达到阈值（≥${formula.value?.color?.fallback_red_streak ?? 3}），仅作最后兜底`,
     })
   }
   return items.sort((a, b) => b.loss - a.loss)
@@ -247,7 +266,7 @@ async function loadOptions() {
     groups.value = overview.groups || []
     leaves.value = nodeData || []
     settings.value = cfg
-    override.value = JSON.parse(JSON.stringify(cfg.scoring || {}))
+    normalizeOverride()
     if (!selectedGroups.value.length) {
       const enabledName = (overview.groups || []).find(
         (g: any) => cfg.groups?.[g.name]?.enabled && g.name !== 'GLOBAL',
@@ -287,18 +306,83 @@ function scheduleFetch() {
   timer = setTimeout(fetchResearch, 400)
 }
 
+function normalizeOverride() {
+  const sc = JSON.parse(JSON.stringify(settings.value?.scoring || {}))
+  if (!sc.weights) sc.weights = {}
+  if (!sc.health_gate) sc.health_gate = {}
+  const defaults: Record<string, any> = {
+    green_max_ms: 350,
+    yellow_max_ms: 600,
+    window_minutes: 30,
+    observe_n: 6,
+    green_reward: 1.5,
+    green_reward_cap: 6,
+    green_reward_max_streak: 4,
+    latest_yellow_penalty: 8,
+    latest_red_penalty: 16,
+    other_yellow_penalty: 2,
+    other_red_penalty: 4,
+    penalty_cap: 24,
+    gap_minutes: 15,
+    gap_adaptive: true,
+    gap_penalty: 5,
+    gap_penalty_cap: 10,
+    red_streak_penalty: 8,
+    fallback_red_streak: 3,
+    red_debounce: true,
+    intensity: 1,
+    recency_decay: true,
+    recency_decay_floor: 0.5,
+    green_recovery_delay: 1,
+  }
+  if (!sc.color) sc.color = {}
+  for (const [key, value] of Object.entries(defaults)) {
+    if (sc.color[key] === undefined) sc.color[key] = value
+  }
+  if (!sc.score_plan) sc.score_plan = 'overlay'
+  override.value = sc
+}
+
 function resetOverride() {
-  override.value = JSON.parse(JSON.stringify(settings.value?.scoring || {}))
+  normalizeOverride()
+}
+
+function planLabel(plan?: string) {
+  return (
+    { classic: '经典', overlay: '叠加', independent: '独立' }[plan || ''] ||
+    plan ||
+    '--'
+  )
+}
+
+function colorLabel(color?: string) {
+  return { green: '绿', yellow: '黄', red: '红' }[color || ''] || color || '--'
 }
 
 function exportCsv() {
   if (!nodes.value.length) return
   const rows: string[][] = [
-    ['node', 'source', 'ts', 'total', 'latency', 'stability', 'success'],
+    [
+      'node',
+      'source',
+      'ts',
+      'total',
+      'base_score',
+      'color_adj',
+      'color_quality',
+      'color_string',
+      'plan',
+      'latency',
+      'stability',
+      'success',
+    ],
   ]
   for (const node of nodes.value) {
     const history = node.history || {}
     const total = history.total || []
+    const base = history.base_score || []
+    const colorAdj = history.color_adj || []
+    const colorQuality = history.color_quality || []
     const latency = history.latency || []
     const stability = history.stability || []
     const success = history.success || []
@@ -308,6 +392,11 @@ function exportCsv() {
         'recomputed',
         String(point[0]),
         String(point[1]),
+        String(base[index]?.[1] ?? ''),
+        String(colorAdj[index]?.[1] ?? ''),
+        String(colorQuality[index]?.[1] ?? ''),
+        node.color_string || '',
+        node.score_plan || '',
         String(latency[index]?.[1] ?? ''),
         String(stability[index]?.[1] ?? ''),
         String(success[index]?.[1] ?? ''),
@@ -319,6 +408,11 @@ function exportCsv() {
         'snapshot',
         String(snap.ts * 1000),
         String(snap.score ?? ''),
+        String(snap.base_score ?? ''),
+        String(snap.color_adj ?? ''),
+        String(snap.color_quality ?? ''),
+        '',
+        snap.score_plan || '',
         '',
         '',
         '',
@@ -478,9 +572,21 @@ onMounted(loadOptions)
         {{ formula.health_gate?.min_latency_score ?? 0 }} · 稳定性分下限
         {{ formula.health_gate?.min_stability_score ?? 0 }}
       </div>
+      <div class="mt-1 text-base-content/60">
+        评分方案：{{ planLabel(formula.score_plan) }} · 颜色阈值（绿≤{{
+          formula.color?.green_max_ms ?? 350
+        }}ms / 黄≤{{ formula.color?.yellow_max_ms ?? 600 }}ms / 其余红） ·
+        颜色窗口 {{ formula.color?.window_minutes ?? 30 }} 分钟 · 观察
+        {{ formula.color?.observe_n ?? 6 }} 次 · 断档
+        {{ formula.color?.gap_minutes ?? 15 }} 分钟{{
+          formula.color?.gap_adaptive === false ? '（固定）' : '（自适应）'
+        }}
+        · 强度 {{ formula.color?.intensity ?? 1 }}
+      </div>
       <div class="mt-1 text-base-content/40">
-        总分 = 延迟分 × 权重 + 稳定性分 × 权重 + 成功率 ×
-        权重；历史曲线按当前/试算配置从历史样本重算。
+        经典 = 延迟分 × 权重 + 稳定性分 × 权重 + 成功率 × 权重；叠加 = 基础分 +
+        颜色修正；独立 = 延迟分 × 延迟权重 + 颜色质量分 ×
+        剩余权重。历史曲线按当前/试算配置从历史样本重算。
       </div>
     </div>
 
@@ -566,6 +672,152 @@ onMounted(loadOptions)
             type="number"
             class="input-bordered input w-16 input-xs"
           />
+        </label>
+        <label class="flex items-center gap-1">
+          评分方案
+          <select
+            v-model="override.score_plan"
+            class="select-bordered select select-xs"
+          >
+            <option value="classic">经典</option>
+            <option value="overlay">叠加</option>
+            <option value="independent">独立</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1">
+          绿阈值 ms
+          <input
+            v-model.number="override.color.green_max_ms"
+            type="number"
+            class="input-bordered input w-16 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          黄阈值 ms
+          <input
+            v-model.number="override.color.yellow_max_ms"
+            type="number"
+            class="input-bordered input w-16 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          颜色窗口 分
+          <input
+            v-model.number="override.color.window_minutes"
+            type="number"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          观察次数
+          <input
+            v-model.number="override.color.observe_n"
+            type="number"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          颜色强度
+          <input
+            v-model.number="override.color.intensity"
+            type="number"
+            step="0.1"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          最新黄扣分
+          <input
+            v-model.number="override.color.latest_yellow_penalty"
+            type="number"
+            step="0.5"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          最新红扣分
+          <input
+            v-model.number="override.color.latest_red_penalty"
+            type="number"
+            step="0.5"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          其他黄扣分
+          <input
+            v-model.number="override.color.other_yellow_penalty"
+            type="number"
+            step="0.5"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          其他红扣分
+          <input
+            v-model.number="override.color.other_red_penalty"
+            type="number"
+            step="0.5"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          断档分钟
+          <input
+            v-model.number="override.color.gap_minutes"
+            type="number"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          断档扣分
+          <input
+            v-model.number="override.color.gap_penalty"
+            type="number"
+            step="0.5"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          连续红扣分
+          <input
+            v-model.number="override.color.red_streak_penalty"
+            type="number"
+            step="0.5"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          仅兜底红次数
+          <input
+            v-model.number="override.color.fallback_red_streak"
+            type="number"
+            class="input-bordered input w-14 input-xs"
+          />
+        </label>
+        <label class="flex items-center gap-1">
+          <input
+            v-model="override.color.red_debounce"
+            type="checkbox"
+            class="toggle toggle-xs"
+          />
+          红防抖
+        </label>
+        <label class="flex items-center gap-1">
+          <input
+            v-model="override.color.gap_adaptive"
+            type="checkbox"
+            class="toggle toggle-xs"
+          />
+          断档自适应
+        </label>
+        <label class="flex items-center gap-1">
+          <input
+            v-model="override.color.recency_decay"
+            type="checkbox"
+            class="toggle toggle-xs"
+          />
+          年龄衰减
         </label>
         <label class="flex items-center gap-1">
           健康门槛
@@ -658,6 +910,9 @@ onMounted(loadOptions)
           <option value="latency">延迟分</option>
           <option value="stability">稳定性分</option>
           <option value="success">成功率</option>
+          <option value="base_score">基础分（旧）</option>
+          <option value="color_adj">颜色修正</option>
+          <option value="color_quality">颜色质量</option>
         </select>
         <label class="flex items-center gap-1 text-xs font-normal">
           <input
@@ -742,6 +997,34 @@ onMounted(loadOptions)
           :class="node.recent_pass ? 'badge-success' : 'badge-error'"
         >
           {{ node.recent_pass ? '健康门槛通过' : '最近未达标' }}
+        </span>
+        <span class="badge badge-ghost badge-xs">
+          方案 {{ planLabel(node.score_plan) }}
+        </span>
+        <span v-if="node.color_string" class="badge badge-ghost badge-xs">
+          颜色 {{ node.color_string }}
+        </span>
+        <span
+          v-if="node.color_adj != null"
+          class="badge badge-xs"
+          :class="
+            node.color_adj > 0
+              ? 'badge-success'
+              : node.color_adj < 0
+                ? 'badge-warning'
+                : 'badge-ghost'
+          "
+        >
+          修正 {{ node.color_adj > 0 ? '+' : '' }}{{ node.color_adj }}
+        </span>
+        <span
+          v-if="node.color_quality != null"
+          class="badge badge-ghost badge-xs"
+        >
+          颜色质量 {{ node.color_quality }}
+        </span>
+        <span v-if="node.only_fallback" class="badge badge-xs badge-error">
+          仅兜底
         </span>
         <span>最后测速 {{ fmtTime(node.last_ts) }}</span>
       </div>

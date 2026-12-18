@@ -49,6 +49,7 @@ useHead({ title: computed(() => t('proxies')) })
 const proxiesStore = useProxiesStore()
 const configStore = useConfigStore()
 const nodeRecommendationStore = useNodeRecommendationStore()
+const backendNodesStore = useBackendNodesStore()
 const { hasFeature } = useControlInfo()
 
 // Batch latency test
@@ -168,9 +169,14 @@ const groupNameSet = computed(
   () => new Set(proxiesStore.proxies.map((group) => group.name)),
 )
 
-// Get recommended node for a proxy group
+// Get recommended node for a proxy group (backend recommendation first,
+// browser-local recommendation only as fallback).
 const getRecommendedNode = (proxyGroup: ProxyType) => {
   const nodeNames = proxyGroup.all ?? []
+  const backendRecommended = backendNodesStore.recommendations[proxyGroup.name]
+  if (backendRecommended && nodeNames.includes(backendRecommended)) {
+    return backendRecommended
+  }
   return findRecommendedNode(
     nodeNames,
     nodeRecommendationStore.performanceData,
@@ -334,13 +340,74 @@ const sortedNamesByProvider = computed(() => {
   return map
 })
 
+// Latency color thresholds live in the router agent config so they survive
+// browser changes and match the scheduler scoring colors. 0 = backend default.
+const agentBase = computed(() => {
+  if (typeof window === 'undefined') return ''
+  if (window.location.port === '51890') return window.location.origin
+  return `${window.location.protocol}//${window.location.hostname}:51890`
+})
+let syncingThresholds = false
+async function loadBackendThresholds() {
+  try {
+    const res = await fetch(`${agentBase.value}/api/settings`)
+    if (!res.ok) return
+    const data = await res.json()
+    const color = data?.scoring?.color || {}
+    const green = Number(color.green_max_ms ?? 350)
+    const red = Number(color.yellow_max_ms ?? 600)
+    syncingThresholds = true
+    configStore.latencyMediumThreshold = green
+    configStore.latencyHighThreshold = red
+    syncingThresholds = false
+  } catch {
+    syncingThresholds = false
+  }
+}
+async function saveBackendThresholds() {
+  if (syncingThresholds) return
+  const green =
+    Number(configStore.latencyMediumThreshold) > 0
+      ? Number(configStore.latencyMediumThreshold)
+      : 350
+  const red =
+    Number(configStore.latencyHighThreshold) > 0
+      ? Number(configStore.latencyHighThreshold)
+      : 600
+  if (red < green) return
+  try {
+    await fetch(`${agentBase.value}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scoring: { color: { green_max_ms: green, yellow_max_ms: red } },
+      }),
+    })
+  } catch {
+    // keep browser value; scheduler page will show the backend value
+  }
+}
+
+let thresholdRefreshTimer: ReturnType<typeof setInterval> | null = null
+
 // Fetch proxies on mount
 onMounted(() => {
   proxiesStore.fetchProxies()
+  loadBackendThresholds()
+  thresholdRefreshTimer = setInterval(loadBackendThresholds, 60000)
+  backendNodesStore.start(15000)
   window.addEventListener(MOBILE_NAV_RESELECT_EVENT, onMobileNavReselect)
 })
 
+watch(
+  () => [configStore.latencyMediumThreshold, configStore.latencyHighThreshold],
+  saveBackendThresholds,
+)
+
 onUnmounted(() => {
+  if (thresholdRefreshTimer) clearInterval(thresholdRefreshTimer)
+  thresholdRefreshTimer = null
+  backendNodesStore.stop()
   window.removeEventListener(MOBILE_NAV_RESELECT_EVENT, onMobileNavReselect)
 })
 
@@ -909,6 +976,9 @@ const isMasterMode = computed(
             type="number"
             min="0"
           />
+          <div class="mt-1 text-xs text-base-content/50">
+            同步保存到路由器（与智能调度颜色阈值共用）
+          </div>
         </div>
 
         <div>

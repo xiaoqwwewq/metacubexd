@@ -103,6 +103,11 @@ CREATE TABLE IF NOT EXISTS node_score_snapshots (
   success REAL,
   samples INTEGER,
   recent_pass INTEGER,
+  base_score REAL,
+  color_adj REAL,
+  color_quality REAL,
+  only_fallback INTEGER DEFAULT 0,
+  score_plan TEXT DEFAULT '',
   PRIMARY KEY (ts, node)
 );
 CREATE INDEX IF NOT EXISTS idx_node_snapshots_node_ts ON node_score_snapshots(node, ts);
@@ -121,7 +126,35 @@ class DB:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.executescript(SCHEMA)
+            self._migrate()
             self.conn.commit()
+
+    def _migrate(self):
+        try:
+            cols = {
+                row[1]
+                for row in self.conn.execute(
+                    "PRAGMA table_info(node_score_snapshots)"
+                ).fetchall()
+            }
+        except Exception:
+            return
+        additions = {
+            "base_score": "REAL",
+            "color_adj": "REAL",
+            "color_quality": "REAL",
+            "only_fallback": "INTEGER DEFAULT 0",
+            "score_plan": "TEXT DEFAULT ''",
+        }
+        for name, ddl in additions.items():
+            if name not in cols:
+                try:
+                    self.conn.execute(
+                        "ALTER TABLE node_score_snapshots ADD COLUMN %s %s"
+                        % (name, ddl)
+                    )
+                except Exception:
+                    pass
 
     def close(self):
         with self.lock:
@@ -145,7 +178,7 @@ class DB:
     def samples_since(self, node, url, since):
         with self.lock:
             cur = self.conn.execute(
-                "SELECT ts, delay, ok, source FROM samples"
+                "SELECT ts, delay, ok, source, fp FROM samples"
                 " WHERE node=? AND url=? AND ts>=? ORDER BY ts ASC",
                 (node, url, since),
             )
@@ -154,7 +187,7 @@ class DB:
     def latest_samples(self, node, url, limit=10):
         with self.lock:
             cur = self.conn.execute(
-                "SELECT ts, delay, ok, source FROM samples"
+                "SELECT ts, delay, ok, source, fp FROM samples"
                 " WHERE node=? AND url=? ORDER BY ts DESC LIMIT ?",
                 (node, url, int(limit)),
             )
@@ -163,22 +196,32 @@ class DB:
     def samples_range(self, node, url, start, end):
         with self.lock:
             cur = self.conn.execute(
-                "SELECT ts, delay, ok, source FROM samples"
+                "SELECT ts, delay, ok, source, fp FROM samples"
                 " WHERE node=? AND url=? AND ts>=? AND ts<=? ORDER BY ts ASC",
                 (node, url, int(start), int(end)),
             )
             return [dict(r) for r in cur.fetchall()]
 
     def insert_node_snapshots(self, rows):
-        """rows: [(ts, node, score, latency, stability, success, samples, recent_pass)]"""
+        """rows: [(ts, node, score, latency, stability, success, samples, recent_pass,
+        base_score, color_adj, color_quality, only_fallback, score_plan)]"""
         if not rows:
             return 0
+        fixed = []
+        for row in rows:
+            row = list(row)
+            while len(row) < 13:
+                row.append(None)
+            row[11] = 1 if row[11] else 0
+            row[12] = row[12] or ""
+            fixed.append(tuple(row[:13]))
         with self.lock:
             cur = self.conn.executemany(
                 "INSERT OR REPLACE INTO node_score_snapshots"
-                " (ts, node, score, latency, stability, success, samples, recent_pass)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                rows,
+                " (ts, node, score, latency, stability, success, samples, recent_pass,"
+                " base_score, color_adj, color_quality, only_fallback, score_plan)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                fixed,
             )
             self.conn.commit()
             return cur.rowcount
@@ -189,7 +232,8 @@ class DB:
             return []
         marks = ",".join("?" for _ in nodes)
         q = (
-            "SELECT ts, node, score, latency, stability, success, samples, recent_pass"
+            "SELECT ts, node, score, latency, stability, success, samples, recent_pass,"
+            " base_score, color_adj, color_quality, only_fallback, score_plan"
             " FROM node_score_snapshots WHERE ts>=? AND node IN (%s)"
             " ORDER BY ts ASC LIMIT ?" % marks
         )
@@ -498,6 +542,29 @@ class DB:
             row = cur.fetchone()
             return int(row["up"] or 0), int(row["down"] or 0)
 
+    def set_traffic_kernel(self, day, up, down):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO traffic_daily (day, node, up, down) VALUES (?,?,?,?)"
+                " ON CONFLICT(day, node) DO UPDATE SET"
+                " up = excluded.up, down = excluded.down",
+                (day, "__KERNEL_TOTAL__", int(up), int(down)),
+            )
+            self.conn.commit()
+
+    def traffic_has_rows(self, nodes, start_day, end_day):
+        nodes = [n for n in nodes if n]
+        if not nodes:
+            return False
+        placeholders = ",".join("?" for _ in nodes)
+        q = (
+            "SELECT 1 FROM traffic_daily WHERE day>=? AND day<=? AND node IN (%s)"
+            " LIMIT 1" % placeholders
+        )
+        with self.lock:
+            cur = self.conn.execute(q, [start_day, end_day] + nodes)
+            return cur.fetchone() is not None
+
     def traffic_series(self, nodes, start_day, end_day):
         nodes = [n for n in nodes if n]
         if not nodes:
@@ -540,44 +607,153 @@ class DB:
     # ---- retention -----------------------------------------------------
     def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3):
         now = int(time.time())
+        deleted = {}
         with self.lock:
-            self.conn.execute(
+            cur = self.conn.execute(
                 "DELETE FROM samples WHERE ts < ?", (now - samples_days * 86400,)
             )
-            self.conn.execute(
+            deleted["samples"] = cur.rowcount or 0
+            cur = self.conn.execute(
                 "DELETE FROM decisions WHERE ts < ?", (now - decisions_days * 86400,)
             )
-            self.conn.execute(
+            deleted["decisions"] = cur.rowcount or 0
+            cur = self.conn.execute(
                 "DELETE FROM node_score_snapshots WHERE ts < ?",
                 (now - snapshots_days * 86400,),
             )
-            self.conn.execute(
+            deleted["snapshots"] = cur.rowcount or 0
+            cur = self.conn.execute(
                 "DELETE FROM notify_log WHERE ts < ?", (now - decisions_days * 86400,)
             )
-            self.conn.execute(
+            deleted["notify_log"] = cur.rowcount or 0
+            cur = self.conn.execute(
                 "DELETE FROM metrics WHERE ts < ?", (now - samples_days * 86400,)
             )
-            self.conn.execute(
+            deleted["metrics"] = cur.rowcount or 0
+            cur = self.conn.execute(
                 "DELETE FROM selections WHERE ts < ?", (now - samples_days * 86400,)
             )
+            deleted["selections"] = cur.rowcount or 0
             cutoff_day = time.strftime(
                 "%Y-%m-%d", time.localtime(now - max(400, samples_days) * 86400)
             )
-            self.conn.execute(
+            cur = self.conn.execute(
                 "DELETE FROM traffic_daily WHERE day < ?", (cutoff_day,)
             )
+            deleted["traffic_daily"] = cur.rowcount or 0
             self.conn.commit()
+        vacuumed = False
+        size_cap_deleted = 0
         try:
             size = os.path.getsize(self.path)
             if size > max_mb * 1024 * 1024:
                 with self.lock:
-                    # delete oldest half of samples, then oldest decisions
-                    self.conn.execute(
+                    cur = self.conn.execute(
                         "DELETE FROM samples WHERE rowid IN"
                         " (SELECT rowid FROM samples ORDER BY ts ASC LIMIT"
                         "  (SELECT COUNT(*)/2 FROM samples))"
                     )
+                    size_cap_deleted = cur.rowcount or 0
                     self.conn.commit()
                     self.conn.execute("VACUUM")
+                    vacuumed = True
         except Exception:
             pass
+        stats = {
+            "ts": now,
+            "deleted": deleted,
+            "size_cap_deleted": size_cap_deleted,
+            "vacuumed": vacuumed,
+            "size_mb": round(self.file_size_mb(), 2),
+            "max_mb": max_mb,
+            "samples_days": samples_days,
+            "decisions_days": decisions_days,
+            "snapshots_days": snapshots_days,
+        }
+        try:
+            self.set_meta("last_prune", json.dumps(stats, ensure_ascii=False))
+        except Exception:
+            pass
+        return stats
+
+    def file_size_mb(self):
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                total += os.path.getsize(self.path + suffix)
+            except OSError:
+                pass
+        return total / (1024.0 * 1024.0)
+
+    def table_stats(self):
+        out = {}
+        try:
+            with self.lock:
+                for table in (
+                    "samples",
+                    "decisions",
+                    "node_score_snapshots",
+                    "notify_log",
+                    "metrics",
+                    "selections",
+                    "traffic_daily",
+                    "provider_snapshot",
+                ):
+                    try:
+                        row = self.conn.execute(
+                            "SELECT COUNT(*) AS c FROM %s" % table
+                        ).fetchone()
+                        out[table] = row["c"] if row else 0
+                    except Exception:
+                        out[table] = None
+        except Exception:
+            pass
+        return out
+
+    def backup(self, dest_dir=None):
+        """Make a consistent sqlite backup copy; returns path and size."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target_dir = dest_dir or os.path.dirname(os.path.abspath(self.path))
+        base = os.path.basename(self.path)
+        target = os.path.join(target_dir, "%s.bak-%s" % (base, stamp))
+        with self.lock:
+            dest = sqlite3.connect(target)
+            try:
+                self.conn.backup(dest)
+            finally:
+                dest.close()
+        return {
+            "path": target,
+            "size_mb": round(os.path.getsize(target) / (1024.0 * 1024.0), 2),
+        }
+
+    def samples_for_nodes(self, nodes):
+        nodes = [n for n in (nodes or []) if n]
+        if not nodes:
+            return []
+        out = []
+        chunk = 200
+        for i in range(0, len(nodes), chunk):
+            part = nodes[i : i + chunk]
+            marks = ",".join("?" for _ in part)
+            with self.lock:
+                cur = self.conn.execute(
+                    "SELECT node, provider, fp, url, ts, delay, ok, source"
+                    " FROM samples WHERE node IN (%s) ORDER BY ts ASC" % marks,
+                    part,
+                )
+                out.extend(dict(r) for r in cur.fetchall())
+        return out
+
+    def snapshots_for_nodes(self, nodes, since=0, limit=500000):
+        nodes = [n for n in (nodes or []) if n]
+        if not nodes:
+            return []
+        marks = ",".join("?" for _ in nodes)
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT * FROM node_score_snapshots WHERE node IN (%s) AND ts>=?"
+                " ORDER BY ts ASC LIMIT ?" % marks,
+                nodes + [int(since), int(limit)],
+            )
+            return [dict(r) for r in cur.fetchall()]

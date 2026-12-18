@@ -3,6 +3,7 @@ import json
 import os
 
 DEFAULT_CONFIG = {
+    "config_version": 1,
     "mode": "off",  # off | recommend | switch
     "manage_all_groups": False,  # true: manage every selector; false: only groups.{name}.enabled
     "mihomo": {
@@ -20,6 +21,33 @@ DEFAULT_CONFIG = {
         "window_minutes": 45,
         "score_mode": "window",  # window | recent
         "recent_n": 4,
+        # classic: 延迟+稳定性+成功率; overlay: 基础分+颜色修正; independent: 延迟+颜色质量
+        "score_plan": "overlay",
+        "color": {
+            "green_max_ms": 350,
+            "yellow_max_ms": 600,
+            "window_minutes": 30,
+            "observe_n": 6,
+            "green_reward": 1.5,
+            "green_reward_cap": 6,
+            "green_reward_max_streak": 4,
+            "latest_yellow_penalty": 8,
+            "latest_red_penalty": 16,
+            "other_yellow_penalty": 2,
+            "other_red_penalty": 4,
+            "penalty_cap": 24,
+            "gap_minutes": 15,
+            "gap_adaptive": True,
+            "gap_penalty": 5,
+            "gap_penalty_cap": 10,
+            "red_streak_penalty": 8,
+            "fallback_red_streak": 3,
+            "red_debounce": True,
+            "intensity": 1.0,
+            "recency_decay": True,
+            "recency_decay_floor": 0.5,
+            "green_recovery_delay": 1,
+        },
         "health_gate": {
             "enabled": True,
             "last_n": 4,
@@ -74,7 +102,12 @@ DEFAULT_CONFIG = {
     "rule_engine": "v2",  # v2: graph-style rules with actions; v1: legacy
     "rule_priority_mode": "per_target",  # per_target | global
     "max_targets_per_round": 2,
-    "ui": {"rule_preview_refresh_sec": 15},
+    "ui": {"rule_preview_refresh_sec": 15, "log_dedupe_minutes": 5},
+    "ui_prefs": {
+        "active_tab": "status",
+        "recommend": {"only_enabled": False, "only_selector": False},
+        "logs": {"scope": "all", "mode": "all", "search": "", "groups": []},
+    },
     "sets": [],
     "traffic_quotas": {},
     "telegram": {

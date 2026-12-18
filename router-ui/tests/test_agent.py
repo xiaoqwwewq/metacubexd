@@ -2,13 +2,21 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent.config import Config, DEFAULT_CONFIG, deep_merge
 from agent.db import DB
-from agent.engine import Engine, is_builtin, latency_score, stability_score
+from agent.engine import (
+    KERNEL_TOTAL_KEY,
+    Engine,
+    is_builtin,
+    latency_score,
+    normalize_sample_rows,
+    stability_score,
+)
 from agent.mihomo import (
     collect_samples,
     parse_provider_file,
@@ -309,6 +317,247 @@ class StorageTest(unittest.TestCase):
         cfg2 = Config(path)
         self.assertEqual(cfg2.data["mode"], "switch")
         self.assertEqual(cfg2.data["database"]["max_mb"], 150)
+
+
+class ColorScoringTest(unittest.TestCase):
+    def _engine(self, scoring=None):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        scoring = dict(scoring or {})
+        scoring.setdefault("health_gate", {"enabled": False})
+        scoring.setdefault("score_mode", "recent")
+        scoring.setdefault("recent_n", 6)
+        scoring.setdefault("min_samples", 5)
+        cfg.save({"data_dir": tmp, "scoring": scoring})
+        return Engine(cfg_path)
+
+    def _seq(self, engine, node, delays, spacing=90, end_age=30, source="kernel"):
+        now = int(time.time())
+        url = engine.cfg.data["sampling"]["test_url"]
+        rows = []
+        total = len(delays)
+        for idx, delay in enumerate(delays):
+            ts = now - end_age - spacing * (total - 1 - idx)
+            ok = 1 if delay and 0 < delay < 5000 else 0
+            rows.append((node, "", "p", url, ts, int(delay or 0), ok, source))
+        engine.db.insert_samples(rows)
+
+    def test_normalize_timeout_and_dedupe(self):
+        x = normalize_sample_rows(
+            [
+                {"ts": 1, "delay": 5000, "ok": 1, "source": "kernel"},
+                {"ts": 2, "delay": 200, "ok": 1, "source": "active"},
+                {"ts": 2, "delay": 100, "ok": 1, "source": "kernel"},
+            ]
+        )
+        self.assertEqual(len(x), 2)
+        self.assertEqual(x[0]["ok"], 0)
+        self.assertEqual(x[1]["delay"], 100)
+        self.assertEqual(x[1]["source"], "kernel")
+
+    def test_overlay_sequence_and_green_cap(self):
+        engine = self._engine()
+        self._seq(
+            engine,
+            "n1",
+            [200, 220, 480, 240, 700, 250],
+        )
+        info = engine.compute_node_score("n1")
+        self.assertEqual(info["score_plan"], "overlay")
+        self.assertEqual(info["color_string"], "G G Y G R G")
+        self.assertIsNotNone(info["base_score"])
+        self.assertLess(info["color_adj"], 0)
+        self.assertEqual(
+            info["score"], max(0, min(100, round(info["base_score"] + info["color_adj"])))
+        )
+        engine.db.close()
+
+        engine2 = self._engine()
+        self._seq(engine2, "n2", [200, 210, 220, 230, 240, 250])
+        info2 = engine2.compute_node_score("n2")
+        self.assertEqual(info2["color"]["adj"], 6)
+        self.assertEqual(info2["color"]["effective_green_streak"], 4)
+        self.assertEqual(info2["color_string"], "G G G G G G")
+        engine2.db.close()
+
+    def test_latest_red_and_only_fallback(self):
+        engine = self._engine()
+        self._seq(engine, "r1", [200, 200, 200, 200, 200, 0])
+        info = engine.compute_node_score("r1")
+        self.assertEqual(info["latest_color"], "red")
+        self.assertEqual(info["color"]["adj"], -16)
+        self.assertFalse(info["only_fallback"])
+        engine.db.close()
+
+        engine2 = self._engine()
+        self._seq(engine2, "r2", [200, 200, 200, 0, 0, 0])
+        info2 = engine2.compute_node_score("r2")
+        self.assertEqual(info2["color"]["red_streak"], 3)
+        self.assertTrue(info2["only_fallback"])
+        self.assertTrue(info2["color"]["only_fallback"])
+        self.assertEqual(
+            info2["color"]["adj"],
+            -16 - 8 - 8,
+        )
+        engine2.db.close()
+
+    def test_gap_and_red_recovery_delay(self):
+        engine = self._engine(
+            scoring={
+                "color": {
+                    "window_minutes": 120,
+                    "gap_minutes": 15,
+                }
+            }
+        )
+        self._seq(engine, "g1", [200, 210, 220, 230, 240, 250], spacing=16 * 60)
+        info = engine.compute_node_score("g1")
+        self.assertEqual(info["color"]["gap_count"], 5)
+        self.assertEqual(info["color"]["green_streak"], 1)
+        self.assertEqual(info["color"]["effective_green_streak"], 1)
+        self.assertEqual(info["color"]["adj"], -8.5)
+        engine.db.close()
+
+        engine2 = self._engine()
+        self._seq(engine2, "g2", [200, 200, 0, 200])
+        info2 = engine2.compute_node_score("g2")
+        self.assertEqual(info2["color_string"], "G G R G")
+        self.assertEqual(info2["color"]["green_streak"], 1)
+        self.assertEqual(info2["color"]["effective_green_streak"], 0)
+        engine2.db.close()
+
+    def test_stale_and_plans_and_group_threshold(self):
+        engine = self._engine(
+            scoring={"color": {"window_minutes": 60}}
+        )
+        self._seq(engine, "s1", [200, 210, 220, 230, 240], end_age=700)
+        info = engine.compute_node_score("s1")
+        self.assertTrue(info["stale"])
+        self.assertFalse(info["eligible"])
+        engine.db.close()
+
+        engine2 = self._engine(scoring={"score_plan": "classic"})
+        self._seq(engine2, "p1", [200, 200, 200, 200, 200, 0])
+        info2 = engine2.compute_node_score("p1")
+        self.assertEqual(info2["score"], info2["base_score"])
+        engine2.db.close()
+
+        engine3 = self._engine(scoring={"score_plan": "independent"})
+        self._seq(engine3, "p2", [200, 200, 200, 200, 200, 0])
+        info3 = engine3.compute_node_score("p2")
+        w = engine3.cfg.data["scoring"]["weights"]
+        total_w = w["latency"] + w["stability"] + w["successRate"]
+        expected = round(
+            (
+                info3["latency"] * w["latency"]
+                + info3["color_quality"] * (w["stability"] + w["successRate"])
+            )
+            / total_w
+        )
+        self.assertEqual(info3["score"], expected)
+        engine3.db.close()
+
+        engine4 = self._engine()
+        engine4.cfg.update(
+            {
+                "groups": {
+                    "grp": {
+                        "color_thresholds": {
+                            "green_max_ms": 1000,
+                            "yellow_max_ms": 2000,
+                        }
+                    }
+                }
+            }
+        )
+        self._seq(engine4, "p3", [700, 700, 700, 700, 700])
+        global_info = engine4.compute_node_score("p3")
+        group_info = engine4.compute_node_score("p3", group="grp")
+        self.assertEqual(global_info["latest_color"], "red")
+        self.assertEqual(group_info["latest_color"], "green")
+        engine4.db.close()
+
+
+class LogAndTrafficTest(unittest.TestCase):
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        cfg.save({"data_dir": tmp})
+        return Engine(cfg_path)
+
+    def test_rule_log_merge_and_dedupe(self):
+        engine = self._engine()
+        rule = {"id": "r1", "name": "测试规则"}
+        check = {"annotated": {}}
+        switched = [
+            {
+                "type": "switch_group",
+                "group": "G",
+                "target": "A",
+                "ok": True,
+                "status": "switched",
+            }
+        ]
+        self.assertFalse(
+            engine._log_rule_hit(rule, check, switched, ["G"], False, 1)
+        )
+        self.assertEqual(len(engine.db.list_decisions(50)), 0)
+        frozen = [
+            {
+                "type": "switch_group",
+                "group": "G",
+                "target": "A",
+                "ok": False,
+                "status": "frozen",
+            }
+        ]
+        self.assertTrue(
+            engine._log_rule_hit(rule, check, frozen, ["G"], False, 1)
+        )
+        self.assertFalse(
+            engine._log_rule_hit(rule, check, frozen, ["G"], False, 1)
+        )
+        rows = engine.db.list_decisions(50)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["mode"], "rule")
+        detail = rows[0]["detail"]
+        if isinstance(detail, str):
+            detail = json.loads(detail)
+        self.assertEqual(detail["outcome"], "frozen")
+        engine.db.close()
+
+    def test_traffic_kernel_calibration_and_node_estimate(self):
+        import datetime
+
+        engine = self._engine()
+        today = datetime.date.today().isoformat()
+        mb = 1024 * 1024
+        engine.db.add_traffic_daily(
+            today,
+            {
+                "nodeA": [100 * mb, 200 * mb],
+                KERNEL_TOTAL_KEY: [400 * mb, 600 * mb],
+            },
+        )
+        engine.cfg.update({"traffic_quotas": {"global": {"daily_limit_gb": 10}}})
+        usage = engine.quota_usage("kernel", "", "today")
+        self.assertEqual(usage["source"], "kernel_counter")
+        self.assertFalse(usage["estimate"])
+        self.assertAlmostEqual(
+            usage["used_gb"], round(1000 * mb / (1024.0 ** 3), 3), places=3
+        )
+        self.assertAlmostEqual(
+            usage["auto_up_gb"], round(400 * mb / (1024.0 ** 3), 3), places=3
+        )
+        node_usage = engine.quota_usage("node", "nodeA", "today")
+        self.assertEqual(node_usage["source"], "node_estimate")
+        self.assertTrue(node_usage["estimate"])
+        self.assertAlmostEqual(
+            node_usage["used_gb"], round(300 * mb / (1024.0 ** 3), 3), places=3
+        )
+        engine.db.close()
 
 
 if __name__ == "__main__":

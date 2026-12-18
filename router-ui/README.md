@@ -154,3 +154,24 @@ chmod +x /etc/init.d/router-ui
 - 服务只监听 `0.0.0.0:51890`，不加访问口令（按需求）；仅限可信内网，必要时用防火墙限制来源。
 - 只调用 mihomo GET API 与 `PUT /proxies/{select 组}`；不改 `config.yaml`、不重启内核、不碰防火墙/mosdns。
 - 切换前建议先以 `mode=recommend` + 干跑观察 24 小时。
+
+## 颜色评分（v13/v15）与新增接口
+
+- `scoring.score_plan`：`classic`（经典三项权重）/ `overlay`（默认，基础分 + 颜色修正）/ `independent`（延迟 + 颜色质量）。
+- `scoring.color.*`：阈值（默认绿 ≤350ms、黄 ≤600ms、红 >600ms 或失败/超时）、窗口（默认 30 分钟）、观察次数 6、连续绿奖励（+1.5/次，上限 +6，4 次封顶）、最新黄 -8/最新红 -16、其他黄 -2/红 -4（累计封顶 -24）、断档（默认 15 分钟，可自适应）每处 -5（封顶 -10）、连续红 ≥2 额外 -8、≥3 仅兜底、颜色强度 0–2、年龄衰减、红后回绿迟滞。全部持久化在 `config.json`，原 UI 代理页阈值也读写这里。
+- 评分前处理：同一时间样本去重（kernel 优先）；`delay >= 5000ms` 即使 `ok=1` 也按失败/红；按节点指纹 `fp` 过滤旧样本（指纹变化不继承历史）。
+- 新增接口：
+  - `GET /api/health/overview`（运行健康）
+  - `GET /api/diagnostic`（脱敏诊断包）
+  - `GET /api/config/export?include_secrets=0|1`、`POST /api/config/import`（导入前自动备份旧配置）
+  - `GET /api/export/pack?groups=a,b&providers=x,y`（ZIP：metadata/nodes_summary/samples/snapshots/current/rules/settings_context）
+  - `GET /api/db/stats`、`POST /api/db/backup`、`POST /api/db/prune`
+- `GET /api/settings` 不再返回 Telegram token / mihomo secret 明文；保存时留空表示不修改；设置变更写入决策日志 `settings_update`。
+
+## 日志与流量统计（v17）
+
+- 规则命中日志与实际切换日志合并：切组成功/干跑/仅推荐只保留执行记录（带规则名、优先级、前后节点、分数/颜色摘要）；被冻结、防抖冷却、每小时上限、已在目标节点等拦截时记录 `rule` 行并带 `outcome` 与 `summary`。
+- `ui.log_dedupe_minutes`（默认 5 分钟）：同规则、同组、同结果、同目标在窗口内不重复写入规则命中日志。
+- 全局流量使用内核 `/connections` 的 `uploadTotal/downloadTotal` 总计数器差值校准（`__KERNEL_TOTAL__` 行，跨 agent 重启持久化基准，内核重启/跨天重置基准）；第一次启用会用当日已有的节点估算值做种子。
+- 机场 / 策略组 / 自定义集合 / 节点流量仍按连接增量估算（上传 + 下载合计），接口返回 `source`、`estimate`、`auto_up_gb`、`auto_down_gb`、`node_estimate_gb`、`kernel_total_gb`、`unattributed_gb`。
+- 前端筛选偏好（推荐页“只看已启用组/只看可切换”、日志筛选/搜索、当前页签）保存在路由器后端 `ui_prefs`；换浏览器/清缓存仍保留。研究页试算不保存。

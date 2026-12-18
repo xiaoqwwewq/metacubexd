@@ -1,5 +1,5 @@
 import type { MaybeRefOrGetter } from 'vue'
-import type { Proxy } from '~/types'
+import { useEffectiveNodeData } from '~/composables/useEffectiveNodeData'
 import {
   filterSpecialProxyType,
   formatProxyType,
@@ -25,6 +25,7 @@ export function useProxyNode(
   const { t } = useI18n()
 
   const node = computed(() => proxiesStore.getNode(toValue(proxyName)))
+  const effective = useEffectiveNodeData(proxyName, testUrl)
 
   const proxyType = computed(() => formatProxyType(node.value?.type ?? '', t))
   const isUDP = computed(() => !!(node.value?.xudp || node.value?.udp))
@@ -41,9 +42,7 @@ export function useProxyNode(
       .join(' / ')
   })
 
-  const latency = computed(() =>
-    proxiesStore.getLatencyByName(toValue(proxyName), toValue(testUrl)),
-  )
+  const latency = effective.latency
 
   const latencyColorClass = computed(() =>
     latency.value
@@ -51,21 +50,9 @@ export function useProxyNode(
       : 'text-neutral-content/30',
   )
 
-  const stabilityBar = computed(() =>
-    proxiesStore
-      .getLatencyHistoryByName(toValue(proxyName), toValue(testUrl))
-      .map((result) => ({
-        colorClass: result.delay
-          ? getLatencyClassName(result.delay, configStore.latencyQualityMap)
-          : 'text-neutral-content/30',
-      })),
-  )
+  const stabilityBar = effective.stabilityBar
 
-  const historyReversed = computed<Proxy['history']>(() =>
-    proxiesStore
-      .getLatencyHistoryByName(toValue(proxyName), toValue(testUrl))
-      .toReversed(),
-  )
+  const historyReversed = effective.historyReversed
 
   const isTesting = computed(() =>
     proxiesStore.isTesting(toValue(proxyName), {
@@ -92,6 +79,7 @@ export function useProxyNode(
     latencyColorClass,
     stabilityBar,
     historyReversed,
+    history: effective.history,
     isTesting,
     runLatencyTest,
   }

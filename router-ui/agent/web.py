@@ -5,6 +5,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from .config import DEFAULT_CONFIG, deep_merge
 from .rules import METRICS, OPERATORS, validate_rule
 
 
@@ -39,6 +40,71 @@ def make_handler(engine, static_dir):
             except Exception:
                 return {}
 
+        def _bytes(self, data, content_type, filename=None):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            if filename:
+                self.send_header(
+                    "Content-Disposition",
+                    'attachment; filename="%s"' % filename,
+                )
+            self._cors()
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _sanitize(self, data):
+            out = json.loads(json.dumps(data, ensure_ascii=False))
+            secrets = {}
+            tel = out.get("telegram")
+            if isinstance(tel, dict):
+                secrets["telegram_token"] = bool(tel.get("token"))
+                if secrets["telegram_token"]:
+                    tel["token"] = ""
+            mih = out.get("mihomo")
+            if isinstance(mih, dict):
+                secrets["mihomo_secret"] = bool(mih.get("secret"))
+                if secrets["mihomo_secret"]:
+                    mih["secret"] = ""
+            out["_secrets_configured"] = secrets
+            return out
+
+        def _validate_settings_patch(self, patch):
+            scoring = patch.get("scoring")
+            if isinstance(scoring, dict):
+                plan = scoring.get("score_plan")
+                if plan is not None and plan not in (
+                    "classic",
+                    "overlay",
+                    "independent",
+                ):
+                    return "invalid score_plan"
+                color = scoring.get("color")
+                if isinstance(color, dict):
+                    for key, label in (
+                        ("green_max_ms", "绿阈值"),
+                        ("yellow_max_ms", "黄阈值"),
+                        ("window_minutes", "颜色窗口"),
+                        ("observe_n", "观察次数"),
+                        ("gap_minutes", "断档间隔"),
+                        ("intensity", "颜色强度"),
+                    ):
+                        if key in color:
+                            try:
+                                val = float(color[key])
+                            except (TypeError, ValueError):
+                                return "%s 必须是数字" % label
+                            if val < 0:
+                                return "%s 不能为负数" % label
+                    try:
+                        green = float(color.get("green_max_ms", 350))
+                        yellow = float(color.get("yellow_max_ms", 600))
+                    except (TypeError, ValueError):
+                        return "颜色阈值必须是数字"
+                    if yellow < green:
+                        return "黄阈值不能小于绿阈值"
+            return None
+
         def do_OPTIONS(self):
             self.send_response(204)
             self._cors()
@@ -58,8 +124,9 @@ def make_handler(engine, static_dir):
                     with engine.lock:
                         return self._json(engine.group_summary())
                 if path == "/api/nodes":
+                    recent = int((query.get("recent") or ["0"])[0] or 0)
                     with engine.lock:
-                        return self._json(engine.node_summary())
+                        return self._json(engine.node_summary(recent=recent))
                 if path == "/api/decisions":
                     limit = int((query.get("limit") or ["200"])[0])
                     group_name = (query.get("group") or [None])[0]
@@ -80,7 +147,79 @@ def make_handler(engine, static_dir):
                         engine.db.samples_series(node=node, since=since, limit=limit)
                     )
                 if path == "/api/settings":
-                    return self._json(engine.cfg.data)
+                    return self._json(self._sanitize(engine.cfg.data))
+                if path == "/api/health/overview":
+                    with engine.lock:
+                        return self._json(engine.health_summary())
+                if path == "/api/diagnostic":
+                    with engine.lock:
+                        payload = {
+                            "health": engine.health_summary(),
+                            "resources": engine.resource_status(),
+                            "storage": engine.storage_info(),
+                            "config": self._sanitize(engine.cfg.data),
+                            "decisions": engine.db.list_decisions(100),
+                            "notify_log": engine.db.list_notify_log(50),
+                            "groups": engine.group_summary(),
+                        }
+                    return self._json(payload)
+                if path == "/api/config/export":
+                    with engine.lock:
+                        include = (query.get("include_secrets") or ["0"])[0] == "1"
+                        data = json.loads(
+                            json.dumps(engine.cfg.data, ensure_ascii=False)
+                        )
+                        if not include:
+                            data.pop("_secrets_configured", None)
+                            tel = data.get("telegram")
+                            if isinstance(tel, dict):
+                                tel["token"] = ""
+                            mih = data.get("mihomo")
+                            if isinstance(mih, dict):
+                                mih["secret"] = ""
+                        wrapper = {
+                            "exported_at": int(time.time()),
+                            "app": "router-ui",
+                            "config_version": data.get("config_version", 1),
+                            "include_secrets": include,
+                            "config": data,
+                        }
+                    raw = json.dumps(
+                        wrapper, ensure_ascii=False, indent=2
+                    ).encode("utf-8")
+                    return self._bytes(
+                        raw,
+                        "application/json; charset=utf-8",
+                        "router-ui-config.json",
+                    )
+                if path == "/api/db/stats":
+                    with engine.lock:
+                        last_prune = None
+                        try:
+                            raw_prune = engine.db.get_meta("last_prune")
+                            if raw_prune:
+                                last_prune = json.loads(raw_prune)
+                        except Exception:
+                            last_prune = None
+                        return self._json(
+                            {
+                                "tables": engine.db.table_stats(),
+                                "size_mb": round(engine._db_size_mb(), 2),
+                                "limits": engine.cfg.data.get("database"),
+                                "last_prune": last_prune,
+                            }
+                        )
+                if path == "/api/export/pack":
+                    groups_raw = (query.get("groups") or [""])[0]
+                    providers_raw = (query.get("providers") or [""])[0]
+                    groups = [g for g in groups_raw.split(",") if g]
+                    providers = [p for p in providers_raw.split(",") if p]
+                    with engine.lock:
+                        data, meta = engine.export_data_pack(groups, providers)
+                    filename = "router-node-data-%s.zip" % time.strftime(
+                        "%Y%m%d-%H%M%S"
+                    )
+                    return self._bytes(data, "application/zip", filename)
                 if path == "/api/sets":
                     with engine.lock:
                         return self._json(
@@ -241,8 +380,21 @@ def make_handler(engine, static_dir):
             try:
                 if path == "/api/settings":
                     patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
+                    if not isinstance(patch, dict):
+                        return self._json({"error": "invalid patch"}, 400)
+                    patch = json.loads(json.dumps(patch, ensure_ascii=False))
                     if "mode" in patch and patch["mode"] not in ("off", "recommend", "switch"):
                         return self._json({"error": "invalid mode"}, 400)
+                    invalid = self._validate_settings_patch(patch)
+                    if invalid:
+                        return self._json({"error": invalid}, 400)
+                    if isinstance(patch.get("telegram"), dict):
+                        if not patch["telegram"].get("token"):
+                            patch["telegram"].pop("token", None)
+                    if isinstance(patch.get("mihomo"), dict):
+                        if not patch["mihomo"].get("secret"):
+                            patch["mihomo"].pop("secret", None)
+                    backup_info = None
                     db_patch = patch.get("database")
                     if isinstance(db_patch, dict) and db_patch.get("path"):
                         target = str(db_patch["path"]).strip()
@@ -261,6 +413,23 @@ def make_handler(engine, static_dir):
                         patch = dict(patch)
                         patch.pop("reset_dry_run", None)
                         patch.setdefault("dry_run", {})["until"] = None
+                    old_cfg = json.loads(
+                        json.dumps(engine.cfg.data, ensure_ascii=False)
+                    )
+                    db_patch = patch.get("database")
+                    if (
+                        isinstance(db_patch, dict)
+                        and db_patch.get("path")
+                        and os.path.abspath(str(db_patch["path"]).strip())
+                        != engine.db_path
+                    ):
+                        try:
+                            backup_info = engine.db.backup()
+                        except Exception as exc:
+                            return self._json(
+                                {"error": "切换前备份旧数据库失败: %s" % exc},
+                                500,
+                            )
                     engine.cfg.update(patch)
                     if patch.get("mode") == "switch":
                         dry = engine.cfg.data.get("dry_run") or {}
@@ -273,7 +442,88 @@ def make_handler(engine, static_dir):
                                     }
                                 }
                             )
-                    return self._json(engine.cfg.data)
+                    changed = []
+                    for key in sorted(
+                        set(old_cfg.keys()) | set(engine.cfg.data.keys())
+                    ):
+                        if old_cfg.get(key) != engine.cfg.data.get(key):
+                            changed.append(key)
+                    detail = {"changed": changed}
+                    if backup_info:
+                        detail["db_backup"] = backup_info.get("path")
+                    engine.db.add_decision(
+                        "manual", "-", "", "", "settings_update", detail
+                    )
+                    resp = self._sanitize(engine.cfg.data)
+                    if backup_info:
+                        resp["_db_backup"] = backup_info
+                    return self._json(resp)
+                if path == "/api/config/import":
+                    incoming = body.get("config") if isinstance(body.get("config"), dict) else body
+                    if not isinstance(incoming, dict):
+                        return self._json({"error": "config 必须是对象"}, 400)
+                    incoming = json.loads(
+                        json.dumps(incoming, ensure_ascii=False)
+                    )
+                    incoming.pop("_secrets_configured", None)
+                    invalid = self._validate_settings_patch(incoming)
+                    if invalid:
+                        return self._json({"error": invalid}, 400)
+                    if isinstance(incoming.get("telegram"), dict):
+                        if not incoming["telegram"].get("token"):
+                            incoming["telegram"].pop("token", None)
+                    if isinstance(incoming.get("mihomo"), dict):
+                        if not incoming["mihomo"].get("secret"):
+                            incoming["mihomo"].pop("secret", None)
+                    backup_path = None
+                    if os.path.exists(engine.cfg.path):
+                        backup_path = "%s.bak-%s" % (
+                            engine.cfg.path,
+                            time.strftime("%Y%m%d-%H%M%S"),
+                        )
+                        try:
+                            with open(engine.cfg.path, "rb") as src, open(
+                                backup_path, "wb"
+                            ) as dst:
+                                dst.write(src.read())
+                        except Exception:
+                            backup_path = None
+                    merged = deep_merge(DEFAULT_CONFIG, incoming)
+                    engine.cfg.save(merged)
+                    engine.db.add_decision(
+                        "manual",
+                        "-",
+                        "",
+                        "",
+                        "config_import",
+                        {"backup": backup_path},
+                    )
+                    return self._json(
+                        {
+                            "ok": True,
+                            "backup": backup_path,
+                            "config": self._sanitize(engine.cfg.data),
+                        }
+                    )
+                if path == "/api/db/backup":
+                    with engine.lock:
+                        info = engine.db.backup()
+                    engine.db.add_decision(
+                        "manual", "-", "", "", "db_backup", info
+                    )
+                    return self._json({"ok": True, **info})
+                if path == "/api/db/prune":
+                    dbc = engine.cfg.data.get("database") or {}
+                    stats = engine.db.prune(
+                        samples_days=dbc.get("samples_days", 7),
+                        decisions_days=dbc.get("decisions_days", 30),
+                        max_mb=dbc.get("max_mb", 100),
+                        snapshots_days=dbc.get("snapshots_days", 3),
+                    )
+                    engine.db.add_decision(
+                        "manual", "-", "", "", "db_prune", stats
+                    )
+                    return self._json({"ok": True, "stats": stats})
                 if path == "/api/manual-switch":
                     name = body.get("group")
                     if not name or name not in engine.groups():

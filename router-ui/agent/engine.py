@@ -1,9 +1,12 @@
 import calendar
+import csv
 import datetime
+import io
 import json
 import os
 import threading
 import time
+import zipfile
 
 from .config import Config, deep_merge
 from .db import DB
@@ -17,6 +20,7 @@ from .notify import Notifier
 from .rules import compare, eval_condition, validate_rule
 
 BUILTIN_POLICIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
+KERNEL_TOTAL_KEY = "__KERNEL_TOTAL__"
 
 
 def is_builtin(name):
@@ -55,6 +59,44 @@ def stability_score(values):
     if cv >= 0.5:
         return 0
     return round(100 * (1 - (cv - 0.1) / 0.4))
+
+
+def sample_ok_delay(row):
+    """A sample is a success only with a positive delay below the timeout."""
+    try:
+        delay = int(row.get("delay") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if row.get("ok") and 0 < delay < 5000:
+        return delay
+    return 0
+
+
+def normalize_sample_rows(rows):
+    """Dedupe by timestamp (kernel wins) and treat timeout/0 as failures."""
+    by_ts = {}
+    for row in rows or []:
+        try:
+            ts = int(row["ts"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        source = row.get("source") or ""
+        current = by_ts.get(ts)
+        if current is not None:
+            if current.get("source") == "kernel" or source != "kernel":
+                continue
+        delay = int(row.get("delay") or 0)
+        by_ts[ts] = {
+            "ts": ts,
+            "delay": delay,
+            "ok": 1 if sample_ok_delay(row) else 0,
+            "source": source,
+        }
+    return [by_ts[k] for k in sorted(by_ts)]
+
+
+def clamp(value, low=0.0, high=100.0):
+    return max(low, min(high, value))
 
 
 class Engine:
@@ -99,9 +141,15 @@ class Engine:
         self.last_node_snapshots = 0
         self.last_active_probe = 0
         self.active_probe_note = ""
+        self.need_probe = False
+        self.rule_log_seen = {}
+        self.kernel_traffic_prev = None
+        self.kernel_traffic_state = None
+        self.kernel_traffic_meta_loaded = False
         self.set_cache = {}
         self.group_summary_cache = None
         self.paused = False
+        self.started_at = int(time.time())
         self._stop = threading.Event()
         self._thread = None
 
@@ -318,7 +366,11 @@ class Engine:
             self.refresh()
             self.refresh_connections()
             if not self.resource_paused and not self.paused:
-                self.active_probe()
+                if self.need_probe:
+                    self.need_probe = False
+                    self.active_probe(force=True)
+                else:
+                    self.active_probe()
             if (
                 self.cfg.data["mode"] != "off"
                 and not self.resource_paused
@@ -472,27 +524,267 @@ class Engine:
                 pname, provider.get("updatedAt", ""), nodes, diff
             )
             if added or removed or renamed:
+                self.need_probe = True
                 self.db.add_decision(
                     "provider_update", pname, "", "", "provider_update", diff
                 )
 
     # ---- scoring --------------------------------------------------------
-    def _score_payload(self, node, cfg, score_rows, gate_rows, now):
+    def _color_thresholds(self, cfg, group=None):
+        color = cfg.get("color") or {}
+        try:
+            green = float(color.get("green_max_ms", 350))
+        except (TypeError, ValueError):
+            green = 350.0
+        try:
+            yellow = float(color.get("yellow_max_ms", 600))
+        except (TypeError, ValueError):
+            yellow = 600.0
+        if group:
+            profile = self.group_profile(group)
+            override = profile.get("color_thresholds") or {}
+            try:
+                if override.get("green_max_ms") not in (None, ""):
+                    green = float(override["green_max_ms"])
+                if override.get("yellow_max_ms") not in (None, ""):
+                    yellow = float(override["yellow_max_ms"])
+            except (TypeError, ValueError):
+                pass
+        if yellow < green:
+            yellow = green
+        return green, yellow
+
+    def _color_eval(self, node, cfg, rows, now, thresholds=None, group=None):
+        color = cfg.get("color") or {}
+        green_max, yellow_max = thresholds or self._color_thresholds(cfg, group)
+        window_min = max(1, int(color.get("window_minutes") or 30))
+        observe_n = max(1, int(color.get("observe_n") or 6))
+        stale_sec = int(self.cfg.data["sampling"].get("stale_minutes") or 10) * 60
+        empty = {
+            "available": False,
+            "colors": [],
+            "string": "",
+            "latest_color": None,
+            "green_streak": 0,
+            "red_streak": 0,
+            "gap_count": 0,
+            "reward": 0,
+            "latest_penalty": 0,
+            "other_penalty": 0,
+            "gap_penalty": 0,
+            "red_penalty": 0,
+            "adj_raw": 0,
+            "adj": 0,
+            "quality": None,
+            "only_fallback": False,
+            "stale": True,
+            "age_sec": None,
+            "green_max_ms": green_max,
+            "yellow_max_ms": yellow_max,
+            "threshold_group": group or "",
+            "window_minutes": window_min,
+            "observe_n": observe_n,
+        }
+        normalized = normalize_sample_rows(rows)
+        cutoff = now - window_min * 60
+        normalized = [r for r in normalized if int(r["ts"]) >= cutoff]
+        if not normalized:
+            return empty
+        latest = normalized[-1]
+        age = now - int(latest["ts"])
+        recency_on = bool(color.get("recency_decay", True))
+        try:
+            decay_floor = float(color.get("recency_decay_floor", 0.5))
+        except (TypeError, ValueError):
+            decay_floor = 0.5
+        decay_floor = clamp(decay_floor, 0.0, 1.0)
+        window_sec = window_min * 60
+
+        def age_weight(ts):
+            if not recency_on:
+                return 1.0
+            sample_age = max(0, now - int(ts))
+            if sample_age <= 600 or window_sec <= 600:
+                return 1.0
+            if sample_age >= window_sec:
+                return decay_floor
+            ratio = (sample_age - 600) / float(window_sec - 600)
+            return round(1.0 - (1.0 - decay_floor) * ratio, 3)
+
+        def classify(row):
+            delay = sample_ok_delay(row)
+            if not delay:
+                return "red"
+            if delay <= green_max:
+                return "green"
+            if delay <= yellow_max:
+                return "yellow"
+            return "red"
+
+        recent = normalized[-observe_n:]
+        seq = [
+            {
+                "ts": int(r["ts"]),
+                "delay": int(r.get("delay") or 0),
+                "ok": bool(r.get("ok")),
+                "color": classify(r),
+                "weight": age_weight(r["ts"]),
+            }
+            for r in recent
+        ]
+        colors = seq[-12:]
+        gap_min = max(
+            1.0,
+            float(color.get("gap_minutes") or 15),
+        )
+        gap_sec = gap_min * 60
+        if bool(color.get("gap_adaptive", True)):
+            poll = float(
+                (self.cfg.data.get("sampling") or {}).get("poll_seconds") or 60
+            )
+            gap_sec = max(gap_sec, poll * 2)
+        gap_indices = set()
+        for idx in range(1, len(seq)):
+            if int(seq[idx]["ts"]) - int(seq[idx - 1]["ts"]) > gap_sec:
+                gap_indices.add(idx)
+        gap_count = len(gap_indices)
+
+        def streak(color_name):
+            count = 0
+            idx = len(seq) - 1
+            while idx >= 0 and seq[idx]["color"] == color_name:
+                count += 1
+                if idx > 0 and idx in gap_indices:
+                    break
+                idx -= 1
+            return count
+
+        green_streak = streak("green")
+        red_streak = streak("red")
+        green_per = float(color.get("green_reward") or 0)
+        green_cap = float(color.get("green_reward_cap") or 0)
+        max_streak = max(0, int(color.get("green_reward_max_streak") or 4))
+        effective_streak = min(green_streak, max_streak)
+        if green_streak > 0:
+            prev_idx = len(seq) - 1 - green_streak
+            if (
+                prev_idx >= 0
+                and seq[prev_idx]["color"] == "red"
+                and (prev_idx + 1) not in gap_indices
+            ):
+                recovery_delay = max(
+                    0, int(color.get("green_recovery_delay") or 0)
+                )
+                effective_streak = max(0, effective_streak - recovery_delay)
+        reward = min(green_cap, effective_streak * green_per)
+
+        latest_color = seq[-1]["color"]
+        latest_penalty = 0.0
+        if latest_color == "yellow":
+            latest_penalty = float(color.get("latest_yellow_penalty") or 0)
+        elif latest_color == "red":
+            latest_penalty = float(color.get("latest_red_penalty") or 0)
+        other_yellow = float(color.get("other_yellow_penalty") or 0)
+        other_red = float(color.get("other_red_penalty") or 0)
+        other_penalty = 0.0
+        for item in seq[:-1]:
+            if item["color"] == "yellow":
+                other_penalty += other_yellow * item["weight"]
+            elif item["color"] == "red":
+                other_penalty += other_red * item["weight"]
+        penalty_cap = float(color.get("penalty_cap") or 0)
+        if penalty_cap > 0:
+            other_penalty = min(other_penalty, penalty_cap)
+        gap_penalty = min(
+            gap_count * float(color.get("gap_penalty") or 0),
+            float(color.get("gap_penalty_cap") or 0),
+        )
+        red_penalty = 0.0
+        debounce = bool(color.get("red_debounce", True))
+        if latest_color == "red":
+            if (debounce and red_streak >= 2) or (
+                (not debounce) and red_streak >= 1
+            ):
+                red_penalty = float(color.get("red_streak_penalty") or 0)
+        fallback_streak = max(1, int(color.get("fallback_red_streak") or 3))
+        only_fallback = red_streak >= fallback_streak
+        try:
+            intensity = float(color.get("intensity", 1.0))
+        except (TypeError, ValueError):
+            intensity = 1.0
+        intensity = clamp(intensity, 0.0, 2.0)
+        adj_raw = reward - latest_penalty - other_penalty - gap_penalty - red_penalty
+        adj = round(adj_raw * intensity, 1)
+
+        color_values = {"green": 100.0, "yellow": 55.0, "red": 0.0}
+        weights_sum = sum(item["weight"] for item in seq)
+        if weights_sum > 0:
+            quality = sum(
+                color_values[item["color"]] * item["weight"] for item in seq
+            ) / weights_sum
+        else:
+            quality = 0.0
+        quality = round(clamp(quality - gap_penalty * intensity, 0.0, 100.0), 1)
+
+        letters = {"green": "G", "yellow": "Y", "red": "R"}
+        return {
+            "available": True,
+            "colors": colors,
+            "string": " ".join(letters[item["color"]] for item in colors),
+            "latest_color": latest_color,
+            "green_streak": green_streak,
+            "effective_green_streak": effective_streak,
+            "red_streak": red_streak,
+            "gap_count": gap_count,
+            "gap_seconds": int(gap_sec),
+            "reward": round(reward, 1),
+            "latest_penalty": round(latest_penalty, 1),
+            "other_penalty": round(other_penalty, 1),
+            "gap_penalty": round(gap_penalty, 1),
+            "red_penalty": round(red_penalty, 1),
+            "adj_raw": round(adj_raw, 1),
+            "adj": adj,
+            "quality": quality,
+            "only_fallback": only_fallback,
+            "stale": age > stale_sec,
+            "age_sec": age,
+            "latest_ts": int(latest["ts"]),
+            "green_max_ms": green_max,
+            "yellow_max_ms": yellow_max,
+            "threshold_group": group or "",
+            "window_minutes": window_min,
+            "observe_n": observe_n,
+            "intensity": intensity,
+            "recency_decay": recency_on,
+        }
+
+    def _score_payload(
+        self,
+        node,
+        cfg,
+        score_rows,
+        gate_rows,
+        now,
+        color_rows=None,
+        thresholds=None,
+        group=None,
+    ):
+        score_rows = normalize_sample_rows(score_rows)
+        gate_rows = normalize_sample_rows(gate_rows)
         mode = cfg.get("score_mode", "window")
         recent_n = max(1, int(cfg.get("recent_n") or 4))
         gate = cfg.get("health_gate") or {}
         gate_enabled = bool(gate.get("enabled", False))
         last_n = max(1, int(gate.get("last_n") or 4))
-        delays = [
-            r["delay"] for r in score_rows if r["ok"] and r["delay"]
-        ]
+        delays = [sample_ok_delay(r) for r in score_rows if sample_ok_delay(r)]
         total = len(score_rows)
         ok_count = len(delays)
-        last_ts = gate_rows[-1]["ts"] if gate_rows else (
-            score_rows[-1]["ts"] if score_rows else 0
-        )
+        latest_score_ts = score_rows[-1]["ts"] if score_rows else 0
+        latest_gate_ts = gate_rows[-1]["ts"] if gate_rows else 0
+        last_ts = max(latest_score_ts, latest_gate_ts)
         age = now - last_ts if last_ts else 10 ** 9
-        stale = age > int(self.cfg.data["sampling"]["stale_minutes"]) * 60
+        stale_sec = int(self.cfg.data["sampling"]["stale_minutes"]) * 60
+        stale = age > stale_sec
         vals = sorted(delays)
         median_ms = vals[len(vals) // 2] if vals else None
         mean = (sum(vals) / len(vals)) if vals else 0
@@ -503,7 +795,7 @@ class Engine:
         success_pct = round(100.0 * ok_count / total, 1) if total else None
         recent = gate_rows
         recent_total = len(recent)
-        recent_ok = sum(1 for r in recent if r["ok"] and r["delay"])
+        recent_ok = sum(1 for r in recent if sample_ok_delay(r))
         recent_success_pct = (
             round(100.0 * recent_ok / recent_total, 1) if recent_total else 0
         )
@@ -516,6 +808,15 @@ class Engine:
                 and recent_total - recent_ok <= max_fail
                 and recent_success_pct >= min_recent_pct
             )
+        plan = cfg.get("score_plan") or "overlay"
+        if plan not in ("classic", "overlay", "independent"):
+            plan = "overlay"
+        color_rows = color_rows if color_rows is not None else score_rows
+        color_eval = self._color_eval(
+            node, cfg, color_rows, now, thresholds=thresholds, group=group
+        )
+        if plan != "classic" and color_eval.get("stale"):
+            stale = True
         result = {
             "node": node,
             "samples": total,
@@ -525,6 +826,9 @@ class Engine:
             "stale": stale,
             "score_mode": mode,
             "recent_n": recent_n,
+            "score_plan": plan,
+            "plan": plan,
+            "base_score": None,
             "latency": None,
             "stability": None,
             "success": None,
@@ -538,6 +842,12 @@ class Engine:
             "score": None,
             "qualified": False,
             "eligible": False,
+            "color": color_eval,
+            "color_string": color_eval.get("string", ""),
+            "latest_color": color_eval.get("latest_color"),
+            "color_adj": color_eval.get("adj", 0),
+            "color_quality": color_eval.get("quality"),
+            "only_fallback": False,
         }
         required = (
             min(int(cfg["min_samples"]), recent_n)
@@ -555,35 +865,75 @@ class Engine:
                 + float(weights["successRate"])
             )
             if total_w > 0:
-                score = round(
+                base_score = round(
                     l_score * float(weights["latency"]) / total_w
                     + s_score * float(weights["stability"]) / total_w
                     + r_score * float(weights["successRate"]) / total_w
                 )
             else:
-                score = 0
+                base_score = 0
             min_lat = float(gate.get("min_latency_score") or 0)
             min_stab = float(gate.get("min_stability_score") or 0)
             if gate_enabled and (l_score < min_lat or s_score < min_stab):
                 recent_pass = False
                 result["recent_pass"] = False
+            final_score = base_score
+            if plan == "overlay":
+                final_score = round(
+                    clamp(base_score + float(color_eval.get("adj") or 0)),
+                    0,
+                )
+            elif plan == "independent":
+                quality = color_eval.get("quality")
+                if quality is not None and total_w > 0:
+                    final_score = round(
+                        clamp(
+                            (
+                                l_score * float(weights["latency"])
+                                + float(quality)
+                                * (
+                                    float(weights["stability"])
+                                    + float(weights["successRate"])
+                                )
+                            )
+                            / total_w
+                        ),
+                        0,
+                    )
+            only_fallback = bool(
+                plan != "classic" and color_eval.get("only_fallback")
+            )
             result.update(
                 {
                     "latency": l_score,
                     "stability": s_score,
                     "success": r_score,
-                    "score": score,
+                    "base_score": base_score,
+                    "score": final_score,
+                    "only_fallback": only_fallback,
                 }
             )
-            result["qualified"] = score >= int(
-                cfg["qualified_score"]
-            ) and recent_pass
+            result["qualified"] = (
+                final_score >= int(cfg["qualified_score"])
+                and recent_pass
+                and not only_fallback
+            )
         result["eligible"] = (
             result["score"] is not None and not stale and recent_pass
         )
         return result
 
-    def compute_node_score(self, node, cfg=None):
+    def _filter_rows_fp(self, rows, node):
+        fp = (self.fp_map or {}).get(node) or ""
+        if not fp:
+            return rows
+        return [
+            row
+            for row in rows
+            if not row.get("fp") or row.get("fp") == fp
+        ]
+
+    def compute_node_score(self, node, cfg=None, group=None):
         cfg = cfg or self.cfg.data["scoring"]
         url = self.cfg.data["sampling"]["test_url"]
         now = int(time.time())
@@ -591,22 +941,43 @@ class Engine:
         recent_n = max(1, int(cfg.get("recent_n") or 4))
         gate = cfg.get("health_gate") or {}
         last_n = max(1, int(gate.get("last_n") or 4))
+        color = cfg.get("color") or {}
+        color_window = max(1, int(color.get("window_minutes") or 30))
+        stale_min = int(self.cfg.data["sampling"].get("stale_minutes") or 10)
         if mode == "recent":
             rows = self.db.latest_samples(node, url, max(recent_n, last_n))
+            rows = self._filter_rows_fp(rows, node)
             score_rows = rows[-recent_n:]
             gate_rows = rows[-last_n:]
+            color_since = now - color_window * 60
         else:
             since = now - int(cfg.get("window_minutes") or 45) * 60
             rows = self.db.samples_since(node, url, since)
+            rows = self._filter_rows_fp(rows, node)
             score_rows = rows
             gate_rows = rows[-last_n:]
-        return self._score_payload(node, cfg, score_rows, gate_rows, now)
+            color_since = now - color_window * 60
+        color_since = min(color_since, now - stale_min * 60)
+        color_rows = self.db.samples_since(node, url, color_since)
+        color_rows = self._filter_rows_fp(color_rows, node)
+        thresholds = self._color_thresholds(cfg, group)
+        return self._score_payload(
+            node,
+            cfg,
+            score_rows,
+            gate_rows,
+            now,
+            color_rows=color_rows,
+            thresholds=thresholds,
+            group=group,
+        )
 
-    def node_score(self, node):
-        if node in self.score_cache:
-            return self.score_cache[node]
-        result = self.compute_node_score(node)
-        self.score_cache[node] = result
+    def node_score(self, node, group=None):
+        key = (group, node) if group else node
+        if key in self.score_cache:
+            return self.score_cache[key]
+        result = self.compute_node_score(node, group=group)
+        self.score_cache[key] = result
         return result
 
     def eligible(self, node):
@@ -692,7 +1063,7 @@ class Engine:
             )
         return changed
 
-    def _candidate_score(self, name, depth):
+    def _candidate_score(self, name, depth, group=None):
         groups = self.groups()
         if name in groups:
             child = self.resolve(name, depth + 1)
@@ -704,10 +1075,11 @@ class Engine:
                 "score": child["score"],
                 "path": [name] + child["path"],
                 "child": child,
+                "only_fallback": bool(child.get("only_fallback")),
             }
         if is_builtin(name):
             return None
-        node = self.node_score(name)
+        node = self.node_score(name, group=group)
         if node["score"] is None or node["stale"] or not node["recent_pass"]:
             return None
         return {
@@ -716,6 +1088,7 @@ class Engine:
             "score": node["score"],
             "path": [name],
             "child": None,
+            "only_fallback": bool(node.get("only_fallback")),
         }
 
     def resolve(self, name, depth=0):
@@ -739,15 +1112,22 @@ class Engine:
                     "score": node["score"],
                     "path": [name],
                     "qualified_count": 1 if node["qualified"] else 0,
+                    "only_fallback": bool(node.get("only_fallback")),
                 }
             self.group_cache[name] = out
             return out
 
-        best = None
+        candidates = []
         for member in self.candidates(name):
-            cand = self._candidate_score(member, depth)
+            cand = self._candidate_score(member, depth, group=name)
             if not cand:
                 continue
+            candidates.append(cand)
+        preferred = [
+            cand for cand in candidates if not cand.get("only_fallback")
+        ] or candidates
+        best = None
+        for cand in preferred:
             if best is None or cand["score"] > best["score"]:
                 best = cand
         out = {
@@ -757,6 +1137,7 @@ class Engine:
             "score": best["score"] if best else None,
             "path": best["path"] if best else [],
             "qualified_count": len(self.qualified_leaves(name, depth)),
+            "only_fallback": bool(best and best.get("only_fallback")),
         }
         self.group_cache[name] = out
         return out
@@ -782,7 +1163,7 @@ class Engine:
             if member in groups:
                 leaves |= self.qualified_leaves(member, depth + 1)
             else:
-                node = self.node_score(member)
+                node = self.node_score(member, group=name)
                 if node["score"] is not None and not node["stale"] and node["qualified"]:
                     leaves.add(member)
         self.qualified_cache[name] = leaves
@@ -798,7 +1179,7 @@ class Engine:
                 if child and child["score"] is not None:
                     return False
             else:
-                node = self.node_score(member)
+                node = self.node_score(member, group=name)
                 if (
                     node["ok"] > 0
                     and not node["stale"]
@@ -1265,18 +1646,39 @@ class Engine:
         quota = (self.cfg.data.get("traffic_quotas") or {}).get(key) or {}
         nodes = self.scope_nodes(scope_type, scope_name)
         reset_day = quota.get("reset_day") or 1
-        up, down = self.traffic_bytes(nodes, period, reset_day)
+        if period == "month":
+            start, end = self.month_window(reset_day)
+            start_key = start
+            current_key = start
+        else:
+            start = end = datetime.date.today().isoformat()
+            start_key = start
+            current_key = start
+        node_up, node_down = self.traffic_bytes(nodes, period, reset_day)
+        kernel_up, kernel_down = self.db.traffic_sum(
+            [KERNEL_TOTAL_KEY], start_key, end
+        )
+        has_kernel = self.db.traffic_has_rows(
+            [KERNEL_TOTAL_KEY], start_key, end
+        )
+        source = "node_estimate"
+        estimate = True
+        up, down = node_up, node_down
+        if key == "global" and has_kernel:
+            up, down = kernel_up, kernel_down
+            source = "kernel_counter"
+            estimate = False
         auto_gb = round((up + down) / (1024.0 ** 3), 3)
+        node_gb = round((node_up + node_down) / (1024.0 ** 3), 3)
+        kernel_gb = round((kernel_up + kernel_down) / (1024.0 ** 3), 3)
         if period == "month":
             limit = quota.get("monthly_limit_gb")
             manual = quota.get("manual_used_monthly_gb")
             manual_key = quota.get("manual_monthly_key")
-            current_key = self.month_window(reset_day)[0]
         else:
             limit = quota.get("daily_limit_gb")
             manual = quota.get("manual_used_daily_gb")
             manual_key = quota.get("manual_daily_key")
-            current_key = datetime.date.today().isoformat()
         used = (
             float(manual)
             if manual is not None and manual_key == current_key
@@ -1290,8 +1692,21 @@ class Engine:
         return {
             "key": key,
             "period": period,
+            "scope_type": scope_type,
+            "scope_name": scope_name,
             "limit_gb": limit,
             "auto_used_gb": auto_gb,
+            "auto_up_gb": round(up / (1024.0 ** 3), 3),
+            "auto_down_gb": round(down / (1024.0 ** 3), 3),
+            "node_estimate_gb": node_gb,
+            "kernel_total_gb": kernel_gb,
+            "unattributed_gb": (
+                round(max(0.0, kernel_gb - node_gb), 3)
+                if key == "global"
+                else 0.0
+            ),
+            "source": source,
+            "estimate": estimate,
             "used_gb": round(used, 3),
             "remaining_gb": remaining,
             "remaining_pct": pct,
@@ -1336,7 +1751,7 @@ class Engine:
             if member in groups:
                 out.update(self.leaf_scores(member, depth + 1))
             else:
-                node = self.node_score(member)
+                node = self.node_score(member, group=name)
                 if (
                     node["score"] is not None
                     and not node["stale"]
@@ -1363,6 +1778,31 @@ class Engine:
             data = self.client.get_connections() or {}
             provider_of = self._node_provider_map()
             conns = data.get("connections") or []
+            cur_up_total = int(data.get("uploadTotal") or 0)
+            cur_down_total = int(data.get("downloadTotal") or 0)
+            today = time.strftime("%Y-%m-%d")
+            if not self.kernel_traffic_meta_loaded:
+                self.kernel_traffic_meta_loaded = True
+                try:
+                    raw_state = self.db.get_meta("kernel_traffic_counter")
+                    self.kernel_traffic_state = (
+                        json.loads(raw_state) if raw_state else None
+                    )
+                except Exception:
+                    self.kernel_traffic_state = None
+            prev_state = self.kernel_traffic_state
+            kernel_delta = [0, 0]
+            if (
+                prev_state
+                and prev_state.get("day") == today
+                and cur_up_total >= int(prev_state.get("up") or 0)
+                and cur_down_total >= int(prev_state.get("down") or 0)
+            ):
+                kernel_delta = [
+                    cur_up_total - int(prev_state.get("up") or 0),
+                    cur_down_total - int(prev_state.get("down") or 0),
+                ]
+            self.kernel_traffic_prev = (cur_up_total, cur_down_total)
             up = down = 0
             counts = {}
             provider_delta = {}
@@ -1407,8 +1847,41 @@ class Engine:
                 rows.append((ts, "provider_up:" + provider, p_up))
                 rows.append((ts, "provider_down:" + provider, p_down))
             self.db.add_metrics(rows)
-            today = time.strftime("%Y-%m-%d")
+            if prev_state is None:
+                try:
+                    names = list(self.all_node_map().keys())
+                    seed_up, seed_down = self.db.traffic_sum(names, today, today)
+                except Exception:
+                    seed_up = seed_down = 0
+                kernel_today = [
+                    seed_up + kernel_delta[0],
+                    seed_down + kernel_delta[1],
+                ]
+            else:
+                kernel_today = [
+                    kernel_delta[0],
+                    kernel_delta[1],
+                ]
             self.db.add_traffic_daily(today, node_delta)
+            if prev_state is None or prev_state.get("day") != today:
+                self.db.set_traffic_kernel(today, kernel_today[0], kernel_today[1])
+            else:
+                self.db.add_traffic_daily(
+                    today, {KERNEL_TOTAL_KEY: list(kernel_delta)}
+                )
+            self.kernel_traffic_state = {
+                "day": today,
+                "up": cur_up_total,
+                "down": cur_down_total,
+                "ts": ts,
+            }
+            try:
+                self.db.set_meta(
+                    "kernel_traffic_counter",
+                    json.dumps(self.kernel_traffic_state),
+                )
+            except Exception:
+                pass
         except Exception as exc:
             self.last_error = "connections: %s" % exc
 
@@ -1472,6 +1945,7 @@ class Engine:
             info = self.node_score(node)
             if info["score"] is None:
                 continue
+            color = info.get("color") or {}
             rows.append(
                 (
                     now,
@@ -1482,6 +1956,11 @@ class Engine:
                     info["success"],
                     info["samples"],
                     1 if info["recent_pass"] else 0,
+                    info.get("base_score"),
+                    info.get("color_adj"),
+                    info.get("color_quality"),
+                    1 if info.get("only_fallback") else 0,
+                    info.get("score_plan") or "",
                 )
             )
         if rows:
@@ -1743,6 +2222,16 @@ class Engine:
         )
         return {"ok": True, "target": target}
 
+    def _target_score_value(self, name):
+        try:
+            if name in self.groups():
+                resolved = self.resolve(name)
+                return resolved.get("score") if resolved else None
+            node = self.node_score(name)
+            return node.get("score")
+        except Exception:
+            return None
+
     def apply_switch(
         self,
         group_name,
@@ -1751,14 +2240,21 @@ class Engine:
         detail,
         ignore_freeze=False,
         ignore_anti_flap=False,
+        status_out=None,
     ):
+        def finish(ok, status):
+            if status_out is not None:
+                status_out["result"] = status
+            return ok
+
         group = self.proxies.get(group_name) or {}
         if not group or group.get("type") != "Selector":
-            return False
-        if target == group.get("now"):
-            return False
+            return finish(False, "not_selector")
+        current = group.get("now")
+        if target == current:
+            return finish(False, "same")
         if self.resource_paused or self.cfg.data["mode"] == "off":
-            return False
+            return finish(False, "paused")
         now_ts = int(time.time())
         state = self.db.get_group_state(group_name)
         if (
@@ -1766,15 +2262,27 @@ class Engine:
             and state.get("frozen_until")
             and now_ts < int(state["frozen_until"])
         ):
-            return False
+            return finish(False, "frozen")
         mode = self.cfg.data["mode"]
         dry = self.dry_run_active(now_ts) if mode == "switch" else False
         log_mode = "recommend" if mode == "recommend" else ("dry_run" if dry else "switch")
+        detail = dict(detail or {})
+        if not detail.get("from_score"):
+            detail.setdefault("from_score", self._target_score_value(current))
+        if not detail.get("to_score"):
+            detail.setdefault("to_score", self._target_score_value(target))
+        try:
+            if target not in self.groups():
+                node = self.node_score(target)
+                detail.setdefault("to_color", node.get("color_string"))
+                detail.setdefault("to_plan", node.get("score_plan"))
+        except Exception:
+            pass
         if self.cfg.data["mode"] == "recommend" or dry:
             self.db.add_decision(
-                log_mode, group_name, group.get("now"), target, reason, detail
+                log_mode, group_name, current, target, reason, detail
             )
-            return False
+            return finish(False, log_mode)
         anti = self.cfg.data["anti_flap"]
         switches = [
             t for t in state.get("switches", []) if now_ts - int(t) < 3600
@@ -1783,9 +2291,9 @@ class Engine:
             if state.get("last_switch_at") and now_ts - int(
                 state["last_switch_at"]
             ) < int(anti["cooldown_sec"]):
-                return False
+                return finish(False, "cooldown")
             if len(switches) >= int(anti["max_switches_per_hour"]):
-                return False
+                return finish(False, "rate_limit")
         try:
             self.client.select(group_name, target)
         except Exception as exc:
@@ -1793,7 +2301,7 @@ class Engine:
             self.notifier.send(
                 "error", "规则切换失败：%s → %s（%s）" % (group_name, target, exc)
             )
-            return False
+            return finish(False, "error")
         self.agent_targets[group_name] = target
         switches.append(now_ts)
         state["last_switch_at"] = now_ts
@@ -1802,14 +2310,14 @@ class Engine:
         self.db.save_group_state(state)
         self.now_map[group_name] = target
         self.db.add_decision(
-            "switch", group_name, group.get("now"), target, reason, detail
+            "switch", group_name, current, target, reason, detail
         )
         self.notifier.send(
             "switch",
             "规则切换：%s\n%s → %s\n原因 %s"
-            % (group_name, group.get("now"), target, reason),
+            % (group_name, current, target, reason),
         )
-        return True
+        return finish(True, "switched")
 
     # ---- rules v2 -------------------------------------------------------
     def rule_by_id(self, rule_id):
@@ -2496,7 +3004,14 @@ class Engine:
                 group = action.get("group")
                 if allowed_targets is not None and group not in allowed_targets:
                     results.append(
-                        {"type": "switch_group", "group": group, "ok": False, "reason": "priority_limit"}
+                        {
+                            "type": "switch_group",
+                            "group": group,
+                            "ok": False,
+                            "reason": "priority_limit",
+                            "status": "priority_limit",
+                            "target": None,
+                        }
                     )
                     continue
                 detail = self.resolve_action_target_detail(group, action.get("to"))
@@ -2504,16 +3019,20 @@ class Engine:
                 steps = detail.get("steps") or []
                 ok = False
                 if action.get("to") == "best_path":
+                    overall_status = "no_target"
                     if steps:
                         ok = True
                         step_results = []
+                        statuses = []
                         for step in steps:
                             step_group = step.get("group")
                             step_target = step.get("target")
                             current = (self.proxies.get(step_group) or {}).get("now")
                             if step_target == current:
                                 step_ok = True
+                                status = "same"
                             else:
+                                status_box = {}
                                 step_ok = self.apply_switch(
                                     step_group,
                                     step_target,
@@ -2526,17 +3045,33 @@ class Engine:
                                         "path": detail.get("path"),
                                     },
                                     ignore_freeze=emergency,
+                                    status_out=status_box,
                                 )
+                                status = status_box.get("result") or (
+                                    "switched" if step_ok else "blocked"
+                                )
+                            statuses.append(status)
                             step_results.append(
                                 {
                                     "group": step_group,
                                     "target": step_target,
                                     "ok": bool(step_ok),
+                                    "status": status,
                                 }
                             )
                             if not step_ok:
                                 ok = False
                                 break
+                        if not ok:
+                            overall_status = statuses[-1] if statuses else "blocked"
+                        elif "switched" in statuses:
+                            overall_status = "switched"
+                        elif statuses and all(item == "same" for item in statuses):
+                            overall_status = "same"
+                        elif statuses:
+                            overall_status = statuses[-1]
+                        else:
+                            overall_status = "no_target"
                         detail["step_results"] = step_results
                     results.append(
                         {
@@ -2547,11 +3082,14 @@ class Engine:
                             "path": detail.get("path"),
                             "step_results": detail.get("step_results") or [],
                             "ok": bool(ok),
+                            "status": overall_status,
                             "note": detail.get("note") or "",
                         }
                     )
                 else:
+                    status = "no_target"
                     if target:
+                        status_box = {}
                         ok = self.apply_switch(
                             group,
                             target,
@@ -2563,6 +3101,10 @@ class Engine:
                                 "emergency": emergency,
                             },
                             ignore_freeze=emergency,
+                            status_out=status_box,
+                        )
+                        status = status_box.get("result") or (
+                            "switched" if ok else "blocked"
                         )
                     results.append(
                         {
@@ -2570,32 +3112,137 @@ class Engine:
                             "group": group,
                             "target": target,
                             "ok": bool(ok),
+                            "status": status,
                             "note": detail.get("note") or "",
                         }
                     )
             elif action_type == "notify":
                 message = action.get("message") or "规则命中：%s" % name
                 sent = self.notifier.send("rule", message)
-                results.append({"type": "notify", "ok": sent})
+                results.append(
+                    {"type": "notify", "ok": sent, "status": "sent" if sent else "failed"}
+                )
             elif action_type == "pause":
                 self.paused = True
-                self.db.add_decision(
-                    "rule", action.get("group") or "-", "", "", "rule_pause:%s" % name, annotated
-                )
-                results.append({"type": "pause", "ok": True})
+                results.append({"type": "pause", "ok": True, "status": "paused_action"})
             elif action_type == "resume":
                 self.paused = False
-                results.append({"type": "resume", "ok": True})
+                results.append({"type": "resume", "ok": True, "status": "resumed"})
             elif action_type == "alert":
-                self.db.add_decision(
-                    "rule", action.get("group") or "-", "", "", "rule_alert:%s" % name, annotated
-                )
-                results.append({"type": "alert", "ok": True})
+                results.append({"type": "alert", "ok": True, "status": "alert"})
         state = self.db.get_rule_state(rule.get("id") or name)
         state["last_fire"] = int(time.time())
         state["true_since"] = None
         self.db.save_rule_state(state)
         return results
+
+    def _rule_result_summary(self, results):
+        status_labels = {
+            "switched": "已切换",
+            "dry_run": "干跑记录",
+            "recommend": "仅推荐",
+            "same": "已在目标节点/组",
+            "frozen": "冻结中",
+            "cooldown": "防抖冷却中",
+            "rate_limit": "超过每小时切换上限",
+            "paused": "调度暂停",
+            "not_selector": "目标不是 Selector 组",
+            "error": "切换失败",
+            "no_target": "解析不到目标",
+            "priority_limit": "受每轮目标组上限限制",
+            "sent": "通知已发送",
+            "failed": "通知发送失败",
+            "paused_action": "暂停调度",
+            "resumed": "恢复调度",
+            "alert": "告警",
+            "blocked": "未执行",
+        }
+        parts = []
+        for item in results or []:
+            kind = item.get("type")
+            if kind == "switch_group":
+                status = item.get("status") or ("switched" if item.get("ok") else "blocked")
+                label = status_labels.get(status, status)
+                group = item.get("group") or "-"
+                target = item.get("target") or "无目标"
+                parts.append("%s → %s（%s）" % (group, target, label))
+            elif kind == "notify":
+                parts.append("发送通知（%s）" % status_labels.get(item.get("status") or ("sent" if item.get("ok") else "failed"), "已处理"))
+            elif kind == "pause":
+                parts.append("暂停调度")
+            elif kind == "resume":
+                parts.append("恢复调度")
+            elif kind == "alert":
+                parts.append("告警")
+            else:
+                parts.append(str(kind or "动作"))
+        return "；".join(parts) if parts else "无动作"
+
+    def _log_rule_hit(self, rule, check, results, targets, global_rule, priority):
+        name = rule.get("name") or rule.get("id") or "rule"
+        switch_results = [
+            item for item in (results or []) if item.get("type") == "switch_group"
+        ]
+        auto_logged = any(
+            item.get("status") in ("switched", "dry_run", "recommend")
+            for item in switch_results
+        )
+        if auto_logged:
+            return False
+        primary = switch_results[0] if switch_results else {}
+        group_name = primary.get("group") or (targets[0] if targets else "-")
+        current = (self.proxies.get(group_name) or {}).get("now") or ""
+        target = primary.get("target") or ""
+        outcome = primary.get("status")
+        if not outcome:
+            types = [item.get("type") for item in (results or [])]
+            if "pause" in types:
+                outcome = "paused_action"
+            elif "alert" in types:
+                outcome = "alert"
+            elif "notify" in types:
+                outcome = "sent"
+            elif "resume" in types:
+                outcome = "resumed"
+            else:
+                outcome = "no_action"
+        dedupe_key = (
+            rule.get("id") or name,
+            group_name,
+            outcome,
+            target,
+        )
+        now = int(time.time())
+        try:
+            minutes = float(
+                (self.cfg.data.get("ui") or {}).get("log_dedupe_minutes", 5)
+            )
+        except (TypeError, ValueError):
+            minutes = 5.0
+        minutes = max(0.0, minutes)
+        last = self.rule_log_seen.get(dedupe_key)
+        if minutes > 0 and last and now - last < minutes * 60:
+            return False
+        self.rule_log_seen[dedupe_key] = now
+        summary = self._rule_result_summary(results)
+        detail = {
+            "rule": name,
+            "priority": priority,
+            "condition": check["annotated"],
+            "results": results,
+            "outcome": outcome,
+            "executed": False,
+            "summary": summary,
+        }
+        self.db.add_decision(
+            "rule",
+            group_name,
+            current,
+            target,
+            ("rule_global:%s" if global_rule else "rule:%s") % name,
+            detail,
+        )
+        return True
 
     def rule_priority(self, rule):
         try:
@@ -2638,18 +3285,8 @@ class Engine:
                 results = self.execute_actions_v2(
                     rule, check["annotated"], None, bool(rule.get("emergency"))
                 )
-                self.db.add_decision(
-                    "rule",
-                    targets[0] if targets else "-",
-                    "",
-                    "",
-                    "rule_global:%s" % name,
-                    {
-                        "condition": check["annotated"],
-                        "results": results,
-                        "rule": name,
-                        "priority": priority,
-                    },
+                self._log_rule_hit(
+                    rule, check, results, targets, True, priority
                 )
                 return name
             allowed = [t for t in targets if t not in handled]
@@ -2670,19 +3307,8 @@ class Engine:
                 handled.update(allowed)
                 count += len(allowed)
             hit = name
-            self.db.add_decision(
-                "rule",
-                targets[0] if targets else "-",
-                "",
-                "",
-                ("rule_global:%s" if global_rule else "rule:%s") % name,
-                {
-                    "allowed": allowed,
-                    "condition": check["annotated"],
-                    "results": results,
-                    "rule": name,
-                    "priority": priority,
-                },
+            self._log_rule_hit(
+                rule, check, results, targets, global_rule, priority
             )
             if targets and count >= max_targets and not rule.get("emergency"):
                 # keep evaluating alert/pause rules but stop switching
@@ -2802,14 +3428,29 @@ class Engine:
         self.group_summary_cache = out
         return out
 
-    def node_summary(self):
+    def node_summary(self, recent=0):
         node_map = self.all_node_map()
+        url = self.cfg.data["sampling"]["test_url"]
+        recent = max(0, min(50, int(recent or 0)))
         out = []
         for name in sorted(node_map):
             if not name or is_builtin(name) or name in self.groups():
                 continue
             info = dict(self.node_score(name))
             info["provider"] = node_map.get(name, {}).get("provider", "")
+            info["test_url"] = url
+            if recent:
+                rows = self.db.latest_samples(name, url, recent)
+                rows = self._filter_rows_fp(rows, name)
+                info["recent"] = [
+                    {
+                        "ts": int(r["ts"]),
+                        "delay": sample_ok_delay(r),
+                        "ok": 1 if sample_ok_delay(r) else 0,
+                        "source": r.get("source") or "",
+                    }
+                    for r in rows
+                ]
             out.append(info)
         return out
 
@@ -2840,8 +3481,11 @@ class Engine:
         now = int(time.time())
         since = now - int(hours) * 3600
         window_min = int(cfg.get("window_minutes") or 45)
-        fetch_from = since - max(window_min * 60, 3600)
+        color_window = int((cfg.get("color") or {}).get("window_minutes") or 30)
+        fetch_from = since - max(window_min * 60, color_window * 60, 3600)
         rows = self.db.samples_range(node, url, fetch_from, now)
+        rows = self._filter_rows_fp(rows, node)
+        thresholds = self._color_thresholds(cfg)
         buckets = {}
         for row in rows:
             key = (int(row["ts"]) // bucket_sec) * bucket_sec
@@ -2853,9 +3497,12 @@ class Engine:
         )
         out = {
             "total": [],
+            "base_score": [],
             "latency": [],
             "stability": [],
             "success": [],
+            "color_adj": [],
+            "color_quality": [],
             "recent_pass": [],
         }
         for key in sorted(buckets):
@@ -2874,13 +3521,30 @@ class Engine:
                     row for row in upto if int(row["ts"]) >= start
                 ]
                 gate_rows = score_rows[-gate_n:]
-            payload = self._score_payload(node, cfg, score_rows, gate_rows, end)
+            color_start = end - color_window * 60
+            color_rows = [
+                row for row in upto if int(row["ts"]) >= color_start
+            ]
+            payload = self._score_payload(
+                node,
+                cfg,
+                score_rows,
+                gate_rows,
+                end,
+                color_rows=color_rows,
+                thresholds=thresholds,
+            )
             if payload["score"] is None:
                 continue
             out["total"].append([key * 1000, payload["score"]])
+            out["base_score"].append([key * 1000, payload.get("base_score")])
             out["latency"].append([key * 1000, payload["latency"]])
             out["stability"].append([key * 1000, payload["stability"]])
             out["success"].append([key * 1000, payload["success"]])
+            out["color_adj"].append([key * 1000, payload.get("color_adj")])
+            out["color_quality"].append(
+                [key * 1000, payload.get("color_quality")]
+            )
             out["recent_pass"].append(
                 [key * 1000, 1 if payload["recent_pass"] else 0]
             )
@@ -2909,7 +3573,7 @@ class Engine:
             cache[name] = out
             return out
         groups = self.groups()
-        best = None
+        candidates = []
         for member in self.candidates(name):
             if is_builtin(member):
                 continue
@@ -2924,9 +3588,10 @@ class Engine:
                     "score": child["score"],
                     "path": [member] + child["path"],
                     "kind": "group",
+                    "only_fallback": bool(child.get("only_fallback")),
                 }
             else:
-                info = self.compute_node_score(member, cfg)
+                info = self.compute_node_score(member, cfg, group=name)
                 if (
                     info["score"] is None
                     or not info["eligible"]
@@ -2938,7 +3603,14 @@ class Engine:
                     "score": info["score"],
                     "path": [member],
                     "kind": "leaf",
+                    "only_fallback": bool(info.get("only_fallback")),
                 }
+            candidates.append(cand)
+        preferred = [
+            cand for cand in candidates if not cand.get("only_fallback")
+        ] or candidates
+        best = None
+        for cand in preferred:
             if best is None or cand["score"] > best["score"]:
                 best = cand
         out = {
@@ -2947,6 +3619,7 @@ class Engine:
             "score": best["score"] if best else None,
             "path": best["path"] if best else [],
             "kind": best["kind"] if best else None,
+            "only_fallback": bool(best and best.get("only_fallback")),
         }
         cache[name] = out
         return out
@@ -3139,6 +3812,296 @@ class Engine:
             except OSError:
                 pass
         return round(total / (1024.0 * 1024.0), 2)
+
+    def health_summary(self):
+        cfg = self.cfg.data
+        last_prune = None
+        try:
+            raw = self.db.get_meta("last_prune")
+            if raw:
+                last_prune = json.loads(raw)
+        except Exception:
+            last_prune = None
+        total, used, free = 0, 0, 0
+        try:
+            st = os.statvfs(os.path.dirname(self.db_path) or "/")
+            total = round((st.f_blocks * st.f_frsize) / (1024.0 ** 3), 1)
+            free = round((st.f_bavail * st.f_frsize) / (1024.0 ** 3), 1)
+            used = round(total - free, 1)
+        except (OSError, AttributeError):
+            pass
+        return {
+            "ts": int(time.time()),
+            "agent_version": "0.2.0",
+            "config_version": cfg.get("config_version", 1),
+            "started_at": self.started_at,
+            "uptime_sec": int(time.time()) - self.started_at,
+            "mode": cfg.get("mode"),
+            "mihomo_ok": self.mihomo_ok,
+            "mihomo_version": self.version,
+            "last_tick": self.last_tick,
+            "last_error": self.last_error,
+            "paused": self.paused,
+            "resource_paused": self.resource_paused,
+            "active_probe": {
+                "enabled": bool((cfg["sampling"].get("active") or {}).get("enabled")),
+                "last_ts": self.last_active_probe,
+                "note": self.active_probe_note,
+            },
+            "dry_run": {
+                "active": bool(
+                    (cfg.get("dry_run") or {}).get("until")
+                    and int(time.time()) < int(cfg["dry_run"]["until"])
+                ),
+                "until": (cfg.get("dry_run") or {}).get("until"),
+            },
+            "db": {
+                "path": self.db_path,
+                "size_mb": round(self._db_size_mb(), 2),
+                "max_mb": (cfg.get("database") or {}).get("max_mb"),
+                "tables": self.db.table_stats(),
+                "last_prune": last_prune,
+                "disk_total_gb": total,
+                "disk_used_gb": used,
+                "disk_free_gb": free,
+            },
+            "scoring_plan": (cfg.get("scoring") or {}).get("score_plan", "overlay"),
+            "counts": {
+                "groups": len(self.groups()),
+                "providers": len(self.providers or {}),
+                "nodes": len(self.all_node_map()) if self.proxies else 0,
+                "rules": len(cfg.get("rules") or []),
+            },
+        }
+
+    def export_data_pack(self, group_names=None, provider_names=None):
+        groups = self.groups()
+        node_map = self.all_node_map()
+        selected_groups = [g for g in (group_names or []) if g in groups]
+        selected_providers = [
+            p for p in (provider_names or []) if p in (self.providers or {})
+        ]
+        selected = set()
+        for gname in selected_groups:
+            for leaf in self._leaf_names(gname):
+                if leaf and leaf in node_map:
+                    selected.add(leaf)
+        for pname in selected_providers:
+            provider = (self.providers or {}).get(pname) or {}
+            for node in provider.get("proxies") or []:
+                name = node.get("name")
+                if name and name in node_map:
+                    selected.add(name)
+        if not selected_groups and not selected_providers:
+            selected = set(node_map.keys())
+        nodes = sorted(n for n in selected if n and not is_builtin(n))
+        now = int(time.time())
+
+        def fmt(ts):
+            try:
+                return time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(int(ts)))
+            except Exception:
+                return ""
+
+        samples = self.db.samples_for_nodes(nodes)
+        snapshots = self.db.snapshots_for_nodes(nodes)
+        summaries = []
+        url = self.cfg.data["sampling"]["test_url"]
+        for name in nodes:
+            info = self.compute_node_score(name)
+            color = info.get("color") or {}
+            summaries.append(
+                {
+                    "node": name,
+                    "provider": node_map.get(name, {}).get("provider", ""),
+                    "url": url,
+                    "score": info.get("score"),
+                    "base_score": info.get("base_score"),
+                    "latency_score": info.get("latency"),
+                    "stability_score": info.get("stability"),
+                    "success_score": info.get("success"),
+                    "plan": info.get("score_plan"),
+                    "color_string": info.get("color_string", ""),
+                    "latest_color": info.get("latest_color"),
+                    "color_adj": info.get("color_adj"),
+                    "color_quality": info.get("color_quality"),
+                    "green_streak": color.get("green_streak"),
+                    "red_streak": color.get("red_streak"),
+                    "only_fallback": bool(info.get("only_fallback")),
+                    "qualified": bool(info.get("qualified")),
+                    "eligible": bool(info.get("eligible")),
+                    "stale": bool(info.get("stale")),
+                    "recent_pass": bool(info.get("recent_pass")),
+                    "samples": info.get("samples"),
+                    "ok": info.get("ok"),
+                    "median_ms": info.get("median_ms"),
+                    "cv": info.get("cv"),
+                    "success_pct": info.get("success_pct"),
+                    "last_ts": info.get("last_ts"),
+                    "last_local": fmt(info.get("last_ts")) if info.get("last_ts") else "",
+                }
+            )
+        groups_current = []
+        for gname, group in groups.items():
+            groups_current.append(
+                {
+                    "name": gname,
+                    "type": group.get("type"),
+                    "now": group.get("now"),
+                    "all": group.get("all") or [],
+                }
+            )
+        providers_current = []
+        for pname, provider in (self.providers or {}).items():
+            providers_current.append(
+                {
+                    "name": pname,
+                    "vehicleType": provider.get("vehicleType"),
+                    "updatedAt": provider.get("updatedAt"),
+                    "node_count": len(provider.get("proxies") or []),
+                    "proxies": [
+                        {
+                            "name": n.get("name"),
+                            "type": n.get("type"),
+                            "testUrl": n.get("testUrl"),
+                        }
+                        for n in (provider.get("proxies") or [])
+                    ],
+                }
+            )
+        cfg = self.cfg.data
+        settings_context = {
+            "mode": cfg.get("mode"),
+            "manage_all_groups": cfg.get("manage_all_groups"),
+            "scoring": cfg.get("scoring"),
+            "sampling": cfg.get("sampling"),
+            "anti_flap": cfg.get("anti_flap"),
+            "freeze": cfg.get("freeze"),
+            "dry_run": cfg.get("dry_run"),
+            "groups": cfg.get("groups"),
+            "sets": cfg.get("sets"),
+            "traffic_quotas": cfg.get("traffic_quotas"),
+            "providers_manual": cfg.get("providers_manual"),
+        }
+        ts_list = [int(r["ts"]) for r in samples] or [now]
+        metadata = {
+            "exported_at": now,
+            "exported_local": fmt(now),
+            "timezone": time.strftime("%z"),
+            "agent_version": "0.2.0",
+            "groups": selected_groups,
+            "providers": selected_providers,
+            "node_count": len(nodes),
+            "sample_count": len(samples),
+            "snapshot_count": len(snapshots),
+            "time_range": {"from": min(ts_list), "to": max(ts_list)},
+            "scoring_test_url": url,
+        }
+
+        def csv_bytes(header, rows):
+            buf = io.StringIO()
+            writer = csv.writer(buf, lineterminator="\n")
+            writer.writerow(header)
+            for row in rows:
+                writer.writerow(row)
+            return buf.getvalue().encode("utf-8-sig")
+
+        summary_header = [
+            "node", "provider", "url", "score", "base_score",
+            "latency_score", "stability_score", "success_score", "plan",
+            "color_string", "latest_color", "color_adj", "color_quality",
+            "green_streak", "red_streak", "only_fallback", "qualified",
+            "eligible", "stale", "recent_pass", "samples", "ok", "median_ms",
+            "cv", "success_pct", "last_ts", "last_local",
+        ]
+        sample_header = [
+            "node", "provider", "url", "ts", "time_local",
+            "delay_ms", "ok", "source",
+        ]
+        snapshot_header = [
+            "node", "ts", "time_local", "score", "latency_score",
+            "stability_score", "success_score", "samples", "recent_pass",
+            "base_score", "color_adj", "color_quality", "only_fallback",
+            "score_plan",
+        ]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "metadata.json",
+                json.dumps(metadata, ensure_ascii=False, indent=2),
+            )
+            zf.writestr(
+                "nodes_summary.csv",
+                csv_bytes(
+                    summary_header,
+                    [[s.get(k) for k in summary_header] for s in summaries],
+                ),
+            )
+            zf.writestr(
+                "samples.csv",
+                csv_bytes(
+                    sample_header,
+                    [
+                        [
+                            r.get("node"),
+                            r.get("provider"),
+                            r.get("url"),
+                            r.get("ts"),
+                            fmt(r.get("ts")),
+                            r.get("delay"),
+                            r.get("ok"),
+                            r.get("source"),
+                        ]
+                        for r in samples
+                    ],
+                ),
+            )
+            zf.writestr(
+                "snapshots.csv",
+                csv_bytes(
+                    snapshot_header,
+                    [
+                        [
+                            r.get("node"),
+                            r.get("ts"),
+                            fmt(r.get("ts")),
+                            r.get("score"),
+                            r.get("latency"),
+                            r.get("stability"),
+                            r.get("success"),
+                            r.get("samples"),
+                            r.get("recent_pass"),
+                            r.get("base_score"),
+                            r.get("color_adj"),
+                            r.get("color_quality"),
+                            r.get("only_fallback"),
+                            r.get("score_plan"),
+                        ]
+                        for r in snapshots
+                    ],
+                ),
+            )
+            zf.writestr(
+                "nodes_current.json",
+                json.dumps(summaries, ensure_ascii=False, indent=2),
+            )
+            zf.writestr(
+                "groups_current.json",
+                json.dumps(groups_current, ensure_ascii=False, indent=2),
+            )
+            zf.writestr(
+                "providers_current.json",
+                json.dumps(providers_current, ensure_ascii=False, indent=2),
+            )
+            zf.writestr(
+                "rules.json",
+                json.dumps(cfg.get("rules") or [], ensure_ascii=False, indent=2),
+            )
+            zf.writestr(
+                "settings_context.json",
+                json.dumps(settings_context, ensure_ascii=False, indent=2),
+            )
+        return buf.getvalue(), metadata
 
     def storage_info(self):
         dbc = self.cfg.data.get("database") or {}

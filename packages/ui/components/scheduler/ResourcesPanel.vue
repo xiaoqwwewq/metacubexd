@@ -8,13 +8,19 @@ defineOptions({ name: 'ResourcesPanel' })
 
 const { api } = useSchedulerApi()
 const res = ref<any>(null)
+const health = ref<any>(null)
 const loading = ref(false)
 let timer: ReturnType<typeof setInterval> | null = null
 
 async function load() {
   loading.value = true
   try {
-    res.value = await api('/api/resources')
+    const [resourceData, healthData] = await Promise.all([
+      api('/api/resources'),
+      api('/api/health/overview'),
+    ])
+    res.value = resourceData
+    health.value = healthData
   } catch (e: any) {
     toast.error(String(e?.message || e))
   } finally {
@@ -31,6 +37,28 @@ function fmtUptime(sec?: number | null) {
   if (d) return `${d} 天 ${h} 小时 ${m} 分`
   if (h) return `${h} 小时 ${m} 分`
   return `${m} 分 ${s % 60} 秒`
+}
+
+async function downloadDiagnostic() {
+  try {
+    const data = await api('/api/diagnostic')
+    const blob = new Blob([JSON.stringify(data, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `router-ui-diagnostic-${new Date().toISOString().slice(0, 19)}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  }
+}
+
+function fmtTime(ts?: number | null) {
+  if (!ts) return '--'
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
 }
 
 function pct(used?: number, total?: number) {
@@ -76,6 +104,62 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
+      <div
+        v-if="health"
+        class="rounded-2xl border border-base-content/10 bg-base-200 p-4 text-xs"
+      >
+        <div class="mb-2 flex flex-wrap items-center gap-2">
+          <span class="text-sm font-medium">运行健康</span>
+          <span class="badge badge-ghost badge-xs">
+            本地代理 {{ health.agent_version }}
+          </span>
+          <span class="badge badge-ghost badge-xs">
+            配置 v{{ health.config_version }}
+          </span>
+          <span
+            class="badge badge-xs"
+            :class="health.mihomo_ok ? 'badge-success' : 'badge-error'"
+          >
+            {{ health.mihomo_ok ? '内核已连接' : '内核未连接' }}
+          </span>
+          <span
+            v-if="health.last_error"
+            class="badge badge-xs badge-error"
+            :title="health.last_error"
+          >
+            最近错误：{{ health.last_error }}
+          </span>
+          <button class="btn btn-ghost btn-xs" @click="downloadDiagnostic">
+            下载诊断包
+          </button>
+        </div>
+        <div class="flex flex-wrap gap-x-4 gap-y-1 text-base-content/60">
+          <span>模式 {{ health.mode }}</span>
+          <span>评分方案 {{ health.scoring_plan }}</span>
+          <span>启动 {{ fmtTime(health.started_at) }}</span>
+          <span>上次 tick {{ fmtTime(health.last_tick) }}</span>
+          <span v-if="health.active_probe">
+            上次补测 {{ fmtTime(health.active_probe.last_ts) }} ·
+            {{ health.active_probe.note || '--' }}
+          </span>
+          <span>
+            数据库 {{ health.db?.size_mb ?? '--' }} MB /
+            {{ health.db?.max_mb ?? '--' }}
+            MB
+          </span>
+          <span v-if="health.db?.last_prune">
+            上次清理 {{ fmtTime(health.db.last_prune.ts) }}，删除样本
+            {{ health.db.last_prune.deleted?.samples ?? 0 }} 条
+          </span>
+          <span>
+            组 {{ health.counts?.groups ?? '--' }} · 提供商
+            {{ health.counts?.providers ?? '--' }} · 节点
+            {{ health.counts?.nodes ?? '--' }} · 规则
+            {{ health.counts?.rules ?? '--' }}
+          </span>
+        </div>
+      </div>
+
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div class="rounded-2xl border border-base-content/10 bg-base-200 p-4">
           <div class="text-xs text-base-content/50">调度进程内存</div>

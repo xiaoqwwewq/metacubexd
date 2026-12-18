@@ -132,9 +132,75 @@ async function api(path: string, options: RequestInit = {}) {
 const status = ref<Status | null>(null)
 const groups = ref<GroupInfo[]>([])
 const decisions = ref<Decision[]>([])
+const logScope = ref<'all' | 'enabled' | 'disabled' | 'selected'>('all')
+const logModeFilter = ref('all')
+const logSearch = ref('')
+const logSelectedGroups = ref<string[]>([])
+let prefsReady = false
+let prefsTimer: ReturnType<typeof setTimeout> | null = null
+const prefsLogs = computed(() => ({
+  scope: logScope.value,
+  mode: logModeFilter.value,
+  search: logSearch.value,
+  groups: logSelectedGroups.value,
+}))
+
+function saveUiPrefs(patch: Record<string, any>) {
+  if (!prefsReady) return
+  if (prefsTimer) clearTimeout(prefsTimer)
+  prefsTimer = setTimeout(async () => {
+    try {
+      const res = await api('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ ui_prefs: patch }),
+      })
+      if (settings.value && res?.ui_prefs) {
+        settings.value.ui_prefs = res.ui_prefs
+      }
+    } catch {
+      // preferences are non-critical; keep the local value
+    }
+  }, 300)
+}
+
+function applyUiPrefs() {
+  const prefs = settings.value?.ui_prefs || {}
+  const validTabs = [
+    'status',
+    'recommend',
+    'research',
+    'resources',
+    'overview',
+    'charts',
+    'rules2',
+    'rules',
+    'sets',
+    'traffic',
+    'settings',
+    'logs',
+  ]
+  if (validTabs.includes(prefs.active_tab)) {
+    activeTab.value = prefs.active_tab
+  }
+  const logs = prefs.logs || {}
+  logScope.value = ['all', 'enabled', 'disabled', 'selected'].includes(
+    logs.scope,
+  )
+    ? logs.scope
+    : 'all'
+  logModeFilter.value = logs.mode || 'all'
+  logSearch.value = logs.search || ''
+  logSelectedGroups.value = Array.isArray(logs.groups) ? logs.groups : []
+  prefsReady = true
+}
 const providers = ref<ProviderInfo[]>([])
 const settings = ref<any>(null)
 const storage = ref<any>(null)
+const healthOverview = ref<any>(null)
+const dbStats = ref<any>(null)
+const exportGroups = ref<string[]>([])
+const exportProviders = ref<string[]>([])
+const configFileInput = ref<HTMLInputElement | null>(null)
 const rules = ref<Rule[]>([])
 const metrics = ref<Metric[]>([])
 const operators = ref<Operator[]>([])
@@ -173,7 +239,12 @@ let timer: ReturnType<typeof setInterval> | null = null
 
 function setTab(key: (typeof tabs)[number]['key']) {
   activeTab.value = key
+  saveUiPrefs({ active_tab: key })
 }
+
+watch(prefsLogs, (value) => {
+  saveUiPrefs({ logs: { ...value } })
+})
 
 const modeLabel = (mode?: string) =>
   ({ off: '关闭', recommend: '只推荐', switch: '自动切换' })[mode || ''] ||
@@ -259,7 +330,227 @@ async function loadGroups() {
 }
 
 async function loadDecisions() {
-  decisions.value = await api('/api/decisions?limit=100')
+  decisions.value = await api('/api/decisions?limit=300')
+}
+
+const enabledGroupSet = computed(() => {
+  const set = new Set<string>()
+  if (settings.value?.manage_all_groups) {
+    for (const g of groups.value || []) {
+      if (g.name !== 'GLOBAL') set.add(g.name)
+    }
+  }
+  for (const [name, profile] of Object.entries(settings.value?.groups || {})) {
+    if ((profile as any)?.enabled) set.add(name)
+  }
+  return set
+})
+
+const logGroupOptions = computed(() => {
+  const set = new Set<string>()
+  for (const g of groups.value || []) {
+    if (g.name !== 'GLOBAL') set.add(g.name)
+  }
+  for (const d of decisions.value) {
+    if (d.group_name && d.group_name !== '-') set.add(d.group_name)
+  }
+  return Array.from(set).sort()
+})
+
+const logModeOptions = [
+  { value: 'all', label: '全部类型' },
+  { value: 'switch', label: '实际切换' },
+  { value: 'rule', label: '规则命中未执行' },
+  { value: 'dry_run', label: '干跑' },
+  { value: 'recommend', label: '仅推荐' },
+  { value: 'manual', label: '手动/系统' },
+  { value: 'probe', label: '补测' },
+  { value: 'provider_update', label: '提供商更新' },
+]
+
+const filteredDecisions = computed(() => {
+  const enabled = enabledGroupSet.value
+  const keyword = logSearch.value.trim().toLowerCase()
+  return decisions.value.filter((d) => {
+    if (logScope.value === 'enabled' && !enabled.has(d.group_name)) return false
+    if (logScope.value === 'disabled' && enabled.has(d.group_name)) return false
+    if (
+      logScope.value === 'selected' &&
+      !logSelectedGroups.value.includes(d.group_name)
+    ) {
+      return false
+    }
+    if (logModeFilter.value !== 'all' && d.mode !== logModeFilter.value) {
+      return false
+    }
+    if (!keyword) return true
+    const rule = ruleOf(d)
+    const haystack = [
+      d.group_name,
+      d.from_node,
+      d.to_node,
+      d.reason,
+      d.mode,
+      rule?.name,
+      d.detail?.summary,
+      d.detail?.outcome,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return haystack.includes(keyword)
+  })
+})
+
+function toggleLogGroup(name: string) {
+  logSelectedGroups.value = logSelectedGroups.value.includes(name)
+    ? logSelectedGroups.value.filter((item) => item !== name)
+    : [...logSelectedGroups.value, name]
+}
+
+const outcomeLabels: Record<string, string> = {
+  switched: '已切换',
+  dry_run: '干跑记录',
+  recommend: '仅推荐',
+  same: '已在目标节点/组',
+  frozen: '冻结中，未执行',
+  cooldown: '防抖冷却中，未执行',
+  rate_limit: '超过每小时切换上限，未执行',
+  paused: '调度暂停',
+  not_selector: '目标不是 Selector 组',
+  error: '切换失败',
+  no_target: '解析不到目标',
+  priority_limit: '受每轮目标组上限限制',
+  sent: '通知已发送',
+  failed: '通知发送失败',
+  paused_action: '已暂停调度',
+  resumed: '已恢复调度',
+  alert: '告警',
+  blocked: '未执行',
+  no_action: '无动作',
+}
+
+function logModeLabel(mode?: string) {
+  return (
+    {
+      switch: '实际切换',
+      rule: '规则命中',
+      dry_run: '干跑',
+      recommend: '仅推荐',
+      manual: '手动/系统',
+      probe: '补测',
+      provider_update: '提供商更新',
+    }[mode || ''] ||
+    mode ||
+    '--'
+  )
+}
+
+function logResultText(d: Decision) {
+  const outcome = d.detail?.outcome
+  if (outcome) return outcomeLabels[outcome] || outcome
+  if (d.mode === 'switch') return '已切换'
+  if (d.mode === 'dry_run') return '干跑（未实际切换）'
+  if (d.mode === 'recommend') return '仅推荐'
+  return logModeLabel(d.mode)
+}
+
+const reasonLabels: Record<string, string> = {
+  score: '按评分自动切换',
+  fallback: '自动组兜底切换',
+  pool_correct: '拉回候选池',
+  pool_unavailable: '候选池内无可用',
+  manual_switch_detected: '检测到手动切换',
+  settings_update: '设置变更',
+  db_backup: '数据库备份',
+  db_prune: '数据库清理',
+  config_import: '导入配置',
+  provider_update: '提供商更新',
+  active_probe: '主动补测',
+  pool_cleanup: '候选池清理',
+}
+
+function logReasonText(d: Decision) {
+  const rule = ruleOf(d)
+  const outcome = d.detail?.outcome
+  if (rule) {
+    const suffix =
+      d.mode === 'switch' || d.mode === 'dry_run' || d.mode === 'recommend'
+        ? ''
+        : outcome
+          ? `（${outcomeLabels[outcome] || outcome}）`
+          : ''
+    return `规则：${rule.name}${rule.priority ? ` P${rule.priority}` : ''}${suffix}`
+  }
+  if (reasonLabels[d.reason || '']) return reasonLabels[d.reason || '']
+  return d.reason || '--'
+}
+
+function logSummaryText(d: Decision) {
+  const detail = d.detail || {}
+  if (detail.summary) return detail.summary
+  if (d.mode === 'switch') return '执行切换'
+  if (d.mode === 'dry_run') return '干跑记录（未实际切换）'
+  if (d.mode === 'recommend') return '仅推荐'
+  if (d.mode === 'rule')
+    return detail.outcome
+      ? outcomeLabels[detail.outcome] || detail.outcome
+      : '规则命中'
+  return '--'
+}
+
+function formatDetail(d: Decision) {
+  try {
+    return JSON.stringify(d.detail || {}, null, 2)
+  } catch {
+    return String(d.detail)
+  }
+}
+
+function exportDecisionsCsv() {
+  const rows: string[][] = [
+    [
+      'time',
+      'mode',
+      'group',
+      'rule',
+      'priority',
+      'from',
+      'to',
+      'result',
+      'summary',
+      'reason',
+      'outcome',
+    ],
+  ]
+  for (const d of filteredDecisions.value) {
+    const rule = ruleOf(d)
+    rows.push([
+      fmtTime(d.ts),
+      logModeLabel(d.mode),
+      d.group_name || '',
+      rule?.name || '',
+      rule?.priority != null ? String(rule.priority) : '',
+      d.from_node || '',
+      d.to_node || '',
+      logResultText(d),
+      logSummaryText(d),
+      logReasonText(d),
+      d.detail?.outcome || '',
+    ])
+  }
+  const csv = rows
+    .map((row) =>
+      row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','),
+    )
+    .join('\n')
+  const blob = new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `router-ui-decisions-${new Date().toISOString().slice(0, 19)}.csv`
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 async function loadProviders() {
@@ -272,6 +563,141 @@ async function loadSettings() {
 
 async function loadStorage() {
   storage.value = await api('/api/storage')
+}
+
+async function loadHealthOverview() {
+  healthOverview.value = await api('/api/health/overview')
+}
+
+async function loadDbStats() {
+  dbStats.value = await api('/api/db/stats')
+}
+
+async function backupDb() {
+  saving.value = true
+  try {
+    const res = await api('/api/db/backup', { method: 'POST', body: '{}' })
+    toast.success(`已备份：${res.path}（${res.size_mb} MB）`)
+    await loadDbStats()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function pruneDb() {
+  if (!confirm('立即按当前保留策略清理数据库并可能执行 VACUUM？')) return
+  saving.value = true
+  try {
+    const res = await api('/api/db/prune', { method: 'POST', body: '{}' })
+    const stats = res.stats || {}
+    toast.success(
+      `清理完成：删除样本 ${stats.deleted?.samples ?? 0} 条，库 ${stats.size_mb ?? '--'} MB`,
+    )
+    await loadDbStats()
+    await loadStorage()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    saving.value = false
+  }
+}
+
+function downloadConfig(includeSecrets = false) {
+  if (
+    includeSecrets &&
+    !confirm('导出内容将包含 Telegram Token 和 mihomo Secret，继续？')
+  ) {
+    return
+  }
+  window.open(
+    `${agentBase.value}/api/config/export?include_secrets=${includeSecrets ? 1 : 0}`,
+    '_blank',
+  )
+}
+
+function pickConfigFile() {
+  configFileInput.value?.click()
+}
+
+async function importConfig(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text)
+    const cfg =
+      parsed?.config && typeof parsed.config === 'object'
+        ? parsed.config
+        : parsed
+    if (
+      !confirm(
+        '导入将覆盖当前智能调度配置（敏感字段留空则保持现有），并自动备份旧配置。继续？',
+      )
+    ) {
+      return
+    }
+    saving.value = true
+    const res = await api('/api/config/import', {
+      method: 'POST',
+      body: JSON.stringify({ config: cfg }),
+    })
+    toast.success(
+      res?.backup ? `已导入，旧配置备份：${res.backup}` : '已导入配置',
+    )
+    await loadAll()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    saving.value = false
+  }
+}
+
+function exportPack() {
+  if (!exportGroups.value.length && !exportProviders.value.length) {
+    if (!confirm('未选择策略组或提供商，将导出全部节点数据，继续？')) return
+  }
+  const params = new URLSearchParams()
+  if (exportGroups.value.length)
+    params.set('groups', exportGroups.value.join(','))
+  if (exportProviders.value.length)
+    params.set('providers', exportProviders.value.join(','))
+  window.open(
+    `${agentBase.value}/api/export/pack?${params.toString()}`,
+    '_blank',
+  )
+}
+
+function toggleExportGroup(value: string) {
+  exportGroups.value = exportGroups.value.includes(value)
+    ? exportGroups.value.filter((item) => item !== value)
+    : [...exportGroups.value, value]
+}
+
+function toggleExportProvider(value: string) {
+  exportProviders.value = exportProviders.value.includes(value)
+    ? exportProviders.value.filter((item) => item !== value)
+    : [...exportProviders.value, value]
+}
+
+async function downloadDiagnostic() {
+  try {
+    const data = await api('/api/diagnostic')
+    const blob = new Blob([JSON.stringify(data, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `router-ui-diagnostic-${new Date().toISOString().slice(0, 19)}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  }
 }
 
 async function loadRules() {
@@ -332,6 +758,12 @@ function ensureForms() {
     if (settings.value.groups[name].rule_only === undefined) {
       settings.value.groups[name].rule_only = false
     }
+    if (!settings.value.groups[name].color_thresholds) {
+      settings.value.groups[name].color_thresholds = {
+        green_max_ms: null,
+        yellow_max_ms: null,
+      }
+    }
   }
   if (!settings.value.providers_manual) settings.value.providers_manual = {}
   if (!settings.value.database) {
@@ -345,6 +777,16 @@ function ensureForms() {
   }
   if (!settings.value.ui) {
     settings.value.ui = { rule_preview_refresh_sec: 15 }
+  }
+  if (!settings.value.ui_prefs) {
+    settings.value.ui_prefs = {
+      active_tab: 'status',
+      recommend: { only_enabled: false, only_selector: false },
+      logs: { scope: 'all', mode: 'all', search: '', groups: [] },
+    }
+  }
+  if (settings.value.ui.log_dedupe_minutes === undefined) {
+    settings.value.ui.log_dedupe_minutes = 5
   }
   if (!settings.value.scoring) settings.value.scoring = {}
   if (!settings.value.scoring.health_gate) {
@@ -362,6 +804,43 @@ function ensureForms() {
   }
   if (!settings.value.scoring.recent_n) {
     settings.value.scoring.recent_n = 4
+  }
+  if (!settings.value.scoring.score_plan) {
+    settings.value.scoring.score_plan = 'overlay'
+  }
+  const colorDefaults: Record<string, any> = {
+    green_max_ms: 350,
+    yellow_max_ms: 600,
+    window_minutes: 30,
+    observe_n: 6,
+    green_reward: 1.5,
+    green_reward_cap: 6,
+    green_reward_max_streak: 4,
+    latest_yellow_penalty: 8,
+    latest_red_penalty: 16,
+    other_yellow_penalty: 2,
+    other_red_penalty: 4,
+    penalty_cap: 24,
+    gap_minutes: 15,
+    gap_adaptive: true,
+    gap_penalty: 5,
+    gap_penalty_cap: 10,
+    red_streak_penalty: 8,
+    fallback_red_streak: 3,
+    red_debounce: true,
+    intensity: 1,
+    recency_decay: true,
+    recency_decay_floor: 0.5,
+    green_recovery_delay: 1,
+  }
+  if (!settings.value.scoring.color) {
+    settings.value.scoring.color = { ...colorDefaults }
+  } else {
+    for (const [key, value] of Object.entries(colorDefaults)) {
+      if (settings.value.scoring.color[key] === undefined) {
+        settings.value.scoring.color[key] = value
+      }
+    }
   }
   for (const provider of providers.value) {
     if (!settings.value.providers_manual[provider.name]) {
@@ -381,8 +860,11 @@ async function loadAll() {
       loadRules(),
       loadProviders(),
       loadStorage(),
+      loadHealthOverview(),
+      loadDbStats(),
     ])
     ensureForms()
+    applyUiPrefs()
     await refreshLive()
   } catch (e: any) {
     error.value = String(e?.message || e)
@@ -431,6 +913,34 @@ async function saveSettings() {
       window_minutes: Number(s.scoring.window_minutes),
       score_mode: s.scoring.score_mode || 'window',
       recent_n: Number(s.scoring.recent_n ?? 4),
+      score_plan: s.scoring.score_plan || 'overlay',
+      color: {
+        green_max_ms: Number(s.scoring.color.green_max_ms),
+        yellow_max_ms: Number(s.scoring.color.yellow_max_ms),
+        window_minutes: Number(s.scoring.color.window_minutes),
+        observe_n: Number(s.scoring.color.observe_n),
+        green_reward: Number(s.scoring.color.green_reward),
+        green_reward_cap: Number(s.scoring.color.green_reward_cap),
+        green_reward_max_streak: Number(
+          s.scoring.color.green_reward_max_streak,
+        ),
+        latest_yellow_penalty: Number(s.scoring.color.latest_yellow_penalty),
+        latest_red_penalty: Number(s.scoring.color.latest_red_penalty),
+        other_yellow_penalty: Number(s.scoring.color.other_yellow_penalty),
+        other_red_penalty: Number(s.scoring.color.other_red_penalty),
+        penalty_cap: Number(s.scoring.color.penalty_cap),
+        gap_minutes: Number(s.scoring.color.gap_minutes),
+        gap_adaptive: !!s.scoring.color.gap_adaptive,
+        gap_penalty: Number(s.scoring.color.gap_penalty),
+        gap_penalty_cap: Number(s.scoring.color.gap_penalty_cap),
+        red_streak_penalty: Number(s.scoring.color.red_streak_penalty),
+        fallback_red_streak: Number(s.scoring.color.fallback_red_streak),
+        red_debounce: !!s.scoring.color.red_debounce,
+        intensity: Number(s.scoring.color.intensity),
+        recency_decay: !!s.scoring.color.recency_decay,
+        recency_decay_floor: Number(s.scoring.color.recency_decay_floor),
+        green_recovery_delay: Number(s.scoring.color.green_recovery_delay),
+      },
       health_gate: {
         enabled: !!s.scoring.health_gate?.enabled,
         last_n: Number(s.scoring.health_gate?.last_n ?? 4),
@@ -483,6 +993,7 @@ async function saveSettings() {
     },
     ui: {
       rule_preview_refresh_sec: Number(s.ui?.rule_preview_refresh_sec ?? 15),
+      log_dedupe_minutes: Number(s.ui?.log_dedupe_minutes ?? 5),
     },
   })
   await loadStorage()
@@ -1887,6 +2398,39 @@ onBeforeUnmount(() => {
               条样本，两种模式都可叠加健康门槛。
             </span>
           </div>
+          <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+            <label class="flex items-center gap-1">
+              评分方案
+              <select
+                v-model="settings.scoring.score_plan"
+                class="select-bordered select select-xs"
+              >
+                <option value="classic">经典（延迟 + 稳定 + 成功）</option>
+                <option value="overlay">叠加（基础分 + 颜色修正）</option>
+                <option value="independent">独立（延迟 + 颜色质量）</option>
+              </select>
+            </label>
+            <span class="text-base-content/40">
+              {{
+                settings.scoring.score_plan === 'classic'
+                  ? '只使用原有三项权重，不应用颜色修正'
+                  : settings.scoring.score_plan === 'overlay'
+                    ? '基础三项分 + 颜色修正（推荐）'
+                    : '延迟分 + 颜色序列质量，替代稳定性/成功率权重'
+              }}
+            </span>
+            <span class="badge badge-xs badge-info">
+              基础分低于
+              {{
+                (
+                  Number(settings.scoring.qualified_score || 0) +
+                  Number(settings.scoring.color?.latest_red_penalty || 0) *
+                    Number(settings.scoring.color?.intensity ?? 1)
+                ).toFixed(0)
+              }}
+              的最新红节点会低于合格线
+            </span>
+          </div>
           <div class="flex flex-wrap items-center gap-3 text-xs">
             <label class="flex items-center gap-1">
               合格分数线
@@ -1984,6 +2528,254 @@ onBeforeUnmount(() => {
                 />
               </label>
             </div>
+          </div>
+        </div>
+
+        <!-- color scoring -->
+        <div
+          class="rounded-2xl border border-base-content/10 bg-base-200 p-4 lg:col-span-2"
+        >
+          <div class="mb-1 flex flex-wrap items-center gap-2">
+            <span class="font-medium"
+              >颜色评分（最近颜色 / 连续性 / 新鲜度）</span
+            >
+            <span class="badge badge-xs badge-success"
+              >绿 ≤ {{ settings.scoring.color?.green_max_ms }}ms</span
+            >
+            <span class="badge badge-xs badge-warning"
+              >黄 ≤ {{ settings.scoring.color?.yellow_max_ms }}ms</span
+            >
+            <span class="badge badge-xs badge-error"
+              >红 &gt; 黄阈值 或 失败/超时</span
+            >
+          </div>
+          <p class="mb-3 text-xs text-base-content/50">
+            阈值、奖惩、窗口全部保存到路由器，换浏览器/重启仍生效；修改后保存，研究页可先试算不保存。
+            最新一期 = 主评分 URL 最近一条测速；最新样本超过采样新鲜度（{{
+              settings.sampling?.stale_minutes ?? 10
+            }}
+            分钟）视为过期，不评分不推荐。
+          </p>
+          <div
+            class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4"
+          >
+            <label class="flex flex-col gap-1">
+              绿阈值（≤ 此延迟为绿，ms）
+              <input
+                v-model.number="settings.scoring.color.green_max_ms"
+                type="number"
+                min="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              黄阈值（≤ 此延迟为黄，超过为红，ms）
+              <input
+                v-model.number="settings.scoring.color.yellow_max_ms"
+                type="number"
+                min="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              颜色窗口（分钟，只取窗口内样本）
+              <input
+                v-model.number="settings.scoring.color.window_minutes"
+                type="number"
+                min="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              观察最近 N 次
+              <input
+                v-model.number="settings.scoring.color.observe_n"
+                type="number"
+                min="1"
+                max="30"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              连续绿每次奖励（分）
+              <input
+                v-model.number="settings.scoring.color.green_reward"
+                type="number"
+                step="0.1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              连续绿奖励上限（分）
+              <input
+                v-model.number="settings.scoring.color.green_reward_cap"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              连续绿封顶次数（达到后不再涨）
+              <input
+                v-model.number="settings.scoring.color.green_reward_max_streak"
+                type="number"
+                min="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              最新黄扣分（分）
+              <input
+                v-model.number="settings.scoring.color.latest_yellow_penalty"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              最新红扣分（分）
+              <input
+                v-model.number="settings.scoring.color.latest_red_penalty"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              其他黄每个扣分
+              <input
+                v-model.number="settings.scoring.color.other_yellow_penalty"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              其他红每个扣分
+              <input
+                v-model.number="settings.scoring.color.other_red_penalty"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              其他黄红累计扣分上限
+              <input
+                v-model.number="settings.scoring.color.penalty_cap"
+                type="number"
+                step="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              断档间隔（分钟）
+              <input
+                v-model.number="settings.scoring.color.gap_minutes"
+                type="number"
+                min="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              每处断档扣分
+              <input
+                v-model.number="settings.scoring.color.gap_penalty"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              断档扣分上限
+              <input
+                v-model.number="settings.scoring.color.gap_penalty_cap"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              连续红 ≥2 额外扣分
+              <input
+                v-model.number="settings.scoring.color.red_streak_penalty"
+                type="number"
+                step="0.5"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              连续红 ≥N 标“仅兜底”（不禁止，最后选）
+              <input
+                v-model.number="settings.scoring.color.fallback_red_streak"
+                type="number"
+                min="1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              颜色强度（0–2，默认 1）
+              <input
+                v-model.number="settings.scoring.color.intensity"
+                type="number"
+                min="0"
+                max="2"
+                step="0.1"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              最旧样本年龄权重（0–1）
+              <input
+                v-model.number="settings.scoring.color.recency_decay_floor"
+                type="number"
+                min="0"
+                max="1"
+                step="0.05"
+                class="input-bordered input input-sm"
+              />
+            </label>
+            <label class="flex flex-col gap-1">
+              红后回绿迟滞（第几次绿才恢复奖励）
+              <input
+                v-model.number="settings.scoring.color.green_recovery_delay"
+                type="number"
+                min="0"
+                max="10"
+                class="input-bordered input input-sm"
+              />
+            </label>
+          </div>
+          <div class="mt-3 flex flex-wrap items-center gap-4 text-xs">
+            <label class="flex cursor-pointer items-center gap-1">
+              <input
+                v-model="settings.scoring.color.gap_adaptive"
+                type="checkbox"
+                class="toggle toggle-xs"
+              />
+              断档自适应（max(设定间隔, 采样周期×2)）
+            </label>
+            <label class="flex cursor-pointer items-center gap-1">
+              <input
+                v-model="settings.scoring.color.red_debounce"
+                type="checkbox"
+                class="toggle toggle-xs"
+              />
+              红防抖（仅连续红 ≥2 才额外扣）
+            </label>
+            <label class="flex cursor-pointer items-center gap-1">
+              <input
+                v-model="settings.scoring.color.recency_decay"
+                type="checkbox"
+                class="toggle toggle-xs"
+              />
+              样本年龄衰减（越旧权重越低）
+            </label>
+          </div>
+          <div class="mt-2 text-xs text-base-content/40">
+            叠加：最终分 = clamp(基础分 + 连续绿奖励 - 最新黄/红扣分 -
+            其他黄红扣分 - 断档扣分 - 连续红额外扣分, 0, 100)。
+            独立：延迟分与颜色质量分按权重合并。红不禁止推荐；连续红达到阈值仅作最后兜底。
           </div>
         </div>
 
@@ -2087,6 +2879,16 @@ onBeforeUnmount(() => {
                 type="number"
                 min="0"
                 max="300"
+                class="input-bordered input w-16 input-xs"
+              />
+            </label>
+            <label class="flex items-center gap-1">
+              日志去重（分钟，同规则同组同结果）
+              <input
+                v-model.number="settings.ui.log_dedupe_minutes"
+                type="number"
+                min="0"
+                max="120"
                 class="input-bordered input w-16 input-xs"
               />
             </label>
@@ -2336,6 +3138,46 @@ onBeforeUnmount(() => {
               </details>
             </div>
           </div>
+          <div class="mt-4">
+            <div class="mb-1 text-xs text-base-content/50">
+              组级颜色阈值覆盖（留空继承全局；只影响该组推荐与规则解析）
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div
+                v-for="name in targetGroupNames"
+                :key="`ct-${name}`"
+                class="rounded-xl bg-base-100/40 p-2 text-xs"
+              >
+                <div class="mb-1 truncate font-medium" :title="name">
+                  {{ name }}
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="flex items-center gap-1">
+                    绿≤
+                    <input
+                      v-model.number="
+                        settings.groups[name].color_thresholds.green_max_ms
+                      "
+                      type="number"
+                      placeholder="继承"
+                      class="input-bordered input w-16 input-xs"
+                    />
+                  </label>
+                  <label class="flex items-center gap-1">
+                    黄≤
+                    <input
+                      v-model.number="
+                        settings.groups[name].color_thresholds.yellow_max_ms
+                      "
+                      type="number"
+                      placeholder="继承"
+                      class="input-bordered input w-16 input-xs"
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- telegram -->
@@ -2344,7 +3186,7 @@ onBeforeUnmount(() => {
         >
           <div class="mb-1 font-medium">Telegram 通知</div>
           <p class="mb-3 text-xs text-base-content/50">
-            默认走本机 7890 代理；Token 只存路由器，页面掩码显示。
+            默认走本机 7890 代理；Token 只存路由器，页面不返回明文，留空不修改。
           </p>
           <div
             class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4"
@@ -2362,6 +3204,11 @@ onBeforeUnmount(() => {
               <input
                 v-model="settings.telegram.token"
                 type="password"
+                :placeholder="
+                  settings._secrets_configured?.telegram_token
+                    ? '已配置，留空不修改'
+                    : '未配置'
+                "
                 class="input-bordered input input-sm"
               />
             </label>
@@ -2584,45 +3431,238 @@ onBeforeUnmount(() => {
             </span>
           </div>
         </div>
+
+        <!-- config backup / node data export -->
+        <div
+          class="rounded-2xl border border-base-content/10 bg-base-200 p-4 lg:col-span-2"
+        >
+          <div class="mb-1 flex flex-wrap items-center gap-2">
+            <span class="font-medium">配置备份与数据导出</span>
+            <button
+              class="btn btn-ghost btn-xs"
+              :disabled="saving"
+              @click="downloadDiagnostic"
+            >
+              下载诊断包
+            </button>
+          </div>
+          <p class="mb-2 text-xs text-base-content/50">
+            导出配置默认脱敏（不含 Telegram Token / mihomo
+            Secret）；导入前自动备份旧配置，敏感字段留空保持现有。
+          </p>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button class="btn btn-sm" @click="downloadConfig(false)">
+              导出配置（脱敏）
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="downloadConfig(true)">
+              导出配置（含敏感）
+            </button>
+            <button
+              class="btn btn-sm"
+              :disabled="saving"
+              @click="pickConfigFile"
+            >
+              导入配置
+            </button>
+            <input
+              ref="configFileInput"
+              type="file"
+              accept=".json,application/json"
+              class="hidden"
+              @change="importConfig"
+            />
+            <button class="btn btn-sm" :disabled="saving" @click="backupDb">
+              备份数据库
+            </button>
+            <button
+              class="btn btn-ghost btn-sm"
+              :disabled="saving"
+              @click="pruneDb"
+            >
+              立即清理数据库
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="loadDbStats">
+              刷新清理统计
+            </button>
+          </div>
+          <div v-if="dbStats" class="mt-2 text-xs text-base-content/60">
+            库大小 {{ dbStats.size_mb }} MB / {{ dbStats.limits?.max_mb }} MB ·
+            样本 {{ dbStats.tables?.samples ?? '--' }} 条 · 决策
+            {{ dbStats.tables?.decisions ?? '--' }} 条 · 快照
+            {{ dbStats.tables?.node_score_snapshots ?? '--' }} 条
+            <span v-if="dbStats.last_prune">
+              · 上次清理 {{ fmtTime(dbStats.last_prune.ts) }}，删除样本
+              {{ dbStats.last_prune.deleted?.samples ?? 0 }} 条，库
+              {{ dbStats.last_prune.size_mb ?? '--' }} MB
+            </span>
+          </div>
+
+          <div class="mt-3 rounded-xl bg-base-100/40 p-2 text-xs">
+            <div class="mb-2 font-medium">
+              节点数据包导出（ZIP：节点清单 / 测速时间线 / 评分快照 / 当前配置）
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <div class="mb-1 text-base-content/50">策略组</div>
+                <div class="max-h-28 space-y-1 overflow-auto">
+                  <label
+                    v-for="g in groups.filter((x) => x.name !== 'GLOBAL')"
+                    :key="`eg-${g.name}`"
+                    class="flex cursor-pointer items-center gap-1"
+                  >
+                    <input
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
+                      :checked="exportGroups.includes(g.name)"
+                      @change="toggleExportGroup(g.name)"
+                    />
+                    <span class="truncate" :title="g.name">{{ g.name }}</span>
+                  </label>
+                </div>
+              </div>
+              <div>
+                <div class="mb-1 text-base-content/50">代理提供商</div>
+                <div class="max-h-28 space-y-1 overflow-auto">
+                  <label
+                    v-for="p in providers"
+                    :key="`ep-${p.name}`"
+                    class="flex cursor-pointer items-center gap-1"
+                  >
+                    <input
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
+                      :checked="exportProviders.includes(p.name)"
+                      @change="toggleExportProvider(p.name)"
+                    />
+                    <span class="truncate" :title="p.name">{{ p.name }}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <button class="btn btn-primary btn-sm" @click="exportPack">
+                导出节点数据包
+              </button>
+              <span class="text-base-content/40">
+                用于离线分析和本地模拟；不修改路由器设置，只读取数据库与当前内核状态。
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
     </template>
 
     <!-- Logs tab -->
     <template v-if="activeTab === 'logs'">
       <div
+        class="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-base-content/10 bg-base-200 p-3 text-xs"
+      >
+        <span class="font-medium whitespace-nowrap">日志筛选</span>
+        <label class="flex items-center gap-1">
+          范围
+          <select v-model="logScope" class="select-bordered select select-xs">
+            <option value="all">全部</option>
+            <option value="enabled">已启用组</option>
+            <option value="disabled">未启用组</option>
+            <option value="selected">指定组</option>
+          </select>
+        </label>
+        <details v-if="logScope === 'selected'" class="relative">
+          <summary class="cursor-pointer">
+            选择组（{{ logSelectedGroups.length }}）
+          </summary>
+          <div
+            class="absolute z-20 mt-1 max-h-56 w-64 overflow-auto rounded-xl border border-base-content/10 bg-base-100 p-2 shadow"
+          >
+            <label
+              v-for="name in logGroupOptions"
+              :key="`lg-${name}`"
+              class="flex cursor-pointer items-center gap-1 py-0.5"
+            >
+              <input
+                type="checkbox"
+                class="checkbox checkbox-xs"
+                :checked="logSelectedGroups.includes(name)"
+                @change="toggleLogGroup(name)"
+              />
+              <span class="truncate" :title="name">{{ name }}</span>
+              <span
+                v-if="enabledGroupSet.has(name)"
+                class="ml-auto badge badge-xs badge-success"
+              >
+                已启用
+              </span>
+            </label>
+          </div>
+        </details>
+        <label class="flex items-center gap-1">
+          类型
+          <select
+            v-model="logModeFilter"
+            class="select-bordered select select-xs"
+          >
+            <option
+              v-for="opt in logModeOptions"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+        <input
+          v-model="logSearch"
+          class="input-bordered input w-52 input-xs"
+          placeholder="搜索组 / 规则 / 节点 / 原因"
+        />
+        <button class="btn btn-ghost btn-xs" @click="exportDecisionsCsv">
+          导出筛选结果 CSV
+        </button>
+        <span class="text-base-content/40">
+          显示 {{ filteredDecisions.length }} / {{ decisions.length }} 条
+        </span>
+      </div>
+      <div
         class="overflow-auto rounded-2xl border border-base-content/10 bg-base-200 p-4"
       >
-        <table class="table table-xs">
+        <table class="table min-w-[1200px] table-xs">
           <thead>
             <tr>
-              <th>时间</th>
-              <th>模式</th>
-              <th>组</th>
-              <th>规则 / 级别</th>
-              <th>变化</th>
-              <th>原因</th>
+              <th class="whitespace-nowrap">时间</th>
+              <th class="whitespace-nowrap">类型</th>
+              <th class="whitespace-nowrap">组</th>
+              <th class="whitespace-nowrap">规则</th>
+              <th class="min-w-[220px] whitespace-nowrap">结果 / 动作</th>
+              <th class="min-w-[220px] whitespace-nowrap">变化</th>
+              <th class="min-w-[180px] whitespace-nowrap">原因</th>
+              <th class="w-24 whitespace-nowrap">详情</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="d in decisions" :key="d.id">
+            <tr v-for="d in filteredDecisions" :key="d.id">
               <td class="whitespace-nowrap text-base-content/50">
                 {{ fmtTime(d.ts) }}
               </td>
               <td>
                 <span
-                  class="badge badge-xs"
-                  :class="
-                    d.mode === 'switch'
-                      ? 'badge-success'
-                      : d.mode === 'dry_run'
-                        ? 'badge-warning'
-                        : 'badge-ghost'
-                  "
+                  class="inline-flex items-center gap-1 rounded-md border border-base-content/15 bg-base-100/30 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-base-content/80"
                 >
-                  {{ d.mode }}
+                  <span
+                    class="h-1.5 w-1.5 rounded-sm"
+                    :class="
+                      d.mode === 'switch'
+                        ? 'bg-success'
+                        : d.mode === 'dry_run'
+                          ? 'bg-warning'
+                          : d.mode === 'rule'
+                            ? 'bg-base-content/50'
+                            : 'bg-base-content/30'
+                    "
+                  ></span>
+                  {{ logModeLabel(d.mode) }}
                 </span>
               </td>
-              <td>{{ d.group_name }}</td>
+              <td class="whitespace-nowrap">{{ d.group_name }}</td>
               <td class="whitespace-nowrap">
                 <template v-if="ruleOf(d)">
                   <span class="badge badge-xs badge-info">
@@ -2637,15 +3677,43 @@ onBeforeUnmount(() => {
                 </template>
                 <span v-else class="text-base-content/30">--</span>
               </td>
-              <td class="max-w-[18rem] truncate">
-                {{ d.from_node || '--' }} → {{ d.to_node || '--' }}
+              <td class="min-w-[220px] text-base-content/70">
+                <div class="whitespace-nowrap">{{ logResultText(d) }}</div>
+                <div class="mt-0.5 text-[11px] leading-4 text-base-content/45">
+                  {{ logSummaryText(d) }}
+                </div>
               </td>
-              <td class="max-w-[14rem] truncate text-base-content/50">
-                {{ d.reason }}
+              <td class="min-w-[220px] whitespace-nowrap">
+                <template v-if="d.from_node || d.to_node">
+                  {{ d.from_node || '--' }} → {{ d.to_node || '--' }}
+                </template>
+                <span v-else class="text-base-content/30">--</span>
+              </td>
+              <td class="min-w-[180px] whitespace-nowrap text-base-content/60">
+                {{ logReasonText(d) }}
+              </td>
+              <td class="align-top">
+                <details v-if="d.detail && Object.keys(d.detail).length">
+                  <summary
+                    class="cursor-pointer whitespace-nowrap text-base-content/50"
+                  >
+                    展开
+                  </summary>
+                  <pre
+                    class="mt-1 max-h-56 w-[280px] max-w-[280px] overflow-auto rounded-lg bg-base-100/60 p-2 text-[10px] break-all whitespace-pre-wrap"
+                    >{{ formatDetail(d) }}</pre>
+                </details>
+                <span v-else class="text-base-content/30">--</span>
               </td>
             </tr>
           </tbody>
         </table>
+        <div
+          v-if="!filteredDecisions.length"
+          class="py-6 text-center text-xs text-base-content/50"
+        >
+          当前筛选条件下没有日志
+        </div>
       </div>
 
       <div

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type Highcharts from 'highcharts'
 import { IconRefresh } from '@tabler/icons-vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 import ChartBox from '~/components/scheduler/ChartBox.vue'
 import { useSchedulerApi } from '~/composables/useSchedulerApi'
@@ -14,6 +14,32 @@ const settings = ref<any>(null)
 const loading = ref(false)
 const onlyEnabled = ref(false)
 const onlySelector = ref(false)
+let prefsReady = false
+let prefsTimer: ReturnType<typeof setTimeout> | null = null
+
+function saveRecommendPrefs() {
+  if (!prefsReady) return
+  if (prefsTimer) clearTimeout(prefsTimer)
+  prefsTimer = setTimeout(async () => {
+    try {
+      const res = await api('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          ui_prefs: {
+            recommend: {
+              only_enabled: !!onlyEnabled.value,
+              only_selector: !!onlySelector.value,
+            },
+          },
+        }),
+      })
+      if (settings.value && res?.ui_prefs)
+        settings.value.ui_prefs = res.ui_prefs
+    } catch {
+      // keep local state if saving preference fails
+    }
+  }, 300)
+}
 
 async function load() {
   loading.value = true
@@ -24,6 +50,10 @@ async function load() {
     ])
     rows.value = rec || []
     settings.value = cfg
+    const prefs = cfg?.ui_prefs?.recommend || {}
+    onlyEnabled.value = !!prefs.only_enabled
+    onlySelector.value = !!prefs.only_selector
+    prefsReady = true
   } catch (e: any) {
     toast.error(String(e?.message || e))
   } finally {
@@ -172,6 +202,19 @@ const scoreModeLabel = computed(() =>
     ? `最近 ${recentN.value} 次`
     : `窗口 ${windowMinutes.value} 分钟`,
 )
+const scorePlanLabel = computed(
+  () =>
+    (
+      ({ classic: '经典', overlay: '叠加', independent: '独立' }) as Record<
+        string,
+        string
+      >
+    )[settings.value?.scoring?.score_plan || 'overlay'] ||
+    settings.value?.scoring?.score_plan ||
+    '--',
+)
+
+watch([onlyEnabled, onlySelector], saveRecommendPrefs)
 
 onMounted(load)
 </script>
@@ -199,8 +242,8 @@ onMounted(load)
         只看可自动切换（Selector）
       </label>
       <span class="text-base-content/50">
-        每个策略组的最佳节点；评分模式 {{ scoreModeLabel }}、最少
-        {{ minSamples }} 个样本；合格线
+        每个策略组的最佳节点；评分方案 {{ scorePlanLabel }}、评分模式
+        {{ scoreModeLabel }}、最少 {{ minSamples }} 个样本；合格线
         {{ settings?.scoring?.qualified_score ?? 65 }} 分。
       </span>
     </div>
@@ -458,6 +501,32 @@ onMounted(load)
             :class="row.best_leaf.recent_pass ? 'badge-success' : 'badge-error'"
           >
             {{ row.best_leaf.recent_pass ? '健康门槛通过' : '最近未达标' }}
+          </span>
+          <span
+            v-if="row.best_leaf.color_string"
+            class="badge badge-ghost badge-xs"
+          >
+            颜色 {{ row.best_leaf.color_string }}
+          </span>
+          <span
+            v-if="row.best_leaf.color_adj != null"
+            class="badge badge-xs"
+            :class="
+              row.best_leaf.color_adj > 0
+                ? 'badge-success'
+                : row.best_leaf.color_adj < 0
+                  ? 'badge-warning'
+                  : 'badge-ghost'
+            "
+          >
+            修正 {{ row.best_leaf.color_adj > 0 ? '+' : ''
+            }}{{ row.best_leaf.color_adj }}
+          </span>
+          <span
+            v-if="row.best_leaf.only_fallback"
+            class="badge badge-xs badge-error"
+          >
+            仅兜底
           </span>
           <span
             >最后测速：{{ fmtDateTime(row.best_leaf.last_ts) }}（{{
