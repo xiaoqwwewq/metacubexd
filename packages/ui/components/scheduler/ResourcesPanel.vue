@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import type Highcharts from 'highcharts'
 import { IconRefresh } from '@tabler/icons-vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { toast } from 'vue-sonner'
+import ChartBox from '~/components/scheduler/ChartBox.vue'
 import { useSchedulerApi } from '~/composables/useSchedulerApi'
 
 defineOptions({ name: 'ResourcesPanel' })
@@ -27,9 +29,17 @@ interface ControlDef {
 const res = ref<any>(null)
 const health = ref<any>(null)
 const settings = ref<any>(null)
+const providers = ref<any[]>([])
+const cfStatus = ref<any>(null)
+const cfHistory = ref<Record<string, any[]>>({})
+const connStats = ref<Record<string, any>>({})
+const cfTestResults = ref<Record<number, any>>({})
+const cfBusy = ref<Record<string, boolean>>({})
+const cfSaving = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 let timer: ReturnType<typeof setInterval> | null = null
+let lastCfChartsAt = 0
 
 const controls: ControlDef[] = [
   {
@@ -261,16 +271,293 @@ function ensureSettings() {
   if (!settings.value.sampling) settings.value.sampling = {}
   if (!settings.value.sampling.active) settings.value.sampling.active = {}
   if (!settings.value.database) settings.value.database = {}
+  if (!settings.value.cloudflare) settings.value.cloudflare = {}
+  const cf = settings.value.cloudflare
+  if (cf.poll_seconds === undefined) cf.poll_seconds = 300
+  if (cf.stale_minutes === undefined) cf.stale_minutes = 15
+  if (cf.daily_limit === undefined) cf.daily_limit = 100000
+  if (cf.timeout_sec === undefined) cf.timeout_sec = 10
+  if (cf.retry_times === undefined) cf.retry_times = 3
+  if (cf.enabled === undefined) cf.enabled = true
+  if (!Array.isArray(cf.accounts)) cf.accounts = []
+  for (const acc of cf.accounts) {
+    if (!Array.isArray(acc.providers)) acc.providers = []
+    if (acc.daily_limit === undefined) acc.daily_limit = cf.daily_limit
+    if (acc.enabled === undefined) acc.enabled = true
+  }
+  if (!settings.value.connections) settings.value.connections = {}
+  if (!settings.value.connections.load_penalty) {
+    settings.value.connections.load_penalty = {
+      enabled: true,
+      providers: ['cf456', 'cf789'],
+      start_connections: 100,
+      max_penalty: 10,
+    }
+  }
+  const lp = settings.value.connections.load_penalty
+  if (!Array.isArray(lp.providers)) lp.providers = []
+  if (lp.start_connections === undefined) lp.start_connections = 100
+  if (lp.max_penalty === undefined) lp.max_penalty = 10
+  if (lp.enabled === undefined) lp.enabled = true
 }
 
 async function loadSettings() {
   try {
     settings.value = await api('/api/settings')
     ensureSettings()
+    loadCfCharts(true).catch(() => {})
   } catch (e: any) {
     toast.error(String(e?.message || e))
   }
 }
+
+function cfStatusFor(acc: any) {
+  const list = cfStatus.value?.accounts || []
+  return list.find(
+    (item: any) =>
+      item.name === acc.name ||
+      (acc.account_id && item.account_id === acc.account_id),
+  )
+}
+
+function cfStatusMeta(status?: string) {
+  const meta: Record<string, { label: string; card: string; badge: string }> = {
+    ok: {
+      label: '正常',
+      card: 'border-success/40 bg-success/5',
+      badge: 'badge-success',
+    },
+    retry: {
+      label: '重试中',
+      card: 'border-warning/40 bg-warning/5',
+      badge: 'badge-warning',
+    },
+    pending: {
+      label: '等待同步',
+      card: 'border-base-content/20 bg-base-100/30',
+      badge: 'badge-ghost',
+    },
+    stale: {
+      label: '数据陈旧',
+      card: 'border-warning/50 bg-warning/10',
+      badge: 'badge-warning',
+    },
+    auth_failed: {
+      label: '认证失败',
+      card: 'border-error/50 bg-error/5',
+      badge: 'badge-error',
+    },
+    disabled: {
+      label: '已停用',
+      card: 'border-base-content/15 bg-base-100/20',
+      badge: 'badge-ghost',
+    },
+    unconfigured: {
+      label: '未配置',
+      card: 'border-base-content/20 bg-base-100/30',
+      badge: 'badge-ghost',
+    },
+  }
+  return meta[status || ''] || meta.pending
+}
+
+function tokenConfigured(acc: any) {
+  const map = settings.value?._secrets_configured?.cloudflare_accounts || {}
+  return !!map[acc.name] || !!acc.api_token
+}
+
+function addCfAccount() {
+  if (!settings.value) return
+  const accounts = settings.value.cloudflare.accounts
+  const idx = accounts.length + 1
+  accounts.push({
+    name: `cf${idx}`,
+    account_id: '',
+    api_token: '',
+    providers: [],
+    daily_limit: Number(settings.value.cloudflare.daily_limit || 100000),
+    enabled: true,
+  })
+}
+
+function removeCfAccount(index: number) {
+  const acc = settings.value?.cloudflare?.accounts?.[index]
+  if (!acc) return
+  if (!confirm(`删除 CF 账户配置「${acc.name || index + 1}」？保存后生效。`)) {
+    return
+  }
+  settings.value.cloudflare.accounts.splice(index, 1)
+}
+
+function toggleList(list: string[], value: string) {
+  const idx = list.indexOf(value)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(value)
+}
+
+async function testCfAccount(acc: any, index: number) {
+  if (!acc.account_id && !acc.name) {
+    toast.error('请先填写账号名称或 Account ID')
+    return
+  }
+  cfBusy.value[index] = true
+  try {
+    const result = await api('/api/cf/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_id: acc.account_id,
+        api_token: acc.api_token || '',
+        account_key: acc.name,
+      }),
+    })
+    cfTestResults.value[index] = result
+    if (result?.ok) {
+      toast.success(
+        `测试成功：今日 ${result.requests} 请求，已用 ${result.used_pct}%`,
+      )
+    } else {
+      toast.error(result?.error || result?.status || '测试失败')
+    }
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    cfBusy.value[index] = false
+  }
+}
+
+async function refreshCf() {
+  cfSaving.value = true
+  try {
+    cfStatus.value = await api('/api/cf/refresh', {
+      method: 'POST',
+      body: '{}',
+    })
+    await loadCfCharts(true)
+    toast.success('CF 统计已刷新')
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    cfSaving.value = false
+  }
+}
+
+async function saveCfSettings() {
+  if (!settings.value) return
+  cfSaving.value = true
+  try {
+    const cf = settings.value.cloudflare
+    const lp = settings.value.connections.load_penalty
+    const accounts = (cf.accounts || []).map((acc: any) => {
+      const item: any = {
+        name: acc.name,
+        account_id: acc.account_id,
+        providers: acc.providers || [],
+        daily_limit: Number(acc.daily_limit || cf.daily_limit || 100000),
+        enabled: acc.enabled !== false,
+      }
+      if (acc.api_token) item.api_token = acc.api_token
+      return item
+    })
+    const patch = {
+      cloudflare: {
+        enabled: !!cf.enabled,
+        poll_seconds: Number(cf.poll_seconds || 300),
+        stale_minutes: Number(cf.stale_minutes || 15),
+        daily_limit: Number(cf.daily_limit || 100000),
+        timeout_sec: Number(cf.timeout_sec || 10),
+        retry_times: Number(cf.retry_times ?? 3),
+        retry_backoff_sec: cf.retry_backoff_sec || [1, 2, 4],
+        accounts,
+      },
+      connections: {
+        load_penalty: {
+          enabled: !!lp.enabled,
+          providers: lp.providers || [],
+          start_connections: Number(lp.start_connections || 100),
+          max_penalty: Number(lp.max_penalty || 10),
+        },
+      },
+    }
+    settings.value = await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    })
+    ensureSettings()
+    cfTestResults.value = {}
+    window.dispatchEvent(new CustomEvent('router-ui-settings-updated'))
+    toast.success('CF 与负载设置已保存')
+    await refreshCf()
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    cfSaving.value = false
+  }
+}
+
+const cfRequestOptions = computed<Highcharts.Options>(() => {
+  const accounts = settings.value?.cloudflare?.accounts || []
+  const series = accounts
+    .filter((acc: any) => acc?.name)
+    .map((acc: any) => ({
+      type: 'spline',
+      name: acc.name,
+      data: (cfHistory.value[acc.name] || []).map((row: any) => [
+        Number(row.ts) * 1000,
+        Number(row.requests || 0),
+      ]),
+    })) as Highcharts.SeriesOptionsType[]
+  return {
+    chart: { type: 'spline', backgroundColor: 'transparent', height: 220 },
+    credits: { enabled: false },
+    title: { text: undefined },
+    xAxis: { type: 'datetime' },
+    yAxis: { title: { text: '今日请求数' }, min: 0 },
+    tooltip: { shared: true },
+    legend: { enabled: true },
+    series,
+  }
+})
+
+const cfConnectionOptions = computed<Highcharts.Options>(() => {
+  const provs = Object.keys(connStats.value || {})
+  const series: Highcharts.SeriesOptionsType[] = []
+  for (const prov of provs) {
+    const stats = connStats.value[prov]
+    const rows = stats?.series || []
+    series.push({
+      type: 'spline',
+      name: `${prov} 活跃连接`,
+      yAxis: 0,
+      data: rows.map((row: any) => [
+        Number(row.ts_minute) * 1000,
+        Number(row.active || 0),
+      ]),
+    } as Highcharts.SeriesOptionsType)
+    series.push({
+      type: 'column',
+      name: `${prov} 新增连接`,
+      yAxis: 1,
+      opacity: 0.35,
+      data: rows.map((row: any) => [
+        Number(row.ts_minute) * 1000,
+        Number(row.new_conns || 0),
+      ]),
+    } as Highcharts.SeriesOptionsType)
+  }
+  return {
+    chart: { type: 'spline', backgroundColor: 'transparent', height: 240 },
+    credits: { enabled: false },
+    title: { text: undefined },
+    xAxis: { type: 'datetime' },
+    yAxis: [
+      { title: { text: '活跃连接' }, min: 0 },
+      { title: { text: '新增连接' }, min: 0, opposite: true },
+    ],
+    tooltip: { shared: true },
+    legend: { enabled: true },
+    series,
+  }
+})
 
 function getPath(path: string) {
   return path
@@ -459,17 +746,71 @@ function applyRecommendedAll() {
 async function load() {
   loading.value = true
   try {
-    const [resourceData, healthData] = await Promise.all([
+    const [resourceData, healthData, cfData] = await Promise.all([
       api('/api/resources'),
       api('/api/health/overview'),
+      api('/api/cf/status').catch(() => null),
     ])
     res.value = resourceData
     health.value = healthData
+    if (cfData) cfStatus.value = cfData
+    loadCfCharts().catch(() => {})
   } catch (e: any) {
     toast.error(String(e?.message || e))
   } finally {
     loading.value = false
   }
+}
+
+async function loadProviders() {
+  try {
+    providers.value = (await api('/api/providers')) || []
+  } catch {
+    providers.value = []
+  }
+}
+
+async function loadCfCharts(force = false) {
+  if (!settings.value) return
+  if (!force && Date.now() - lastCfChartsAt < 60000) return
+  lastCfChartsAt = Date.now()
+  const accounts = settings.value.cloudflare?.accounts || []
+  const histMap: Record<string, any[]> = {}
+  await Promise.all(
+    accounts
+      .filter((a: any) => a?.name)
+      .map(async (acc: any) => {
+        try {
+          const data = await api(
+            `/api/cf/history?account=${encodeURIComponent(acc.name)}&hours=30`,
+          )
+          histMap[acc.name] = data.history || []
+        } catch {
+          histMap[acc.name] = []
+        }
+      }),
+  )
+  cfHistory.value = histMap
+  const provSet = new Set<string>()
+  for (const acc of accounts) {
+    for (const p of acc.providers || []) provSet.add(String(p))
+  }
+  for (const p of settings.value.connections?.load_penalty?.providers || []) {
+    provSet.add(String(p))
+  }
+  const stats: Record<string, any> = {}
+  await Promise.all(
+    Array.from(provSet).map(async (prov) => {
+      try {
+        stats[prov] = await api(
+          `/api/connections/stats?scope_type=provider&scope_name=${encodeURIComponent(prov)}&hours=1`,
+        )
+      } catch {
+        stats[prov] = null
+      }
+    }),
+  )
+  connStats.value = stats
 }
 
 function fmtUptime(sec?: number | null) {
@@ -526,6 +867,7 @@ function onSettingsUpdated() {
 onMounted(() => {
   load()
   loadSettings()
+  loadProviders()
   window.addEventListener('router-ui-settings-updated', onSettingsUpdated)
   timer = setInterval(load, 10000)
 })
@@ -776,6 +1118,428 @@ onBeforeUnmount(() => {
             </template>
           </div>
         </div>
+      </div>
+
+      <div
+        class="rounded-2xl border border-base-content/10 bg-base-200 p-4 text-xs"
+      >
+        <div class="mb-3 flex flex-wrap items-center gap-2">
+          <span class="text-sm font-medium">CF 账户与连接负载</span>
+          <span class="badge badge-ghost badge-xs">
+            轮询 {{ settings?.cloudflare?.poll_seconds ?? 300 }} 秒 · 失败重试
+            {{ settings?.cloudflare?.retry_times ?? 3 }} 次
+          </span>
+          <button
+            class="btn btn-primary btn-sm"
+            :disabled="cfSaving || !settings"
+            @click="saveCfSettings"
+          >
+            {{ cfSaving ? '保存/刷新中…' : '保存 CF 与负载设置' }}
+          </button>
+          <button
+            class="btn btn-ghost btn-sm"
+            :disabled="cfSaving"
+            @click="refreshCf"
+          >
+            立即刷新 CF
+          </button>
+          <button
+            class="btn btn-ghost btn-sm"
+            :disabled="!settings"
+            @click="addCfAccount"
+          >
+            添加 CF 账户
+          </button>
+          <span class="text-base-content/40">
+            账户总量按 UTC 00:00（北京时间 08:00）重置；超过 15
+            分钟未刷新视为陈旧，不触发额度规则。
+          </span>
+        </div>
+
+        <div v-if="!settings" class="text-base-content/50">正在读取设置…</div>
+        <template v-else>
+          <div class="mb-3 flex flex-wrap items-center gap-3">
+            <label class="flex items-center gap-1">
+              <input
+                v-model="settings.cloudflare.enabled"
+                type="checkbox"
+                class="toggle toggle-success toggle-xs"
+              />
+              启用 CF 统计轮询
+            </label>
+            <label class="flex items-center gap-1">
+              轮询间隔（秒）
+              <input
+                v-model.number="settings.cloudflare.poll_seconds"
+                type="number"
+                class="input-bordered input w-20 input-xs"
+                min="60"
+                max="3600"
+              />
+            </label>
+            <label class="flex items-center gap-1">
+              陈旧阈值（分钟）
+              <input
+                v-model.number="settings.cloudflare.stale_minutes"
+                type="number"
+                class="input-bordered input w-16 input-xs"
+                min="5"
+                max="120"
+              />
+            </label>
+            <label class="flex items-center gap-1">
+              每日额度
+              <input
+                v-model.number="settings.cloudflare.daily_limit"
+                type="number"
+                class="input-bordered input w-24 input-xs"
+                min="1"
+              />
+            </label>
+            <label class="flex items-center gap-1">
+              重试次数
+              <input
+                v-model.number="settings.cloudflare.retry_times"
+                type="number"
+                class="input-bordered input w-14 input-xs"
+                min="0"
+                max="10"
+              />
+            </label>
+            <label class="flex items-center gap-1">
+              超时（秒）
+              <input
+                v-model.number="settings.cloudflare.timeout_sec"
+                type="number"
+                class="input-bordered input w-14 input-xs"
+                min="3"
+                max="60"
+              />
+            </label>
+          </div>
+
+          <div
+            v-if="!settings.cloudflare.accounts.length"
+            class="mb-3 rounded-xl border border-dashed border-base-content/15 p-3 text-base-content/50"
+          >
+            还没有 CF 账户。点击“添加 CF 账户”，填写名称、Account ID、只读 API
+            Token，并勾选绑定的代理提供商（例如 cf456）。
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div
+              v-for="(acc, idx) in settings.cloudflare.accounts"
+              :key="`${idx}-${acc.name}`"
+              class="rounded-2xl border p-3"
+              :class="cfStatusMeta(cfStatusFor(acc)?.status).card"
+            >
+              <div class="mb-2 flex flex-wrap items-center gap-2">
+                <span class="font-medium">
+                  CF 账户 {{ idx + 1 }}
+                  <template v-if="acc.name"> · {{ acc.name }}</template>
+                </span>
+                <span
+                  class="badge badge-xs"
+                  :class="cfStatusMeta(cfStatusFor(acc)?.status).badge"
+                >
+                  {{ cfStatusMeta(cfStatusFor(acc)?.status).label }}
+                </span>
+                <span
+                  v-if="cfStatusFor(acc)?.token_configured"
+                  class="badge badge-ghost badge-xs"
+                >
+                  Token 已配置
+                </span>
+                <button
+                  class="btn ml-auto btn-ghost btn-xs"
+                  :disabled="cfBusy[idx]"
+                  @click="testCfAccount(acc, idx)"
+                >
+                  {{ cfBusy[idx] ? '测试中…' : '测试只读连接' }}
+                </button>
+                <button
+                  class="btn btn-ghost text-error btn-xs"
+                  @click="removeCfAccount(idx)"
+                >
+                  删除
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label class="flex flex-col gap-1">
+                  名称（与提供商对应，例如 cf456）
+                  <input
+                    v-model="acc.name"
+                    class="input-bordered input input-xs"
+                    placeholder="cf456"
+                  />
+                </label>
+                <label class="flex flex-col gap-1">
+                  Account ID
+                  <input
+                    v-model="acc.account_id"
+                    class="input-bordered input input-xs"
+                    placeholder="Cloudflare Account ID"
+                  />
+                </label>
+                <label class="flex flex-col gap-1 sm:col-span-2">
+                  只读 API Token
+                  <input
+                    v-model="acc.api_token"
+                    type="password"
+                    class="input-bordered input input-xs"
+                    :placeholder="
+                      tokenConfigured(acc)
+                        ? '已配置，留空不修改'
+                        : '粘贴只读 API Token'
+                    "
+                  />
+                </label>
+                <label class="flex items-center gap-1">
+                  每日额度
+                  <input
+                    v-model.number="acc.daily_limit"
+                    type="number"
+                    class="input-bordered input w-24 input-xs"
+                    min="1"
+                  />
+                </label>
+                <label class="flex items-center gap-1">
+                  <input
+                    v-model="acc.enabled"
+                    type="checkbox"
+                    class="toggle toggle-success toggle-xs"
+                  />
+                  启用此账户
+                </label>
+              </div>
+
+              <div class="mt-2">
+                <div class="mb-1 text-base-content/50">
+                  绑定代理提供商（账户总量归到这些提供商；策略组/集合自动推导）
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <label
+                    v-for="p in providers"
+                    :key="`${idx}-prov-${p.name}`"
+                    class="flex cursor-pointer items-center gap-1 rounded-lg border border-base-content/10 px-2 py-1"
+                  >
+                    <input
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
+                      :checked="acc.providers.includes(p.name)"
+                      @change="toggleList(acc.providers, p.name)"
+                    />
+                    <span>{{ p.name }}</span>
+                  </label>
+                </div>
+              </div>
+
+              <div
+                v-if="cfStatusFor(acc)"
+                class="mt-3 rounded-xl bg-base-100/40 p-2"
+              >
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span>
+                    今日请求
+                    <b>{{ cfStatusFor(acc).requests }}</b>
+                    / {{ cfStatusFor(acc).daily_limit }}
+                  </span>
+                  <span>
+                    已用 <b>{{ cfStatusFor(acc).used_pct }}%</b>
+                  </span>
+                  <span>
+                    剩余
+                    <b>{{ cfStatusFor(acc).remaining_pct }}%</b>
+                  </span>
+                  <span>
+                    错误 {{ cfStatusFor(acc).errors }} · 子请求
+                    {{ cfStatusFor(acc).subrequests }}
+                  </span>
+                </div>
+                <div
+                  class="mt-1 h-2 w-full overflow-hidden rounded bg-base-300"
+                >
+                  <div
+                    class="h-2 rounded"
+                    :class="
+                      cfStatusFor(acc).used_pct >= 80
+                        ? 'bg-error'
+                        : cfStatusFor(acc).used_pct >= 60
+                          ? 'bg-warning'
+                          : 'bg-success'
+                    "
+                    :style="{
+                      width: `${Math.min(100, Number(cfStatusFor(acc).used_pct || 0))}%`,
+                    }"
+                  ></div>
+                </div>
+                <div
+                  class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-base-content/50"
+                >
+                  <span>
+                    最近成功 {{ fmtTime(cfStatusFor(acc).last_success_at) }}
+                    <span v-if="cfStatusFor(acc).age_sec != null">
+                      （{{ cfStatusFor(acc).age_sec }} 秒前）
+                    </span>
+                  </span>
+                  <span v-if="cfStatusFor(acc).fetched_at">
+                    刷新 {{ fmtTime(cfStatusFor(acc).fetched_at) }}
+                  </span>
+                  <span v-if="cfStatusFor(acc).consecutive_failures">
+                    连续失败 {{ cfStatusFor(acc).consecutive_failures }} 次
+                  </span>
+                  <span>
+                    重置 {{ fmtTime(cfStatusFor(acc).reset_at) }}（UTC 00:00 /
+                    北京时间 08:00）
+                  </span>
+                </div>
+                <div
+                  v-if="cfStatusFor(acc).last_error"
+                  class="mt-1 break-all text-error"
+                >
+                  最近错误：{{ cfStatusFor(acc).last_error }}
+                </div>
+              </div>
+
+              <div
+                v-if="cfTestResults[idx]"
+                class="mt-2 rounded-xl border p-2"
+                :class="
+                  cfTestResults[idx].ok
+                    ? 'border-success/40 bg-success/5'
+                    : 'border-error/40 bg-error/5'
+                "
+              >
+                <template v-if="cfTestResults[idx].ok">
+                  测试成功：今日 {{ cfTestResults[idx].requests }} 请求，错误
+                  {{ cfTestResults[idx].errors }}，已用
+                  {{ cfTestResults[idx].used_pct }}%，剩余
+                  {{ cfTestResults[idx].remaining_pct }}%（重试
+                  {{ cfTestResults[idx].retry_count }} 次）
+                </template>
+                <template v-else>
+                  测试失败：{{
+                    cfTestResults[idx].error || cfTestResults[idx].status
+                  }}
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div
+              class="rounded-2xl border border-base-content/10 bg-base-100/30 p-3"
+            >
+              <div class="mb-2 font-medium">CF 今日请求数曲线</div>
+              <ChartBox
+                v-if="cfRequestOptions.series?.length"
+                :options="cfRequestOptions"
+                :height="220"
+              />
+              <div v-else class="py-6 text-center text-base-content/40">
+                保存账户并刷新后显示曲线
+              </div>
+            </div>
+            <div
+              class="rounded-2xl border border-base-content/10 bg-base-100/30 p-3"
+            >
+              <div class="mb-2 font-medium">
+                CF 提供商连接负载（最近 1 小时）
+              </div>
+              <div
+                v-if="settings.connections.load_penalty.providers.length"
+                class="mb-2 flex flex-wrap gap-x-3 gap-y-1 text-base-content/60"
+              >
+                <span
+                  v-for="p in settings.connections.load_penalty.providers"
+                  :key="`cs-${p}`"
+                >
+                  {{ p }}：活跃 {{ connStats[p]?.current?.active ?? '--' }} · 5
+                  分钟平均 {{ connStats[p]?.current?.avg_5m ?? '--' }} · 新增
+                  {{ connStats[p]?.current?.new_5m ?? '--' }}
+                </span>
+              </div>
+              <ChartBox
+                v-if="cfConnectionOptions.series?.length"
+                :options="cfConnectionOptions"
+                :height="240"
+              />
+              <div v-else class="py-6 text-center text-base-content/40">
+                等待连接采样（每 15 秒一次）
+              </div>
+            </div>
+          </div>
+
+          <div
+            class="mt-4 rounded-2xl border border-base-content/10 bg-base-100/30 p-3"
+          >
+            <div class="mb-2 flex flex-wrap items-center gap-2">
+              <span class="font-medium">连接负载惩罚</span>
+              <label class="flex cursor-pointer items-center gap-1">
+                <input
+                  v-model="settings.connections.load_penalty.enabled"
+                  type="checkbox"
+                  class="toggle toggle-success toggle-xs"
+                />
+                启用（可关闭）
+              </label>
+              <span class="text-base-content/40">
+                只在推荐/排序时临时扣分，不改基础评分和历史记录；默认只对下面勾选的
+                CF 提供商生效。
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="flex items-center gap-1">
+                起始连接数
+                <input
+                  v-model.number="
+                    settings.connections.load_penalty.start_connections
+                  "
+                  type="number"
+                  class="input-bordered input w-20 input-xs"
+                  min="1"
+                />
+              </label>
+              <label class="flex items-center gap-1">
+                最大扣分（分）
+                <input
+                  v-model.number="settings.connections.load_penalty.max_penalty"
+                  type="number"
+                  class="input-bordered input w-16 input-xs"
+                  min="0"
+                  max="100"
+                />
+              </label>
+              <span class="text-base-content/50">
+                计算公式：超过起始值后按 (活跃连接 − 起始) ÷ 起始 × 最大扣分
+                线性扣分，封顶最大扣分
+              </span>
+            </div>
+            <div class="mt-2 flex flex-wrap gap-2">
+              <label
+                v-for="p in providers"
+                :key="`lp-${p.name}`"
+                class="flex cursor-pointer items-center gap-1 rounded-lg border border-base-content/10 px-2 py-1"
+              >
+                <input
+                  type="checkbox"
+                  class="checkbox checkbox-xs"
+                  :checked="
+                    settings.connections.load_penalty.providers.includes(p.name)
+                  "
+                  @change="
+                    toggleList(
+                      settings.connections.load_penalty.providers,
+                      p.name,
+                    )
+                  "
+                />
+                <span>{{ p.name }}</span>
+              </label>
+            </div>
+          </div>
+        </template>
       </div>
 
       <div

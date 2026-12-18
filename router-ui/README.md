@@ -175,3 +175,12 @@ chmod +x /etc/init.d/router-ui
 - 全局流量使用内核 `/connections` 的 `uploadTotal/downloadTotal` 总计数器差值校准（`__KERNEL_TOTAL__` 行，跨 agent 重启持久化基准，内核重启/跨天重置基准）；第一次启用会用当日已有的节点估算值做种子。
 - 机场 / 策略组 / 自定义集合 / 节点流量仍按连接增量估算（上传 + 下载合计），接口返回 `source`、`estimate`、`auto_up_gb`、`auto_down_gb`、`node_estimate_gb`、`kernel_total_gb`、`unattributed_gb`。
 - 前端筛选偏好（推荐页“只看已启用组/只看可切换”、日志筛选/搜索、当前页签）保存在路由器后端 `ui_prefs`；换浏览器/清缓存仍保留。研究页试算不保存。
+
+## CF 账户统计与连接负载（v23）
+
+- 新增 `cloudflare` 配置：账户列表（name/account_id/api_token/providers/daily_limit/enabled）、轮询 300 秒、失败重试 3 次（1/2/4 秒退避）、陈旧阈值 15 分钟、每日额度 100000（UTC 00:00 / 北京时间 08:00 重置）。
+- 新增 `connections.load_penalty`：默认启用、仅 cf456/cf789、起始 100 连接、最大扣 10 分；只影响推荐/排序与规则指标，不改基础评分和历史。
+- 新增 `connection_minute`、`cf_account_stats`、`cf_history` 表；`/api/cf/status`、`/api/cf/history`、`/api/cf/test`、`/api/cf/refresh`、`/api/connections/stats`。
+- 规则指标新增：`provider_connections`、`set_connections`、`connections_new_5m`、`connections_avg_5m`、`cf_requests_today`、`cf_used_pct`、`cf_remaining_pct`、`cf_request_rate_5m`、`cf_errors_today`、`cf_data_age_sec`、`cf_data_fresh`；CF 陈旧时额度类指标返回空，不触发规则。
+- 设置接口对 CF Token 脱敏；配置导出默认不含 CF Token；留空保存保留原 Token。
+- 资源页新增“CF 账户与连接负载”卡片区（账户配置/测试/状态/进度条/请求曲线/连接曲线/负载惩罚配置）；推荐、研究、日志显示负载扣分。

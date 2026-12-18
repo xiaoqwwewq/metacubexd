@@ -529,6 +529,16 @@ onMounted(load)
             仅兜底
           </span>
           <span
+            v-if="row.best_leaf.load_penalty > 0"
+            class="badge badge-xs badge-warning"
+            :title="`基础分 ${row.best_leaf.score}，当前连接 ${row.best_leaf.load_connections} 条，负载扣分 ${row.best_leaf.load_penalty}，最终 ${row.best_leaf.effective_score}`"
+          >
+            负载 -{{ row.best_leaf.load_penalty }}（{{
+              row.best_leaf.load_connections
+            }}
+            条连接）
+          </span>
+          <span
             >最后测速：{{ fmtDateTime(row.best_leaf.last_ts) }}（{{
               fmtAge(row.best_leaf.age_sec)
             }}）</span

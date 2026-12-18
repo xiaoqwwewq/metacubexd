@@ -133,6 +133,12 @@ function lossItems(node: any) {
       text: `连续红次数达到阈值（≥${formula.value?.color?.fallback_red_streak ?? 3}），仅作最后兜底`,
     })
   }
+  if (node.load_penalty > 0) {
+    items.push({
+      loss: Number(node.load_penalty) + 1,
+      text: `连接负载惩罚 -${node.load_penalty}（当前连接 ${node.load_connections ?? 0} 条），只影响推荐排序，不改基础分和历史`,
+    })
+  }
   return items.sort((a, b) => b.loss - a.loss)
 }
 
@@ -1025,6 +1031,13 @@ onMounted(loadOptions)
         </span>
         <span v-if="node.only_fallback" class="badge badge-xs badge-error">
           仅兜底
+        </span>
+        <span v-if="node.load_penalty > 0" class="badge badge-xs badge-warning">
+          负载 -{{ node.load_penalty }}（{{
+            node.load_connections ?? 0
+          }}
+          连接）→ 排序分
+          {{ node.effective_score }}
         </span>
         <span>最后测速 {{ fmtTime(node.last_ts) }}</span>
       </div>

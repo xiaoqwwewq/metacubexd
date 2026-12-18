@@ -489,13 +489,20 @@ function logReasonText(d: Decision) {
 function logSummaryText(d: Decision) {
   const detail = d.detail || {}
   if (detail.summary) return detail.summary
-  if (d.mode === 'switch') return '执行切换'
-  if (d.mode === 'dry_run') return '干跑记录（未实际切换）'
-  if (d.mode === 'recommend') return '仅推荐'
+  const penalty = Number(detail.load_penalty || 0)
+  const penaltyText =
+    penalty > 0
+      ? ` · 基础分 ${detail.base_score ?? detail.score ?? '--'} · 负载 -${penalty}（连接 ${detail.load_connections ?? '--'}）`
+      : ''
+  if (d.mode === 'switch') return `执行切换${penaltyText}`
+  if (d.mode === 'dry_run') return `干跑记录（未实际切换）${penaltyText}`
+  if (d.mode === 'recommend') return `仅推荐${penaltyText}`
   if (d.mode === 'rule')
-    return detail.outcome
-      ? outcomeLabels[detail.outcome] || detail.outcome
-      : '规则命中'
+    return (
+      (detail.outcome
+        ? outcomeLabels[detail.outcome] || detail.outcome
+        : '规则命中') + penaltyText
+    )
   return '--'
 }
 

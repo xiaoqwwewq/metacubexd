@@ -8,6 +8,7 @@ import threading
 import time
 import zipfile
 
+from .cloudflare import fetch_account_usage, utc_day_window
 from .config import Config, deep_merge
 from .db import DB
 from .mihomo import (
@@ -146,6 +147,14 @@ class Engine:
         self.kernel_traffic_prev = None
         self.kernel_traffic_state = None
         self.kernel_traffic_meta_loaded = False
+        self.node_provider_map = {}
+        self.new_connections_cache = {}
+        self.conn_baseline_done = False
+        self.conn_history = []
+        self.conn_minute_ts = None
+        self.conn_minute_acc = {}
+        self.cf_stop = threading.Event()
+        self.cf_thread = None
         self.set_cache = {}
         self.group_summary_cache = None
         self.paused = False
@@ -159,11 +168,476 @@ class Engine:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self.cf_stop.clear()
         self._thread = threading.Thread(target=self._loop, name="engine", daemon=True)
         self._thread.start()
+        if not self.cf_thread or not self.cf_thread.is_alive():
+            self.cf_thread = threading.Thread(
+                target=self._cf_loop, name="cloudflare", daemon=True
+            )
+            self.cf_thread.start()
 
     def stop(self):
         self._stop.set()
+        self.cf_stop.set()
+
+    # ---- cloudflare account stats ---------------------------------------
+    def _cf_cfg(self):
+        return self.cfg.data.get("cloudflare") or {}
+
+    def _cf_accounts(self):
+        return [
+            item
+            for item in (self._cf_cfg().get("accounts") or [])
+            if isinstance(item, dict)
+        ]
+
+    def _cf_account_key(self, account, index=0):
+        return str(
+            account.get("name")
+            or account.get("id")
+            or account.get("provider")
+            or account.get("account_id")
+            or ("cf%d" % index)
+        )
+
+    def _cf_loop(self):
+        while not self._stop.is_set() and not self.cf_stop.is_set():
+            try:
+                self.refresh_cf_all()
+            except Exception as exc:
+                self.last_error = "cf: %s" % exc
+            interval = max(30, int(self._cf_cfg().get("poll_seconds") or 300))
+            self.cf_stop.wait(interval)
+
+    def cf_refresh_account(self, key, account):
+        cloud = self._cf_cfg()
+        token = str(account.get("api_token") or "").strip()
+        account_id = str(account.get("account_id") or "").strip()
+        now = int(time.time())
+        if not account_id or not token:
+            self.db.cf_save_failure(
+                key,
+                account_id,
+                "auth_failed",
+                "缺少 Account ID 或 API Token",
+                0,
+                now,
+            )
+            return {"ok": False, "status": "auth_failed", "error": "缺少凭据"}
+        try:
+            retries = int(
+                cloud.get("retry_times")
+                if cloud.get("retry_times") is not None
+                else 3
+            )
+        except (TypeError, ValueError):
+            retries = 3
+        result = fetch_account_usage(
+            account_id,
+            token,
+            daily_limit=int(
+                account.get("daily_limit")
+                or cloud.get("daily_limit")
+                or 100000
+            ),
+            timeout=float(cloud.get("timeout_sec") or 10),
+            retries=retries,
+            backoff=cloud.get("retry_backoff_sec") or [1, 2, 4],
+        )
+        if result.get("ok"):
+            self.db.cf_save_success(key, result, now)
+        else:
+            self.db.cf_save_failure(
+                key,
+                account_id,
+                result.get("status") or "error",
+                result.get("error") or "",
+                result.get("retry_count") or 0,
+                now,
+            )
+        return result
+
+    def refresh_cf_all(self):
+        keys = []
+        for index, account in enumerate(self._cf_accounts()):
+            if account.get("enabled") is False:
+                continue
+            key = self._cf_account_key(account, index)
+            try:
+                self.cf_refresh_account(key, account)
+            except Exception as exc:
+                self.db.cf_save_failure(
+                    key,
+                    account.get("account_id", ""),
+                    "error",
+                    str(exc),
+                    0,
+                    int(time.time()),
+                )
+            keys.append(key)
+        return keys
+
+    def cf_test(self, account_id=None, api_token=None, account_key=None):
+        cloud = self._cf_cfg()
+        token = str(api_token or "").strip()
+        acc_id = str(account_id or "").strip()
+        limit = cloud.get("daily_limit") or 100000
+        for index, account in enumerate(self._cf_accounts()):
+            key = self._cf_account_key(account, index)
+            if (account_key and key == account_key) or (
+                account_id
+                and str(account.get("account_id") or "") == str(account_id)
+            ):
+                acc_id = acc_id or str(account.get("account_id") or "")
+                if not token:
+                    token = str(account.get("api_token") or "")
+                limit = account.get("daily_limit") or limit
+                break
+        try:
+            retries = int(
+                cloud.get("retry_times")
+                if cloud.get("retry_times") is not None
+                else 3
+            )
+        except (TypeError, ValueError):
+            retries = 3
+        return fetch_account_usage(
+            acc_id,
+            token,
+            daily_limit=int(limit),
+            timeout=float(cloud.get("timeout_sec") or 10),
+            retries=retries,
+            backoff=cloud.get("retry_backoff_sec") or [1, 2, 4],
+        )
+
+    def cf_status(self):
+        cloud = self._cf_cfg()
+        stats = self.db.cf_get_stats()
+        now = int(time.time())
+        stale_sec = max(1, int(cloud.get("stale_minutes") or 15)) * 60
+        start_dt, end_dt, reset_dt = utc_day_window(now)
+        out = []
+        for index, account in enumerate(self._cf_accounts()):
+            key = self._cf_account_key(account, index)
+            st = stats.get(key) or {}
+            enabled = account.get("enabled") is not False
+            account_id = str(account.get("account_id") or "")
+            token_configured = bool(account.get("api_token"))
+            last_ok = int(st.get("last_success_at") or 0)
+            age = (now - last_ok) if last_ok else None
+            raw_status = str(st.get("status") or "")
+            failures = int(st.get("consecutive_failures") or 0)
+            if not enabled:
+                status = "disabled"
+            elif not account_id and not token_configured:
+                status = "unconfigured"
+            elif not account_id or not token_configured:
+                status = "auth_failed"
+            elif raw_status == "auth_failed":
+                status = "auth_failed"
+            elif not last_ok:
+                status = "retry" if st.get("fetched_at") else "pending"
+            elif age is not None and age > stale_sec:
+                status = "stale"
+            elif failures > 0:
+                status = "retry"
+            else:
+                status = "ok"
+            out.append(
+                {
+                    "name": key,
+                    "account_id": account_id,
+                    "providers": account.get("providers") or [],
+                    "enabled": enabled,
+                    "token_configured": token_configured,
+                    "daily_limit": int(
+                        account.get("daily_limit")
+                        or cloud.get("daily_limit")
+                        or 100000
+                    ),
+                    "requests": int(st.get("requests") or 0),
+                    "errors": int(st.get("errors") or 0),
+                    "subrequests": int(st.get("subrequests") or 0),
+                    "used_pct": float(st.get("used_pct") or 0),
+                    "remaining_pct": float(st.get("remaining_pct") or 100),
+                    "status": status,
+                    "stale": bool(
+                        last_ok and age is not None and age > stale_sec
+                    ),
+                    "age_sec": age,
+                    "last_error": st.get("last_error") or "",
+                    "retry_count": int(st.get("retry_count") or 0),
+                    "consecutive_failures": failures,
+                    "fetched_at": int(st.get("fetched_at") or 0),
+                    "last_success_at": last_ok,
+                    "period_start": st.get("period_start")
+                    or start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "period_end": st.get("period_end")
+                    or end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "reset_at": int(reset_dt.timestamp()),
+                }
+            )
+        return {
+            "enabled": bool(cloud.get("enabled", True)),
+            "poll_seconds": int(cloud.get("poll_seconds") or 300),
+            "stale_minutes": int(cloud.get("stale_minutes") or 15),
+            "daily_limit": int(cloud.get("daily_limit") or 100000),
+            "retry_times": int(
+                cloud.get("retry_times")
+                if cloud.get("retry_times") is not None
+                else 3
+            ),
+            "retry_backoff_sec": cloud.get("retry_backoff_sec") or [1, 2, 4],
+            "updated_at": now,
+            "accounts": out,
+        }
+
+    def _cf_provider_map(self):
+        mapping = {}
+        for index, account in enumerate(self._cf_accounts()):
+            key = self._cf_account_key(account, index)
+            for provider in account.get("providers") or []:
+                mapping.setdefault(str(provider), []).append(key)
+            if account.get("provider"):
+                mapping.setdefault(str(account["provider"]), []).append(key)
+            if account.get("name"):
+                mapping.setdefault(str(account["name"]), []).append(key)
+        return mapping
+
+    def _cf_keys_for_nodes(self, nodes):
+        provider_of = self.node_provider_map or self._node_provider_map()
+        accounts = {
+            self._cf_account_key(account, index): account
+            for index, account in enumerate(self._cf_accounts())
+        }
+        keys = []
+        for index, account in enumerate(self._cf_accounts()):
+            key = self._cf_account_key(account, index)
+            providers = set(str(p) for p in (account.get("providers") or []))
+            if account.get("provider"):
+                providers.add(str(account["provider"]))
+            if account.get("name"):
+                providers.add(str(account["name"]))
+            if any(provider_of.get(node) in providers for node in nodes):
+                keys.append((key, account))
+        return keys
+
+    def _cf_rate_5m(self, account_key, now):
+        try:
+            rows = self.db.cf_history(
+                account_key, since=now - 900, limit=2000
+            )
+        except Exception:
+            return 0
+        if not rows:
+            return 0
+        latest = rows[-1]
+        target = now - 300
+        base = rows[0]
+        for row in rows:
+            if int(row["ts"]) <= target:
+                base = row
+        delta = int(latest.get("requests") or 0) - int(
+            base.get("requests") or 0
+        )
+        return max(0, delta)
+
+    def cf_scope_summary(self, scope_type, scope_name):
+        nodes = self.scope_nodes(scope_type, scope_name)
+        pairs = self._cf_keys_for_nodes(nodes)
+        if not pairs and scope_type == "provider":
+            pmap = self._cf_provider_map()
+            keys = pmap.get(scope_name) or []
+            account_map = {
+                self._cf_account_key(account, index): account
+                for index, account in enumerate(self._cf_accounts())
+            }
+            pairs = [
+                (key, account_map.get(key) or {}) for key in keys
+            ]
+        if not pairs:
+            return None
+        cloud = self._cf_cfg()
+        stale_sec = max(1, int(cloud.get("stale_minutes") or 15)) * 60
+        stats = self.db.cf_get_stats()
+        now = int(time.time())
+        ages = []
+        valid = []
+        stale_any = False
+        for key, account in pairs:
+            if account.get("enabled") is False:
+                continue
+            st = stats.get(key)
+            if not st or not st.get("last_success_at"):
+                stale_any = True
+                continue
+            age = now - int(st.get("last_success_at"))
+            ages.append(age)
+            if age > stale_sec or st.get("status") == "auth_failed":
+                stale_any = True
+                continue
+            valid.append((key, st))
+        if not valid:
+            return {
+                "fresh": 0,
+                "age_sec": max(ages) if ages else None,
+                "requests": None,
+                "errors": None,
+                "subrequests": None,
+                "used_pct": None,
+                "remaining_pct": None,
+                "rate_5m": None,
+            }
+        return {
+            "fresh": 0 if stale_any else 1,
+            "age_sec": max(ages) if ages else None,
+            "requests": sum(int(st.get("requests") or 0) for _k, st in valid),
+            "errors": sum(int(st.get("errors") or 0) for _k, st in valid),
+            "subrequests": sum(
+                int(st.get("subrequests") or 0) for _k, st in valid
+            ),
+            "used_pct": max(float(st.get("used_pct") or 0) for _k, st in valid),
+            "remaining_pct": min(
+                float(st.get("remaining_pct") or 0) for _k, st in valid
+            ),
+            "rate_5m": sum(self._cf_rate_5m(key, now) for key, _st in valid),
+        }
+
+    # ---- connection load metrics / penalty ------------------------------
+    def _tracked_connection_providers(self):
+        providers = set()
+        for account in self._cf_accounts():
+            for provider in account.get("providers") or []:
+                providers.add(str(provider))
+            if account.get("provider"):
+                providers.add(str(account["provider"]))
+        penalty = (
+            (self.cfg.data.get("connections") or {}).get("load_penalty") or {}
+        )
+        for provider in penalty.get("providers") or []:
+            providers.add(str(provider))
+        return providers
+
+    def _flush_connection_minute(self):
+        if self.conn_minute_ts is None or not self.conn_minute_acc:
+            return
+        provider_of = self.node_provider_map or self._node_provider_map()
+        rows = []
+        for node, acc in self.conn_minute_acc.items():
+            active_sum, count, new_sum = acc
+            rows.append(
+                (
+                    int(self.conn_minute_ts),
+                    node,
+                    provider_of.get(node, ""),
+                    round(active_sum / max(1, count), 2),
+                    int(new_sum),
+                )
+            )
+        try:
+            self.db.upsert_connection_minute(rows)
+        except Exception:
+            pass
+        self.conn_minute_acc = {}
+
+    def _acc_connection_minute(self, ts, counts, new_counts):
+        minute = int(ts) - (int(ts) % 60)
+        if self.conn_minute_ts is None:
+            self.conn_minute_ts = minute
+        elif minute != self.conn_minute_ts:
+            self._flush_connection_minute()
+            self.conn_minute_ts = minute
+        providers = self._tracked_connection_providers()
+        if not providers:
+            return
+        provider_of = self.node_provider_map or self._node_provider_map()
+        for node, provider in provider_of.items():
+            if provider not in providers:
+                continue
+            acc = self.conn_minute_acc.setdefault(node, [0, 0, 0])
+            acc[0] += int(counts.get(node, 0))
+            acc[1] += 1
+            acc[2] += int(new_counts.get(node, 0))
+
+    def connection_scope_metrics(self, scope_type, scope_name, window_sec=300):
+        nodes = self.scope_nodes(scope_type, scope_name)
+        now = int(time.time())
+        active = int(
+            sum(int(self.connections_cache.get(node, 0)) for node in nodes)
+        )
+        samples = [
+            item
+            for item in self.conn_history
+            if now - int(item.get("ts") or 0) <= window_sec
+        ]
+        new_total = 0
+        actives = []
+        for sample in samples:
+            new_total += sum(
+                int((sample.get("new") or {}).get(node, 0)) for node in nodes
+            )
+            actives.append(
+                sum(
+                    int((sample.get("active") or {}).get(node, 0))
+                    for node in nodes
+                )
+            )
+        avg = (
+            round(sum(actives) / len(actives), 1)
+            if actives
+            else float(active)
+        )
+        return {
+            "active": active,
+            "avg_5m": avg,
+            "new_5m": int(new_total),
+            "samples": len(samples),
+        }
+
+    def connection_series(self, scope_type, scope_name, hours=1):
+        nodes = self.scope_nodes(scope_type, scope_name)
+        since = int(time.time() - max(1, int(hours)) * 3600)
+        rows = self.db.connection_series(nodes, since)
+        return {
+            "current": self.connection_scope_metrics(scope_type, scope_name),
+            "series": rows,
+        }
+
+    def _provider_of_node(self, node):
+        provider = (self.node_provider_map or {}).get(node)
+        if provider:
+            return provider
+        info = self.all_node_map().get(node) or {}
+        return info.get("provider", "")
+
+    def node_load_penalty(self, node):
+        cfg = (
+            (self.cfg.data.get("connections") or {}).get("load_penalty") or {}
+        )
+        active = int(self.connections_cache.get(node, 0))
+        if not cfg.get("enabled", True):
+            return 0.0, active
+        allowed = [str(p) for p in (cfg.get("providers") or [])]
+        if allowed and self._provider_of_node(node) not in allowed:
+            return 0.0, active
+        try:
+            start = float(cfg.get("start_connections") or 100)
+            max_penalty = float(cfg.get("max_penalty") or 0)
+        except (TypeError, ValueError):
+            return 0.0, active
+        if max_penalty <= 0 or start <= 0 or active <= start:
+            return 0.0, active
+        penalty = min(max_penalty, (active - start) / start * max_penalty)
+        return round(penalty, 2), active
+
+    def effective_node_score(self, node, group=None):
+        info = self.node_score(node, group=group)
+        base = info.get("score")
+        if base is None:
+            return None, 0.0, 0
+        penalty, active = self.node_load_penalty(node)
+        return round(float(base) - penalty, 1), penalty, active
 
     def _loop(self):
         while not self._stop.is_set():
@@ -417,6 +891,8 @@ class Engine:
                 decisions_days=dbc["decisions_days"],
                 max_mb=dbc["max_mb"],
                 snapshots_days=dbc.get("snapshots_days", 3),
+                cf_days=dbc.get("cf_days", 30),
+                connection_days=dbc.get("connection_days", 3),
             )
             self.last_prune = now
 
@@ -451,6 +927,7 @@ class Engine:
                 self.detect_manual(proxies)
             self.proxies = proxies
             self.providers = providers
+            self.node_provider_map = self._node_provider_map()
             self.mihomo_ok = True
             try:
                 self.version = str(self.client.version().get("version", ""))
@@ -1085,6 +1562,9 @@ class Engine:
                 "target": name,
                 "kind": "group",
                 "score": child["score"],
+                "base_score": child.get("base_score"),
+                "load_penalty": child.get("load_penalty", 0),
+                "load_connections": child.get("load_connections", 0),
                 "path": [name] + child["path"],
                 "child": child,
                 "only_fallback": bool(child.get("only_fallback")),
@@ -1094,10 +1574,16 @@ class Engine:
         node = self.node_score(name, group=group)
         if node["score"] is None or node["stale"] or not node["recent_pass"]:
             return None
+        score, penalty, active = self.effective_node_score(name, group=group)
+        if score is None:
+            return None
         return {
             "target": name,
             "kind": "leaf",
-            "score": node["score"],
+            "score": score,
+            "base_score": node["score"],
+            "load_penalty": penalty,
+            "load_connections": active,
             "path": [name],
             "child": None,
             "only_fallback": bool(node.get("only_fallback")),
@@ -1117,11 +1603,15 @@ class Engine:
                 and not node["stale"]
                 and node["recent_pass"]
             ):
+                score, penalty, active = self.effective_node_score(name)
                 out = {
                     "name": name,
                     "target": name,
                     "kind": "leaf",
-                    "score": node["score"],
+                    "score": score,
+                    "base_score": node["score"],
+                    "load_penalty": penalty,
+                    "load_connections": active,
                     "path": [name],
                     "qualified_count": 1 if node["qualified"] else 0,
                     "only_fallback": bool(node.get("only_fallback")),
@@ -1147,6 +1637,9 @@ class Engine:
             "target": best["target"] if best else None,
             "kind": best["kind"] if best else None,
             "score": best["score"] if best else None,
+            "base_score": best.get("base_score") if best else None,
+            "load_penalty": best.get("load_penalty", 0) if best else 0,
+            "load_connections": best.get("load_connections", 0) if best else 0,
             "path": best["path"] if best else [],
             "qualified_count": len(self.qualified_leaves(name, depth)),
             "only_fallback": bool(best and best.get("only_fallback")),
@@ -1209,7 +1702,10 @@ class Engine:
             child = self.resolve(current, 1)
             return child["score"] if child and child["score"] is not None else 0
         node = self.node_score(current)
-        return node["score"] if node["score"] is not None else 0
+        if node["score"] is None:
+            return 0
+        score, _penalty, _active = self.effective_node_score(current)
+        return score if score is not None else 0
 
     def fallback(self, name):
         group = self.proxies.get(name) or {}
@@ -1390,6 +1886,9 @@ class Engine:
         log_mode = "recommend" if mode == "recommend" else ("dry_run" if dry else "switch")
         detail = {
             "scores": best.get("score"),
+            "base_score": best.get("base_score"),
+            "load_penalty": best.get("load_penalty", 0),
+            "load_connections": best.get("load_connections", 0),
             "from": current,
             "path": best.get("path"),
             "qualified": best.get("qualified_count"),
@@ -1797,8 +2296,9 @@ class Engine:
         self.conn_last_fetch = now
         try:
             data = self.client.get_connections() or {}
-            provider_of = self._node_provider_map()
+            provider_of = self.node_provider_map or self._node_provider_map()
             conns = data.get("connections") or []
+            prev_ids = set(self.conn_prev.keys())
             cur_up_total = int(data.get("uploadTotal") or 0)
             cur_down_total = int(data.get("downloadTotal") or 0)
             today = time.strftime("%Y-%m-%d")
@@ -1826,6 +2326,7 @@ class Engine:
             self.kernel_traffic_prev = (cur_up_total, cur_down_total)
             up = down = 0
             counts = {}
+            new_counts = {}
             provider_delta = {}
             node_delta = {}
             prev_map = {}
@@ -1848,6 +2349,8 @@ class Engine:
                 chain = (conn.get("chains") or [""])[0]
                 if chain:
                     counts[chain] = counts.get(chain, 0) + 1
+                    if self.conn_baseline_done and cid not in prev_ids:
+                        new_counts[chain] = new_counts.get(chain, 0) + 1
                     item = node_delta.setdefault(chain, [0, 0])
                     item[0] += delta_up
                     item[1] += delta_down
@@ -1858,7 +2361,21 @@ class Engine:
                     item[1] += delta_down
             self.conn_prev = prev_map
             self.connections_cache = counts
+            self.conn_baseline_done = True
+            self.new_connections_cache = new_counts
             ts = int(time.time())
+            self.conn_history.append(
+                {
+                    "ts": ts,
+                    "active": dict(counts),
+                    "new": dict(new_counts),
+                }
+            )
+            cutoff = ts - 900
+            self.conn_history = [
+                item for item in self.conn_history if int(item["ts"]) >= cutoff
+            ]
+            self._acc_connection_minute(ts, counts, new_counts)
             rows = [
                 (ts, "traffic_up", up),
                 (ts, "traffic_down", down),
@@ -2134,11 +2651,12 @@ class Engine:
             target = resolved["target"] if resolved else None
         elif to == "best_leaf":
             leaves = self.leaf_scores(target_group)
-            target = (
-                max(leaves, key=lambda node: leaves[node]["score"])
-                if leaves
-                else None
-            )
+            scored = []
+            for node in leaves:
+                score, _pen, _active = self.effective_node_score(node)
+                if score is not None:
+                    scored.append((score, node))
+            target = max(scored)[1] if scored else None
         elif isinstance(to, dict):
             target = to.get("name")
         elif isinstance(to, str) and to not in ("best_child", "best_leaf"):
@@ -2602,16 +3120,53 @@ class Engine:
         scope_name = (scope or {}).get("name") or ""
         nodes = self.scope_nodes(scope_type, scope_name)
         infos = [self.node_score(node) for node in nodes]
-        scores = [i["score"] for i in infos if i["score"] is not None]
+        eff_scores = []
+        for node, info in zip(nodes, infos):
+            if info.get("score") is None:
+                eff_scores.append(None)
+                continue
+            pen, _active = self.node_load_penalty(node)
+            eff_scores.append(round(float(info["score"]) - pen, 1))
+        scores = [v for v in eff_scores if v is not None]
         eligible_scores = [
-            i["score"]
-            for i in infos
-            if i["score"] is not None and i.get("eligible")
+            eff_scores[idx]
+            for idx, i in enumerate(infos)
+            if eff_scores[idx] is not None and i.get("eligible")
         ]
         qualified = sum(1 for i in infos if i["qualified"])
         avg = round(sum(scores) / len(scores), 1) if scores else None
-        if metric in ("connections", "group_connections"):
+        if metric in (
+            "connections",
+            "group_connections",
+            "provider_connections",
+            "set_connections",
+        ):
             return sum(self.connections_cache.get(n, 0) for n in nodes)
+        if metric in ("connections_new_5m", "group_connections_new_5m"):
+            return self.connection_scope_metrics(scope_type, scope_name).get(
+                "new_5m", 0
+            )
+        if metric in ("connections_avg_5m", "group_connections_avg_5m"):
+            return self.connection_scope_metrics(scope_type, scope_name).get(
+                "avg_5m", 0
+            )
+        if metric.startswith("cf_"):
+            summary = self.cf_scope_summary(scope_type, scope_name)
+            if not summary:
+                return None
+            if metric == "cf_data_fresh":
+                return summary.get("fresh", 0)
+            if metric == "cf_data_age_sec":
+                return summary.get("age_sec")
+            if not summary.get("fresh"):
+                return None
+            return {
+                "cf_requests_today": summary.get("requests"),
+                "cf_used_pct": summary.get("used_pct"),
+                "cf_remaining_pct": summary.get("remaining_pct"),
+                "cf_request_rate_5m": summary.get("rate_5m"),
+                "cf_errors_today": summary.get("errors"),
+            }.get(metric)
         if metric in ("group_avg_score", "avg_score"):
             return avg
         if metric == "best_score":
@@ -2624,18 +3179,18 @@ class Engine:
             other = compare_scope or {}
             other_type = (other.get("type") or scope_type) or "group"
             other_name = other.get("name") or ""
-            other_infos = [
-                self.node_score(node)
-                for node in self.scope_nodes(other_type, other_name)
-            ]
-            other_scores = [
-                i["score"] for i in other_infos if i["score"] is not None
-            ]
-            other_eligible = [
-                i["score"]
-                for i in other_infos
-                if i["score"] is not None and i.get("eligible")
-            ]
+            other_nodes = self.scope_nodes(other_type, other_name)
+            other_infos = [self.node_score(node) for node in other_nodes]
+            other_scores = []
+            other_eligible = []
+            for node, info in zip(other_nodes, other_infos):
+                if info.get("score") is None:
+                    continue
+                pen, _active = self.node_load_penalty(node)
+                value = round(float(info["score"]) - pen, 1)
+                other_scores.append(value)
+                if info.get("eligible"):
+                    other_eligible.append(value)
             if metric == "best_score_delta":
                 left = max(eligible_scores) if eligible_scores else None
                 right = max(other_eligible) if other_eligible else None
@@ -2861,11 +3416,14 @@ class Engine:
             if member in groups:
                 leaves = self.leaf_scores(member)
                 for leaf, info in leaves.items():
-                    entries.append((leaf, member, info["score"]))
+                    score, _pen, _active = self.effective_node_score(leaf)
+                    if score is not None:
+                        entries.append((leaf, member, score))
             else:
                 info = self.node_score(member)
                 if info.get("eligible") and info["score"] is not None:
-                    entries.append((member, member, info["score"]))
+                    score, _pen, _active = self.effective_node_score(member)
+                    entries.append((member, member, score or 0))
         return entries
 
     def _direct_members(self, group):
@@ -2953,15 +3511,22 @@ class Engine:
                 return out
             best = None
             best_score = -1
+            best_penalty = 0
+            best_active = 0
             for node in direct_leaves:
                 info = self.node_score(node)
+                score, penalty, active = self.effective_node_score(node)
                 if (
                     info.get("eligible")
-                    and info["score"] is not None
-                    and info["score"] > best_score
+                    and score is not None
+                    and score > best_score
                 ):
-                    best, best_score = node, info["score"]
+                    best, best_score = node, score
+                    best_penalty, best_active = penalty, active
             out["target"] = best
+            out["load_penalty"] = best_penalty
+            out["load_connections"] = best_active
+            out["score"] = best_score
             if not best:
                 out["note"] = (
                     "%s 的直接叶子节点最近都没有通过健康门槛或没有评分" % group
@@ -2988,9 +3553,9 @@ class Engine:
                         score = resolved.get("score") if resolved else None
                     else:
                         info = self.node_score(member)
-                        score = (
-                            info["score"] if info.get("eligible") else None
-                        )
+                        score = None
+                        if info.get("eligible"):
+                            score, _pen, _active = self.effective_node_score(member)
                     if score is not None and score > best_score:
                         best, best_score = member, score
                 if best is None:
@@ -3111,16 +3676,26 @@ class Engine:
                     status = "no_target"
                     if target:
                         status_box = {}
+                        switch_detail = {
+                            "rule": name,
+                            "priority": self.rule_priority(rule),
+                            "condition": annotated,
+                            "emergency": emergency,
+                        }
+                        for key in (
+                            "score",
+                            "base_score",
+                            "load_penalty",
+                            "load_connections",
+                            "leaf",
+                        ):
+                            if detail.get(key) is not None:
+                                switch_detail[key] = detail.get(key)
                         ok = self.apply_switch(
                             group,
                             target,
                             "rule:%s" % name,
-                            {
-                                "rule": name,
-                                "priority": self.rule_priority(rule),
-                                "condition": annotated,
-                                "emergency": emergency,
-                            },
+                            switch_detail,
                             ignore_freeze=emergency,
                             status_out=status_box,
                         )
@@ -3135,6 +3710,8 @@ class Engine:
                             "ok": bool(ok),
                             "status": status,
                             "note": detail.get("note") or "",
+                            "load_penalty": detail.get("load_penalty"),
+                            "load_connections": detail.get("load_connections"),
                         }
                     )
             elif action_type == "notify":
@@ -3584,10 +4161,14 @@ class Engine:
             info = self.compute_node_score(name, cfg)
             out = None
             if info["score"] is not None and info["eligible"]:
+                penalty, active = self.node_load_penalty(name)
                 out = {
                     "name": name,
                     "target": name,
-                    "score": info["score"],
+                    "score": round(float(info["score"]) - penalty, 1),
+                    "base_score": info["score"],
+                    "load_penalty": penalty,
+                    "load_connections": active,
                     "path": [name],
                     "kind": "leaf",
                 }
@@ -3619,9 +4200,13 @@ class Engine:
                     or info["stale"]
                 ):
                     continue
+                penalty, active = self.node_load_penalty(member)
                 cand = {
                     "target": member,
-                    "score": info["score"],
+                    "score": round(float(info["score"]) - penalty, 1),
+                    "base_score": info["score"],
+                    "load_penalty": penalty,
+                    "load_connections": active,
                     "path": [member],
                     "kind": "leaf",
                     "only_fallback": bool(info.get("only_fallback")),
@@ -3638,6 +4223,9 @@ class Engine:
             "name": name,
             "target": best["target"] if best else None,
             "score": best["score"] if best else None,
+            "base_score": best.get("base_score") if best else None,
+            "load_penalty": best.get("load_penalty", 0) if best else 0,
+            "load_connections": best.get("load_connections", 0) if best else 0,
             "path": best["path"] if best else [],
             "kind": best["kind"] if best else None,
             "only_fallback": bool(best and best.get("only_fallback")),
@@ -3701,6 +4289,14 @@ class Engine:
         out_nodes = []
         for node in sorted(selected):
             info = self.compute_node_score(node, cfg)
+            penalty, active = self.node_load_penalty(node)
+            info["load_penalty"] = penalty
+            info["load_connections"] = active
+            info["effective_score"] = (
+                round(float(info["score"]) - penalty, 1)
+                if info.get("score") is not None
+                else None
+            )
             info["provider"] = node_map.get(node, {}).get("provider", "")
             info["roles"] = roles.get(node, [])
             info["recent"] = self.db.latest_samples(node, url, 10)
@@ -3742,6 +4338,14 @@ class Engine:
                 leaf = path[-1] if path else None
                 if leaf and leaf not in groups and leaf in node_map:
                     info = dict(self.node_score(leaf))
+                    penalty, active = self.node_load_penalty(leaf)
+                    info["load_penalty"] = penalty
+                    info["load_connections"] = active
+                    info["effective_score"] = (
+                        round(float(info["score"]) - penalty, 1)
+                        if info.get("score") is not None
+                        else None
+                    )
                     info["provider"] = node_map.get(leaf, {}).get("provider", "")
                     info["connections"] = self.connections_cache.get(leaf, 0)
                     info["recent"] = self.db.latest_samples(leaf, url, 10)

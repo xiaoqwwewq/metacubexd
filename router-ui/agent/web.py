@@ -66,6 +66,24 @@ def make_handler(engine, static_dir):
                 secrets["mihomo_secret"] = bool(mih.get("secret"))
                 if secrets["mihomo_secret"]:
                     mih["secret"] = ""
+            cloud = out.get("cloudflare")
+            if isinstance(cloud, dict) and isinstance(
+                cloud.get("accounts"), list
+            ):
+                cf_tokens = {}
+                for idx, acc in enumerate(cloud["accounts"]):
+                    if not isinstance(acc, dict):
+                        continue
+                    key = str(
+                        acc.get("name")
+                        or acc.get("account_id")
+                        or ("cf%d" % idx)
+                    )
+                    has_token = bool(acc.get("api_token"))
+                    cf_tokens[key] = has_token
+                    if has_token:
+                        acc["api_token"] = ""
+                secrets["cloudflare_accounts"] = cf_tokens
             out["_secrets_configured"] = secrets
             return out
 
@@ -114,6 +132,8 @@ def make_handler(engine, static_dir):
                 ("database", "samples_days", "样本保留（天）", 1, 30),
                 ("database", "snapshots_days", "快照保留（天）", 1, 14),
                 ("database", "decisions_days", "决策日志保留（天）", 1, 180),
+                ("database", "cf_days", "CF 统计历史保留（天）", 1, 365),
+                ("database", "connection_days", "连接统计保留（天）", 1, 60),
             ]
             for section, key, label, low, high in checks:
                 block = patch.get(section)
@@ -140,6 +160,56 @@ def make_handler(engine, static_dir):
                         continue
                     try:
                         val = float(active[key])
+                    except (TypeError, ValueError):
+                        return "%s必须是数字" % label
+                    if val < low or val > high:
+                        return "%s必须在 %s–%s 之间" % (label, low, high)
+            cloud = patch.get("cloudflare")
+            if isinstance(cloud, dict):
+                cf_checks = [
+                    ("poll_seconds", "CF 统计轮询间隔（秒）", 60, 3600),
+                    ("stale_minutes", "CF 数据陈旧阈值（分钟）", 5, 120),
+                    ("daily_limit", "CF 每日额度", 1, 10000000),
+                    ("timeout_sec", "CF 请求超时（秒）", 3, 60),
+                    ("retry_times", "CF 重试次数", 0, 10),
+                ]
+                for key, label, low, high in cf_checks:
+                    if key not in cloud:
+                        continue
+                    try:
+                        val = float(cloud[key])
+                    except (TypeError, ValueError):
+                        return "%s必须是数字" % label
+                    if val < low or val > high:
+                        return "%s必须在 %s–%s 之间" % (label, low, high)
+                accounts = cloud.get("accounts")
+                if accounts is not None:
+                    if not isinstance(accounts, list):
+                        return "CF 账户必须是列表"
+                    for idx, acc in enumerate(accounts):
+                        if not isinstance(acc, dict):
+                            return "CF 账户第 %d 项必须是对象" % (idx + 1)
+                        if not str(acc.get("name") or "").strip():
+                            return "CF 账户第 %d 项缺少名称" % (idx + 1)
+                        if not str(acc.get("account_id") or "").strip():
+                            return "CF 账户 %s 缺少 Account ID" % acc.get("name")
+                        if "daily_limit" in acc:
+                            try:
+                                limit = float(acc.get("daily_limit") or 0)
+                            except (TypeError, ValueError):
+                                return "CF 账户 %s 每日额度必须是数字" % acc.get("name")
+                            if limit < 1:
+                                return "CF 账户 %s 每日额度必须大于 0" % acc.get("name")
+            penalty = (patch.get("connections") or {}).get("load_penalty")
+            if isinstance(penalty, dict):
+                for key, label, low, high in (
+                    ("start_connections", "负载惩罚起始连接数", 1, 100000),
+                    ("max_penalty", "负载最大扣分", 0, 100),
+                ):
+                    if key not in penalty:
+                        continue
+                    try:
+                        val = float(penalty[key])
                     except (TypeError, ValueError):
                         return "%s必须是数字" % label
                     if val < low or val > high:
@@ -192,6 +262,29 @@ def make_handler(engine, static_dir):
                 if path == "/api/health/overview":
                     with engine.lock:
                         return self._json(engine.health_summary())
+                if path == "/api/cf/status":
+                    with engine.lock:
+                        return self._json(engine.cf_status())
+                if path == "/api/cf/history":
+                    account = (query.get("account") or [""])[0]
+                    hours = int((query.get("hours") or ["26"])[0] or 26)
+                    since = int(time.time()) - max(1, min(24 * 90, hours)) * 3600
+                    with engine.lock:
+                        rows = engine.db.cf_history(
+                            account, since=since, limit=20000
+                        )
+                    return self._json(
+                        {"account": account, "since": since, "history": rows}
+                    )
+                if path == "/api/connections/stats":
+                    scope_type = (query.get("scope_type") or ["provider"])[0]
+                    scope_name = (query.get("scope_name") or [""])[0]
+                    hours = int((query.get("hours") or ["1"])[0] or 1)
+                    with engine.lock:
+                        data = engine.connection_series(
+                            scope_type, scope_name, hours
+                        )
+                    return self._json(data)
                 if path == "/api/diagnostic":
                     with engine.lock:
                         payload = {
@@ -218,6 +311,11 @@ def make_handler(engine, static_dir):
                             mih = data.get("mihomo")
                             if isinstance(mih, dict):
                                 mih["secret"] = ""
+                            cloud_out = data.get("cloudflare")
+                            if isinstance(cloud_out, dict):
+                                for acc in cloud_out.get("accounts") or []:
+                                    if isinstance(acc, dict):
+                                        acc["api_token"] = "" ""
                         wrapper = {
                             "exported_at": int(time.time()),
                             "app": "router-ui",
@@ -435,6 +533,41 @@ def make_handler(engine, static_dir):
                     if isinstance(patch.get("mihomo"), dict):
                         if not patch["mihomo"].get("secret"):
                             patch["mihomo"].pop("secret", None)
+                    cf_patch = patch.get("cloudflare")
+                    if isinstance(cf_patch, dict) and isinstance(
+                        cf_patch.get("accounts"), list
+                    ):
+                        old_accounts = (
+                            (engine.cfg.data.get("cloudflare") or {}).get(
+                                "accounts"
+                            )
+                            or []
+                        )
+                        old_tokens = {}
+                        for item in old_accounts:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("name"):
+                                old_tokens["name:" + str(item["name"])] = str(
+                                    item.get("api_token") or ""
+                                )
+                            if item.get("account_id"):
+                                old_tokens[
+                                    "id:" + str(item["account_id"])
+                                ] = str(item.get("api_token") or "")
+                        for acc in cf_patch["accounts"]:
+                            if not isinstance(acc, dict):
+                                continue
+                            acc.pop("api_token_configured", None)
+                            token = str(acc.get("api_token") or "").strip()
+                            if not token:
+                                token = old_tokens.get(
+                                    "name:" + str(acc.get("name") or ""), ""
+                                ) or old_tokens.get(
+                                    "id:" + str(acc.get("account_id") or ""), ""
+                                )
+                            if token:
+                                acc["api_token"] = token
                     backup_info = None
                     db_patch = patch.get("database")
                     if isinstance(db_patch, dict) and db_patch.get("path"):
@@ -741,6 +874,17 @@ def make_handler(engine, static_dir):
                                 groups, nodes, hours, override
                             )
                         )
+                if path == "/api/cf/test":
+                    result = engine.cf_test(
+                        body.get("account_id"),
+                        body.get("api_token"),
+                        body.get("account_key") or body.get("name"),
+                    )
+                    return self._json(result)
+                if path == "/api/cf/refresh":
+                    engine.refresh_cf_all()
+                    with engine.lock:
+                        return self._json(engine.cf_status())
                 if path == "/api/probe":
                     return self._json(engine.active_probe(force=True))
                 if path == "/api/rules/test":

@@ -560,5 +560,77 @@ class LogAndTrafficTest(unittest.TestCase):
         engine.db.close()
 
 
+class CloudflareAndLoadTest(unittest.TestCase):
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        cfg.save({"data_dir": tmp})
+        return Engine(cfg_path)
+
+    def test_load_penalty_and_cf_scope_summary(self):
+        engine = self._engine()
+        engine.cfg.update(
+            {
+                "connections": {
+                    "load_penalty": {
+                        "enabled": True,
+                        "providers": ["cf456"],
+                        "start_connections": 100,
+                        "max_penalty": 10,
+                    }
+                },
+                "cloudflare": {
+                    "stale_minutes": 15,
+                    "daily_limit": 100000,
+                    "accounts": [
+                        {
+                            "name": "cf456",
+                            "account_id": "acc1",
+                            "api_token": "tok",
+                            "providers": ["cf456"],
+                            "enabled": True,
+                        }
+                    ],
+                },
+            }
+        )
+        engine.node_provider_map = {"n1": "cf456", "n2": "other"}
+        engine.connections_cache = {"n1": 200, "n2": 500}
+        self.assertEqual(engine.node_load_penalty("n1"), (10.0, 200))
+        self.assertEqual(engine.node_load_penalty("n2"), (0.0, 500))
+        engine.providers = {"cf456": {"proxies": [{"name": "n1"}]}}
+        now = int(time.time())
+        data = {
+            "account_id": "acc1",
+            "requests": 80000,
+            "errors": 5,
+            "subrequests": 10,
+            "daily_limit": 100000,
+            "used_pct": 80.0,
+            "remaining_pct": 20.0,
+            "period_start": "x",
+            "period_end": "y",
+        }
+        engine.db.cf_save_success("cf456", data, now)
+        summary = engine.cf_scope_summary("provider", "cf456")
+        self.assertEqual(summary["fresh"], 1)
+        self.assertEqual(summary["requests"], 80000)
+        self.assertEqual(summary["used_pct"], 80.0)
+        engine.db.cf_save_success("cf456", data, now - 1000)
+        stale = engine.cf_scope_summary("provider", "cf456")
+        self.assertEqual(stale["fresh"], 0)
+        engine.connections_cache = {"n1": 120}
+        engine.conn_history = [
+            {"ts": now - 10, "active": {"n1": 100}, "new": {"n1": 3}},
+            {"ts": now - 20, "active": {"n1": 80}, "new": {"n1": 2}},
+        ]
+        metrics = engine.connection_scope_metrics("provider", "cf456")
+        self.assertEqual(metrics["active"], 120)
+        self.assertEqual(metrics["avg_5m"], 90.0)
+        self.assertEqual(metrics["new_5m"], 5)
+        engine.db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -112,6 +112,46 @@ CREATE TABLE IF NOT EXISTS node_score_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_node_snapshots_node_ts ON node_score_snapshots(node, ts);
 CREATE INDEX IF NOT EXISTS idx_node_snapshots_ts ON node_score_snapshots(ts);
+
+CREATE TABLE IF NOT EXISTS connection_minute (
+  ts_minute INTEGER NOT NULL,
+  node TEXT NOT NULL,
+  provider TEXT DEFAULT '',
+  active REAL DEFAULT 0,
+  new_conns INTEGER DEFAULT 0,
+  PRIMARY KEY (ts_minute, node)
+);
+CREATE INDEX IF NOT EXISTS idx_connection_minute_ts ON connection_minute(ts_minute);
+
+CREATE TABLE IF NOT EXISTS cf_account_stats (
+  account TEXT PRIMARY KEY,
+  account_id TEXT DEFAULT '',
+  requests INTEGER DEFAULT 0,
+  errors INTEGER DEFAULT 0,
+  subrequests INTEGER DEFAULT 0,
+  daily_limit INTEGER DEFAULT 100000,
+  used_pct REAL DEFAULT 0,
+  remaining_pct REAL DEFAULT 100,
+  period_start TEXT DEFAULT '',
+  period_end TEXT DEFAULT '',
+  fetched_at INTEGER DEFAULT 0,
+  last_success_at INTEGER DEFAULT 0,
+  consecutive_failures INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'unknown',
+  last_error TEXT DEFAULT '',
+  retry_count INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS cf_history (
+  ts INTEGER NOT NULL,
+  account TEXT NOT NULL,
+  requests INTEGER DEFAULT 0,
+  errors INTEGER DEFAULT 0,
+  subrequests INTEGER DEFAULT 0,
+  used_pct REAL DEFAULT 0,
+  PRIMARY KEY (ts, account)
+);
+CREATE INDEX IF NOT EXISTS idx_cf_history_account_ts ON cf_history(account, ts);
 """
 
 
@@ -604,8 +644,129 @@ class DB:
             )
             self.conn.commit()
 
+    # ---- connection history / cloudflare stats -------------------------
+    def upsert_connection_minute(self, rows):
+        if not rows:
+            return 0
+        with self.lock:
+            cur = self.conn.executemany(
+                "INSERT INTO connection_minute"
+                " (ts_minute, node, provider, active, new_conns)"
+                " VALUES (?,?,?,?,?)"
+                " ON CONFLICT(ts_minute, node) DO UPDATE SET"
+                " provider=excluded.provider, active=excluded.active,"
+                " new_conns=excluded.new_conns",
+                rows,
+            )
+            self.conn.commit()
+            return cur.rowcount
+
+    def connection_series(self, nodes, since):
+        nodes = [n for n in (nodes or []) if n]
+        if not nodes:
+            return []
+        marks = ",".join("?" for _ in nodes)
+        q = (
+            "SELECT ts_minute, SUM(active) AS active, SUM(new_conns) AS new_conns"
+            " FROM connection_minute WHERE ts_minute>=? AND node IN (%s)"
+            " GROUP BY ts_minute ORDER BY ts_minute ASC" % marks
+        )
+        with self.lock:
+            cur = self.conn.execute(q, [int(since)] + nodes)
+            return [dict(r) for r in cur.fetchall()]
+
+    def cf_get_stats(self):
+        with self.lock:
+            cur = self.conn.execute("SELECT * FROM cf_account_stats")
+            return {r["account"]: dict(r) for r in cur.fetchall()}
+
+    def cf_save_success(self, account, data, now):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO cf_account_stats"
+                " (account, account_id, requests, errors, subrequests, daily_limit,"
+                "  used_pct, remaining_pct, period_start, period_end, fetched_at,"
+                "  last_success_at, consecutive_failures, status, last_error, retry_count)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(account) DO UPDATE SET"
+                " account_id=excluded.account_id, requests=excluded.requests,"
+                " errors=excluded.errors, subrequests=excluded.subrequests,"
+                " daily_limit=excluded.daily_limit, used_pct=excluded.used_pct,"
+                " remaining_pct=excluded.remaining_pct,"
+                " period_start=excluded.period_start, period_end=excluded.period_end,"
+                " fetched_at=excluded.fetched_at, last_success_at=excluded.last_success_at,"
+                " consecutive_failures=0, status='ok', last_error='', retry_count=0",
+                (
+                    account,
+                    str(data.get("account_id") or ""),
+                    int(data.get("requests") or 0),
+                    int(data.get("errors") or 0),
+                    int(data.get("subrequests") or 0),
+                    int(data.get("daily_limit") or 100000),
+                    float(data.get("used_pct") or 0),
+                    float(data.get("remaining_pct") or 0),
+                    str(data.get("period_start") or ""),
+                    str(data.get("period_end") or ""),
+                    int(now),
+                    int(now),
+                    0,
+                    "ok",
+                    "",
+                    0,
+                ),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO cf_history"
+                " (ts, account, requests, errors, subrequests, used_pct)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    int(now),
+                    account,
+                    int(data.get("requests") or 0),
+                    int(data.get("errors") or 0),
+                    int(data.get("subrequests") or 0),
+                    float(data.get("used_pct") or 0),
+                ),
+            )
+            self.conn.commit()
+
+    def cf_save_failure(self, account, account_id, status, error, retry_count, now):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO cf_account_stats"
+                " (account, account_id, fetched_at, consecutive_failures, status,"
+                "  last_error, retry_count)"
+                " VALUES (?,?,?,?,?,?,?)"
+                " ON CONFLICT(account) DO UPDATE SET"
+                " account_id=CASE WHEN excluded.account_id<>'' THEN excluded.account_id ELSE account_id END,"
+                " fetched_at=excluded.fetched_at,"
+                " consecutive_failures=cf_account_stats.consecutive_failures+1,"
+                " status=excluded.status, last_error=excluded.last_error,"
+                " retry_count=excluded.retry_count",
+                (
+                    account,
+                    str(account_id or ""),
+                    int(now),
+                    1,
+                    str(status or "error"),
+                    str(error or "")[:500],
+                    int(retry_count or 0),
+                ),
+            )
+            self.conn.commit()
+
+    def cf_history(self, account, since=0, limit=5000):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT ts, requests, errors, subrequests, used_pct"
+                " FROM cf_history WHERE account=? AND ts>=?"
+                " ORDER BY ts ASC LIMIT ?",
+                (account, int(since), int(limit)),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
     # ---- retention -----------------------------------------------------
-    def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3):
+    def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3, cf_days=30, connection_days=3):
         now = int(time.time())
         deleted = {}
         with self.lock:
@@ -641,6 +802,16 @@ class DB:
                 "DELETE FROM traffic_daily WHERE day < ?", (cutoff_day,)
             )
             deleted["traffic_daily"] = cur.rowcount or 0
+            cur = self.conn.execute(
+                "DELETE FROM cf_history WHERE ts < ?",
+                (now - int(cf_days) * 86400,),
+            )
+            deleted["cf_history"] = cur.rowcount or 0
+            cur = self.conn.execute(
+                "DELETE FROM connection_minute WHERE ts_minute < ?",
+                (now - int(connection_days) * 86400,),
+            )
+            deleted["connection_minute"] = cur.rowcount or 0
             self.conn.commit()
         vacuumed = False
         size_cap_deleted = 0
