@@ -247,6 +247,13 @@ onMounted(load)
         {{ settings?.scoring?.qualified_score ?? 65 }} 分。
       </span>
     </div>
+    <div
+      class="rounded-xl border border-base-content/10 bg-base-200 p-3 text-xs text-base-content/60"
+    >
+      阅读说明：组分数是最终排序分（基础分 +/- 颜色修正 - 连接负载扣分）；颜色串
+      G=绿、Y=黄、R=红（按时间先后）；
+      “仅兜底”表示连续红达到阈值，有其它可用节点时不优先；负载徽章表示当前连接数超过阈值被临时扣分。
+    </div>
 
     <div
       v-if="!visibleRows.length"
