@@ -103,6 +103,47 @@ def make_handler(engine, static_dir):
                         return "颜色阈值必须是数字"
                     if yellow < green:
                         return "黄阈值不能小于绿阈值"
+            checks = [
+                ("resource", "max_loadavg", "资源保护负载上限", 1.0, 16.0),
+                ("resource", "min_mem_available_mb", "资源保护可用内存下限", 64, 1024),
+                ("sampling", "poll_seconds", "调度轮询间隔（秒）", 20, 600),
+                ("sampling", "connections_poll_seconds", "连接/流量采样间隔（秒）", 10, 300),
+                ("sampling", "snapshot_interval_sec", "评分快照间隔（秒）", 60, 3600),
+                ("sampling", "stale_minutes", "数据新鲜度（分钟）", 2, 120),
+                ("database", "max_mb", "数据库上限（MB）", 20, 2000),
+                ("database", "samples_days", "样本保留（天）", 1, 30),
+                ("database", "snapshots_days", "快照保留（天）", 1, 14),
+                ("database", "decisions_days", "决策日志保留（天）", 1, 180),
+            ]
+            for section, key, label, low, high in checks:
+                block = patch.get(section)
+                if not isinstance(block, dict) or key not in block:
+                    continue
+                try:
+                    val = float(block[key])
+                except (TypeError, ValueError):
+                    return "%s必须是数字" % label
+                if val < low or val > high:
+                    return "%s必须在 %s–%s 之间" % (label, low, high)
+            active = (patch.get("sampling") or {}).get("active")
+            if isinstance(active, dict):
+                active_checks = [
+                    ("min_interval_sec", "主动补测最小间隔（秒）", 30, 1800),
+                    ("stale_minutes", "主动补测过期阈值（分钟）", 2, 120),
+                    ("max_nodes", "常规补测节点上限", 5, 300),
+                    ("idle_max_nodes", "闲时补测节点上限", 5, 400),
+                    ("timeout_ms", "补测超时（毫秒）", 1000, 15000),
+                    ("concurrency", "补测并发", 1, 32),
+                ]
+                for key, label, low, high in active_checks:
+                    if key not in active:
+                        continue
+                    try:
+                        val = float(active[key])
+                    except (TypeError, ValueError):
+                        return "%s必须是数字" % label
+                    if val < low or val > high:
+                        return "%s必须在 %s–%s 之间" % (label, low, high)
             return None
 
         def do_OPTIONS(self):

@@ -878,6 +878,7 @@ async function savePatch(patch: Record<string, any>) {
       method: 'POST',
       body: JSON.stringify(patch),
     })
+    window.dispatchEvent(new CustomEvent('router-ui-settings-updated'))
     toast.success('已保存')
     await refreshLive()
   } catch (e: any) {
@@ -1732,15 +1733,28 @@ watch(activeTab, (tab) => {
   if (tab === 'charts') {
     loadCharts().catch((e) => toast.error(String(e?.message || e)))
   }
+  if (tab === 'settings') {
+    loadSettings()
+      .then(() => ensureForms())
+      .catch((e) => toast.error(String(e?.message || e)))
+  }
 })
+
+function onSettingsUpdated() {
+  loadSettings()
+    .then(() => ensureForms())
+    .catch(() => {})
+}
 
 onMounted(async () => {
   await loadAll()
+  window.addEventListener('router-ui-settings-updated', onSettingsUpdated)
   timer = setInterval(refreshLive, 5000)
 })
 
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
+  window.removeEventListener('router-ui-settings-updated', onSettingsUpdated)
 })
 </script>
 

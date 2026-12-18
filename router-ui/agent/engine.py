@@ -150,6 +150,7 @@ class Engine:
         self.group_summary_cache = None
         self.paused = False
         self.started_at = int(time.time())
+        self.last_full_run = 0.0
         self._stop = threading.Event()
         self._thread = None
 
@@ -166,12 +167,23 @@ class Engine:
 
     def _loop(self):
         while not self._stop.is_set():
+            sampling = self.cfg.data["sampling"]
+            full_interval = max(10, int(sampling.get("poll_seconds") or 60))
+            conn_interval = max(5, int(sampling.get("connections_poll_seconds") or 15))
+            step = max(5, min(full_interval, conn_interval))
+            now = time.time()
             try:
-                self.tick()
+                if (
+                    self.last_full_run == 0.0
+                    or now - self.last_full_run >= full_interval - 1
+                ):
+                    self.last_full_run = now
+                    self.tick()
+                else:
+                    self.refresh_connections()
             except Exception as exc:  # never let the scheduler die
                 self.last_error = str(exc)
-            interval = int(self.cfg.data["sampling"]["poll_seconds"])
-            self._stop.wait(max(10, interval))
+            self._stop.wait(step)
 
     # ---- resource guard -------------------------------------------------
     def _resource_state(self):
@@ -1771,7 +1783,16 @@ class Engine:
 
     def refresh_connections(self, force=False):
         now = time.time()
-        if not force and now - self.conn_last_fetch < 15:
+        conn_interval = max(
+            5,
+            int(
+                (self.cfg.data.get("sampling") or {}).get(
+                    "connections_poll_seconds"
+                )
+                or 15
+            ),
+        )
+        if not force and now - self.conn_last_fetch < conn_interval:
             return
         self.conn_last_fetch = now
         try:
