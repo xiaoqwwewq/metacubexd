@@ -214,6 +214,93 @@ def make_handler(engine, static_dir):
                         return "%s必须是数字" % label
                     if val < low or val > high:
                         return "%s必须在 %s–%s 之间" % (label, low, high)
+
+            def _num(block, key, default=None):
+                if not isinstance(block, dict) or key not in block:
+                    return default
+                try:
+                    return float(block[key])
+                except (TypeError, ValueError):
+                    return "bad"
+
+            merged = deep_merge(engine.cfg.data, patch)
+            mscoring = merged.get("scoring") or {}
+            mplan = mscoring.get("score_plan")
+            if mplan not in ("classic", "overlay", "independent"):
+                return "评分方案必须是 classic/overlay/independent"
+            weights = mscoring.get("weights") or {}
+            wsum = 0.0
+            for key, label in (
+                ("latency", "延迟权重"),
+                ("stability", "稳定性权重"),
+                ("successRate", "成功率权重"),
+            ):
+                val = _num(weights, key)
+                if val == "bad":
+                    return "%s必须是数字" % label
+                val = float(val if val is not None else 0)
+                if val < 0:
+                    return "%s不能为负数" % label
+                wsum += val
+            if wsum <= 0:
+                return "延迟/稳定性/成功率权重不能全部为 0"
+            for key, label, low, high in (
+                ("qualified_score", "合格分数", 0, 100),
+                ("min_samples", "最小样本数", 1, 100),
+                ("window_minutes", "统计窗口（分钟）", 1, 1440),
+                ("recent_n", "最近 N 次评分", 1, 100),
+            ):
+                val = _num(mscoring, key)
+                if val == "bad":
+                    return "%s必须是数字" % label
+                if val is not None and (val < low or val > high):
+                    return "%s必须在 %s–%s 之间" % (label, low, high)
+            mgate = mscoring.get("health_gate") or {}
+            for key, label, low, high in (
+                ("last_n", "健康门槛检查最近 N 次", 1, 50),
+                ("max_fail", "健康门槛允许失败次数", 0, 50),
+                ("min_success_pct", "健康门槛成功率下限", 0, 100),
+                ("min_latency_score", "健康门槛延迟分下限", 0, 100),
+                ("min_stability_score", "健康门槛稳定性分下限", 0, 100),
+            ):
+                val = _num(mgate, key)
+                if val == "bad":
+                    return "%s必须是数字" % label
+                if val is not None and (val < low or val > high):
+                    return "%s必须在 %s–%s 之间" % (label, low, high)
+            mcolor = mscoring.get("color") or {}
+            for key, label, low, high in (
+                ("green_max_ms", "颜色绿阈值", 0, 60000),
+                ("yellow_max_ms", "颜色黄阈值", 0, 60000),
+                ("window_minutes", "颜色评分窗口", 1, 720),
+                ("observe_n", "颜色观察次数", 1, 50),
+                ("gap_minutes", "颜色断档间隔", 1, 240),
+            ):
+                val = _num(mcolor, key)
+                if val == "bad":
+                    return "%s必须是数字" % label
+                if val is not None and (val < low or val > high):
+                    return "%s必须在 %s–%s 之间" % (label, low, high)
+            msampling = merged.get("sampling") or {}
+            stale = _num(msampling, "stale_minutes", 10)
+            mactive = msampling.get("active") or {}
+            if mactive.get("enabled", True):
+                active_stale = _num(mactive, "stale_minutes", 10)
+                if active_stale != "bad" and stale != "bad":
+                    if float(active_stale) >= float(stale):
+                        return (
+                            "主动补测过期阈值（%s 分钟）必须小于数据新鲜度（%s 分钟），"
+                            "否则节点过期后才触发补测，会反复卡死。请同时调大“数据新鲜度”或调小“补测过期阈值”"
+                            % (active_stale, stale)
+                        )
+            rmode = merged.get("rule_priority_mode", "per_target")
+            if rmode not in ("per_target", "global"):
+                return "规则优先级模式必须是 per_target 或 global"
+            mtargets = _num(merged, "max_targets_per_round", 2)
+            if mtargets == "bad":
+                return "每轮最多修改目标组数必须是数字"
+            if mtargets < 1 or mtargets > 10:
+                return "每轮最多修改目标组数必须在 1–10 之间"
             return None
 
         def do_OPTIONS(self):
@@ -389,6 +476,9 @@ def make_handler(engine, static_dir):
                 if path == "/api/storage":
                     with engine.lock:
                         return self._json(engine.storage_info())
+                if path == "/api/diagnostics/config":
+                    with engine.lock:
+                        return self._json(engine.config_diagnostics())
                 if path == "/api/traffic":
                     scope_type = (query.get("scope_type") or ["kernel"])[0]
                     scope_name = (query.get("scope_name") or [""])[0]
@@ -605,6 +695,8 @@ def make_handler(engine, static_dir):
                                 500,
                             )
                     engine.cfg.update(patch)
+                    engine.diag_cache = None
+                    engine.score_cache = {}
                     if patch.get("mode") == "switch":
                         dry = engine.cfg.data.get("dry_run") or {}
                         if not dry.get("until") and int(dry.get("hours") or 0) > 0:
@@ -664,6 +756,8 @@ def make_handler(engine, static_dir):
                             backup_path = None
                     merged = deep_merge(DEFAULT_CONFIG, incoming)
                     engine.cfg.save(merged)
+                    engine.diag_cache = None
+                    engine.score_cache = {}
                     engine.db.add_decision(
                         "manual",
                         "-",
@@ -744,6 +838,7 @@ def make_handler(engine, static_dir):
                     if "mode" in body and body["mode"] not in ("off", "recommend", "switch"):
                         return self._json({"error": "invalid mode"}, 400)
                     engine.cfg.update({"rules": rules})
+                    engine.diag_cache = None
                     return self._json({"ok": True, "rules": rules})
                 if path == "/api/rules/preview":
                     rule = body.get("rule")
@@ -801,6 +896,7 @@ def make_handler(engine, static_dir):
                     if errors and not body.get("force"):
                         return self._json({"error": "; ".join(errors)}, 400)
                     engine.cfg.update({"sets": sets})
+                    engine.diag_cache = None
                     return self._json({"ok": True, "sets": sets})
                 if path == "/api/sets/preview":
                     definition = body.get("definition")

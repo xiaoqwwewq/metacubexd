@@ -14,6 +14,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 import ChartBox from '~/components/scheduler/ChartBox.vue'
 import ConditionNode from '~/components/scheduler/ConditionNode.vue'
+import ConfigDiagnostics from '~/components/scheduler/ConfigDiagnostics.vue'
 import LatencyHeatmap from '~/components/scheduler/LatencyHeatmap.vue'
 import OverviewPanel from '~/components/scheduler/OverviewPanel.vue'
 import RecommendPanel from '~/components/scheduler/RecommendPanel.vue'
@@ -1866,6 +1867,7 @@ onBeforeUnmount(() => {
         自动切换受“设置 → 冻结与干跑 /
         防抖与规则执行方式”限制；资源保护触发时测速与切换会暂停但不会断开网络。
       </div>
+      <ConfigDiagnostics />
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div class="rounded-2xl border border-base-content/10 bg-base-200 p-4">
           <div class="text-xs text-base-content/50">调度器</div>
@@ -2390,6 +2392,8 @@ onBeforeUnmount(() => {
           {{ saving ? '保存中…' : '保存全部设置' }}
         </button>
       </div>
+
+      <ConfigDiagnostics />
 
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <!-- 1. scoring -->
@@ -4037,7 +4041,7 @@ onBeforeUnmount(() => {
     <!-- Logs tab -->
     <template v-if="activeTab === 'logs'">
       <div
-        class="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-base-content/10 bg-base-200 p-3 text-xs"
+        class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-base-content/10 bg-base-200 p-3 text-xs"
       >
         <span class="font-medium whitespace-nowrap">日志筛选</span>
         <label class="flex items-center gap-1">
@@ -4109,7 +4113,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <div
-        class="overflow-auto rounded-2xl border border-base-content/10 bg-base-200 p-4"
+        class="shrink-0 overflow-x-auto rounded-2xl border border-base-content/10 bg-base-200 p-4"
       >
         <table class="table min-w-[1200px] table-xs">
           <thead>
@@ -4203,7 +4207,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div
-        class="overflow-auto rounded-2xl border border-base-content/10 bg-base-200 p-4"
+        class="shrink-0 overflow-x-auto rounded-2xl border border-base-content/10 bg-base-200 p-4"
       >
         <div class="mb-2 text-sm font-medium">Telegram 通知记录</div>
         <table class="table table-xs">

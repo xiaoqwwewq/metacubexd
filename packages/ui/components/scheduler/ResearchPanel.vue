@@ -87,15 +87,44 @@ function loss(
 function lossItems(node: any) {
   const items: { loss: number; text: string }[] = []
   if (node.score == null) {
-    items.push({ loss: 999, text: '样本不足或数据过期，无法评分' })
+    const noScore = (node.ineligible_reasons || []).filter(
+      (r: any) => r.code === 'no_score',
+    )
+    if (noScore.length) {
+      for (const r of noScore) {
+        items.push({
+          loss: 999,
+          text: `${r.text} → ${r.setting || ''}`,
+        })
+      }
+    } else {
+      items.push({ loss: 999, text: '样本不足或数据过期，无法评分' })
+    }
   }
   if (!node.recent_pass) {
+    const reasons = node.gate_reasons || []
+    if (reasons.length) {
+      for (const r of reasons) {
+        items.push({
+          loss: 500,
+          text: `${r.text} → ${r.setting || ''}`,
+        })
+      }
+    } else {
+      items.push({
+        loss: 500,
+        text: `最近 ${node.recent_total ?? 0} 次未通过健康门槛：成功 ${node.recent_ok ?? 0}/${node.recent_total ?? 0}`,
+      })
+    }
+  }
+  if (node.stale) {
     items.push({
-      loss: 500,
-      text: `最近 ${node.recent_total ?? 0} 次未通过健康门槛：成功 ${node.recent_ok ?? 0}/${node.recent_total ?? 0}`,
+      loss: 400,
+      text: node.stale_reason?.text
+        ? `${node.stale_reason.text} → ${node.stale_reason.setting || ''}`
+        : '数据过期，不参与推荐',
     })
   }
-  if (node.stale) items.push({ loss: 400, text: '数据过期，不参与推荐' })
   if (node.latency != null) {
     items.push({
       loss: Number(loss(node.latency, 'latency')),
@@ -1033,13 +1062,26 @@ onMounted(loadOptions)
           仅兜底
         </span>
         <span v-if="node.load_penalty > 0" class="badge badge-xs badge-warning">
-          负载 -{{ node.load_penalty }}（{{
-            node.load_connections ?? 0
-          }}
+          负载 -{{ node.load_penalty }}（{{ node.load_connections ?? 0 }}
           连接）→ 排序分
           {{ node.effective_score }}
         </span>
         <span>最后测速 {{ fmtTime(node.last_ts) }}</span>
+      </div>
+
+      <div
+        v-if="!node.eligible && node.ineligible_reasons?.length"
+        class="mt-2 rounded-xl border border-error/40 bg-error/5 p-2 text-xs"
+      >
+        <div class="font-medium text-error">
+          为什么不可用（不参与推荐和切换）
+        </div>
+        <div v-for="(r, ri) in node.ineligible_reasons" :key="ri" class="mt-1">
+          <div class="text-base-content/80">· {{ r.text }}</div>
+          <div v-if="r.setting" class="text-base-content/50">
+            → 去调整：{{ r.setting }}
+          </div>
+        </div>
       </div>
 
       <div class="mt-2 rounded-xl bg-base-100/40 p-2 text-xs">

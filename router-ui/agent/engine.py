@@ -155,6 +155,7 @@ class Engine:
         self.conn_minute_acc = {}
         self.cf_stop = threading.Event()
         self.cf_thread = None
+        self.diag_cache = None
         self.set_cache = {}
         self.group_summary_cache = None
         self.paused = False
@@ -1291,7 +1292,35 @@ class Engine:
         max_fail = max(0, int(gate.get("max_fail") or 0))
         min_recent_pct = float(gate.get("min_success_pct") or 100)
         recent_pass = True
+        gate_reasons = []
         if gate_enabled:
+            if recent_total < last_n:
+                gate_reasons.append(
+                    {
+                        "code": "insufficient_samples",
+                        "text": "样本不足：评分窗口内只有 %d 条样本，健康门槛要求最近至少 %d 条"
+                        % (recent_total, last_n),
+                        "setting": "设置 → ② 健康门槛 → 检查最近 N 次（或 ⑤ 主动补测 / ④ 数据新鲜度）",
+                    }
+                )
+            if recent_total - recent_ok > max_fail:
+                gate_reasons.append(
+                    {
+                        "code": "too_many_failures",
+                        "text": "最近 %d 条中失败 %d 条，超过允许失败 %d 条"
+                        % (recent_total, recent_total - recent_ok, max_fail),
+                        "setting": "设置 → ② 健康门槛 → 允许失败次数",
+                    }
+                )
+            if recent_total > 0 and recent_success_pct < min_recent_pct:
+                gate_reasons.append(
+                    {
+                        "code": "success_pct_low",
+                        "text": "最近成功率 %.1f%% 低于下限 %.0f%%"
+                        % (recent_success_pct, min_recent_pct),
+                        "setting": "设置 → ② 健康门槛 → 最近成功率下限（%）",
+                    }
+                )
             recent_pass = (
                 recent_total >= last_n
                 and recent_total - recent_ok <= max_fail
@@ -1337,6 +1366,9 @@ class Engine:
             "color_adj": color_eval.get("adj", 0),
             "color_quality": color_eval.get("quality"),
             "only_fallback": False,
+            "gate_reasons": gate_reasons,
+            "stale_reason": None,
+            "ineligible_reasons": [],
         }
         required = (
             min(int(cfg["min_samples"]), recent_n)
@@ -1363,6 +1395,22 @@ class Engine:
                 base_score = 0
             min_lat = float(gate.get("min_latency_score") or 0)
             min_stab = float(gate.get("min_stability_score") or 0)
+            if gate_enabled and l_score < min_lat:
+                gate_reasons.append(
+                    {
+                        "code": "latency_score_low",
+                        "text": "延迟分 %s 低于下限 %s" % (l_score, min_lat),
+                        "setting": "设置 → ② 健康门槛 → 延迟分下限",
+                    }
+                )
+            if gate_enabled and s_score < min_stab:
+                gate_reasons.append(
+                    {
+                        "code": "stability_score_low",
+                        "text": "稳定性分 %s 低于下限 %s" % (s_score, min_stab),
+                        "setting": "设置 → ② 健康门槛 → 稳定性分下限",
+                    }
+                )
             if gate_enabled and (l_score < min_lat or s_score < min_stab):
                 recent_pass = False
                 result["recent_pass"] = False
@@ -1407,6 +1455,34 @@ class Engine:
                 and recent_pass
                 and not only_fallback
             )
+        result["recent_pass"] = recent_pass
+        result["gate_reasons"] = gate_reasons
+        stale_reason = None
+        if stale:
+            stale_reason = {
+                "code": "stale",
+                "text": "最新样本已 %.1f 分钟未更新，超过数据新鲜度 %d 分钟"
+                % (
+                    (age / 60.0) if last_ts else 9999.0,
+                    int(stale_sec / 60),
+                ),
+                "setting": "设置 → ④ 采样与数据新鲜度 → 数据新鲜度（并检查 ⑤ 主动补测）",
+            }
+        result["stale_reason"] = stale_reason
+        ineligible = []
+        if result["score"] is None:
+            ineligible.append(
+                {
+                    "code": "no_score",
+                    "text": "窗口内样本 %d 条，不足最小样本要求 %d 条，无法评分"
+                    % (total, required),
+                    "setting": "设置 → ① 评分方案与权重 → 最小样本数 / 统计窗口",
+                }
+            )
+        ineligible.extend(gate_reasons)
+        if stale_reason:
+            ineligible.append(stale_reason)
+        result["ineligible_reasons"] = ineligible
         result["eligible"] = (
             result["score"] is not None and not stale and recent_pass
         )
@@ -4727,6 +4803,323 @@ class Engine:
                 json.dumps(settings_context, ensure_ascii=False, indent=2),
             )
         return buf.getvalue(), metadata
+
+    def _sample_gap_info(self, nodes, hours=2):
+        url = self.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        since = now - int(hours) * 3600
+        gaps = []
+        sample_nodes = list(nodes or [])
+        if len(sample_nodes) > 12:
+            step = max(1, len(sample_nodes) // 12)
+            sample_nodes = sample_nodes[::step][:12]
+        for node in sample_nodes:
+            rows = self.db.samples_since(node, url, since)
+            rows = self._filter_rows_fp(rows, node)
+            ts = [int(r["ts"]) for r in rows]
+            for a, b in zip(ts, ts[1:]):
+                if b > a:
+                    gaps.append(b - a)
+        if not gaps:
+            return None
+        gaps.sort()
+        median = gaps[len(gaps) // 2]
+        return {
+            "median_sec": int(median),
+            "max_sec": int(gaps[-1]),
+            "median_min": round(median / 60.0, 1),
+            "samples": len(gaps),
+        }
+
+    def config_diagnostics(self):
+        now = int(time.time())
+        if self.diag_cache and now - self.diag_cache[0] < 15:
+            return self.diag_cache[1]
+        cfg = self.cfg.data
+        scoring = cfg.get("scoring") or {}
+        gate = scoring.get("health_gate") or {}
+        sampling = cfg.get("sampling") or {}
+        active = sampling.get("active") or {}
+        stale_minutes = int(sampling.get("stale_minutes") or 10)
+        gate_enabled = bool(gate.get("enabled", True))
+        last_n = max(1, int(gate.get("last_n") or 4))
+        issues = []
+        groups = self.groups()
+        leaf_groups = []
+        for name, group in groups.items():
+            if name == "GLOBAL" or not self.group_enabled(name):
+                continue
+            if group.get("type") != "Selector":
+                continue
+            direct = [
+                n for n in self.candidates(name) if not is_builtin(n)
+            ]
+            leaves = [n for n in direct if n not in groups]
+            if not leaves:
+                continue
+            leaf_groups.append((name, leaves))
+        gap_cache = {}
+        gate_blocked_groups = set()
+        for name, leaves in leaf_groups:
+            infos = [self.node_score(n, group=name) for n in leaves]
+            scored = [i for i in infos if i.get("score") is not None]
+            if not scored:
+                continue
+            eligible_count = sum(1 for i in infos if i.get("eligible"))
+            max_recent = max(int(i.get("recent_total") or 0) for i in infos)
+            gap = self._sample_gap_info(leaves)
+            gap_cache[name] = gap
+            insufficient = [
+                i
+                for i in scored
+                if any(
+                    r.get("code") == "insufficient_samples"
+                    for r in (i.get("gate_reasons") or [])
+                )
+            ]
+            if gate_enabled and eligible_count == 0 and insufficient:
+                gate_blocked_groups.add(name)
+                target_n = max(1, min(last_n, max_recent)) if max_recent > 0 else None
+                target_stale = stale_minutes
+                if gap and gap["median_sec"] > stale_minutes * 60 * 0.8:
+                    target_stale = max(
+                        stale_minutes,
+                        int(gap["median_sec"] * 1.3 / 60) + 1,
+                    )
+                patch = {}
+                parts = []
+                if target_n and target_n < last_n:
+                    patch.setdefault("scoring", {}).setdefault(
+                        "health_gate", {}
+                    )["last_n"] = target_n
+                    parts.append("健康门槛最近 N 次改为 %d" % target_n)
+                if target_stale > stale_minutes:
+                    patch.setdefault("sampling", {})["stale_minutes"] = target_stale
+                    parts.append("数据新鲜度改为 %d 分钟" % target_stale)
+                gap_text = (
+                    "，实测测速间隔约 %.1f 分钟" % gap["median_min"]
+                    if gap
+                    else ""
+                )
+                fixes = []
+                if patch:
+                    fixes.append(
+                        {
+                            "label": "应用建议：" + "，".join(parts),
+                            "patch": patch,
+                        }
+                    )
+                issues.append(
+                    {
+                        "id": "gate_samples:" + name,
+                        "severity": "error",
+                        "title": "%s 被健康门槛卡死：全部节点不可用" % name,
+                        "detail": "该组有 %d 个叶子节点，窗口内最多只有 %d 条样本，但健康门槛要求最近至少 %d 条；即使全部成功也会判“最近未达标”，因此规则 best_score / 领先分数为空，不会切换到该组%s。"
+                        % (len(leaves), max_recent, last_n, gap_text),
+                        "setting": "设置 → ② 健康门槛 → 检查最近 N 次；或 ⑤ 主动补测 → 补测过期阈值（提高测速频率）",
+                        "suggestion": "降低健康门槛样本数，或提高该组测速频率/放宽数据新鲜度。",
+                        "fixes": fixes,
+                    }
+                )
+        # gap/freshness warning across groups
+        gap_issues = []
+        for name, gap in gap_cache.items():
+            if not gap:
+                continue
+            if gap["median_sec"] > stale_minutes * 60 * 0.8:
+                gap_issues.append((gap["median_min"], name, gap))
+        if gap_issues:
+            gap_issues.sort(reverse=True)
+            worst = gap_issues[0]
+            target_stale = max(
+                stale_minutes, int(worst[2]["median_sec"] * 1.3 / 60) + 1
+            )
+            issues.append(
+                {
+                    "id": "stale_interval",
+                    "severity": "warning",
+                    "title": "测速间隔接近/超过数据新鲜度",
+                    "detail": "实测 %s 的测速间隔中位数约 %.1f 分钟，而数据新鲜度是 %d 分钟；节点会在两次测速之间短暂被判过期，不评分不推荐。"
+                    % (
+                        "、".join(x[1] for x in gap_issues[:4]),
+                        worst[0],
+                        stale_minutes,
+                    ),
+                    "setting": "设置 → ④ 采样与数据新鲜度 → 数据新鲜度；或 ⑤ 主动补测 → 补测过期阈值",
+                    "suggestion": "把数据新鲜度调到 %d 分钟左右，或缩短主动补测间隔/使用非 lazy 的 provider 健康检查。"
+                    % target_stale,
+                    "fixes": [
+                        {
+                            "label": "应用建议：数据新鲜度改为 %d 分钟" % target_stale,
+                            "patch": {"sampling": {"stale_minutes": target_stale}},
+                        }
+                    ],
+                }
+            )
+        # active stale vs scoring stale
+        if active.get("enabled", True) and float(
+            active.get("stale_minutes") or 10
+        ) >= float(stale_minutes):
+            target_active = max(
+                2, min(int(stale_minutes) - 1, max(2, int(stale_minutes) // 2))
+            )
+            issues.append(
+                {
+                    "id": "active_stale_relation",
+                    "severity": "warning",
+                    "title": "主动补测触发时机晚于数据过期",
+                    "detail": "主动补测过期阈值 %s 分钟 ≥ 数据新鲜度 %s 分钟：节点已经过期后才会触发补测，容易在两次补测之间反复过期。建议在过期前提前补测。"
+                    % (active.get("stale_minutes"), stale_minutes),
+                    "setting": "设置 → ⑤ 主动补测 → 补测过期阈值；设置 → ④ → 数据新鲜度",
+                    "suggestion": "把补测过期阈值调到 %d 分钟（明显小于数据新鲜度）。"
+                    % target_active,
+                    "fixes": [
+                        {
+                            "label": "应用建议：补测过期阈值改为 %d 分钟" % target_active,
+                            "patch": {
+                                "sampling": {
+                                    "active": {"stale_minutes": target_active}
+                                }
+                            },
+                        }
+                    ],
+                }
+            )
+        # rules depending on empty groups
+        eligible_cache = {}
+
+        def group_eligible(name):
+            if name not in eligible_cache:
+                eligible_cache[name] = (
+                    len(self.leaf_scores(name)) if name in groups else 0
+                )
+            return eligible_cache[name]
+
+        blocked_rules = {}
+        for rule in cfg.get("rules") or []:
+            if not isinstance(rule, dict) or rule.get("enabled") is False:
+                continue
+            for node in self._walk_metric_nodes(rule.get("condition") or {}):
+                if node.get("metric") not in ("best_score", "best_score_delta"):
+                    continue
+                scope = node.get("scope") or {}
+                if scope.get("type") != "group":
+                    continue
+                gname = scope.get("name") or ""
+                if gname in groups and group_eligible(gname) == 0:
+                    blocked_rules.setdefault(gname, []).append(
+                        rule.get("name") or rule.get("id") or "?"
+                    )
+        for gname, names in blocked_rules.items():
+            issues.append(
+                {
+                    "id": "rule_blocked:" + gname,
+                    "severity": "warning" if gname in gate_blocked_groups else "warning",
+                    "title": "%s 没有可用节点，相关规则无法命中" % gname,
+                    "detail": "以下规则依赖该组的最佳分/领先分，但该组当前没有任何通过健康门槛且未过期的节点：%s。"
+                    % "、".join(names[:8]),
+                    "setting": "规则画布 → 对应规则；设置 → ② 健康门槛 / ④ 数据新鲜度",
+                    "suggestion": "先解决该组节点不可用原因（见上方问题），或增加兜底规则。",
+                    "fixes": [],
+                }
+            )
+        # frozen groups
+        try:
+            for st in self.db.all_group_states():
+                frozen = st.get("frozen_until")
+                if frozen and int(frozen) > now and st.get("name") in groups:
+                    issues.append(
+                        {
+                            "id": "frozen:" + st["name"],
+                            "severity": "warning",
+                            "title": "%s 当前处于冻结中" % st["name"],
+                            "detail": "冻结到 %s；冻结期间自动评分和规则不会切换该组。"
+                            % time.strftime(
+                                "%Y-%m-%d %H:%M:%S",
+                                time.localtime(int(frozen)),
+                            ),
+                            "setting": "状态页 → 冻结组 → 解除冻结；设置 → ⑥ 冻结与干跑",
+                            "suggestion": "如果不是你手动切换后希望锁定的组，可以在状态页解除冻结。",
+                            "fixes": [],
+                        }
+                    )
+        except Exception:
+            pass
+        # health gate redundant restriction
+        if gate_enabled and int(gate.get("max_fail") or 0) > 0 and float(
+            gate.get("min_success_pct") or 100
+        ) >= 100:
+            issues.append(
+                {
+                    "id": "gate_pct_redundant",
+                    "severity": "info",
+                    "title": "允许失败次数被成功率 100% 覆盖",
+                    "detail": "健康门槛要求最近成功率 ≥100%，因此即使允许失败次数大于 0，实际仍然不允许任何失败。",
+                    "setting": "设置 → ② 健康门槛 → 最近成功率下限 / 允许失败次数",
+                    "suggestion": "如果想允许偶尔失败，把成功率下限降到 80–90% 左右。",
+                    "fixes": [],
+                }
+            )
+        # CF rules without usable CF data
+        rule_text = json.dumps(cfg.get("rules") or [], ensure_ascii=False)
+        if "cf_" in rule_text:
+            status = self.cf_status()
+            bad = []
+            if not status.get("enabled"):
+                bad.append("CF 统计未启用")
+            if not status.get("accounts"):
+                bad.append("未配置 CF 账户")
+            for acc in status.get("accounts") or []:
+                if acc.get("status") != "ok":
+                    bad.append("%s 状态=%s" % (acc.get("name"), acc.get("status")))
+            if bad:
+                issues.append(
+                    {
+                        "id": "cf_rules_data",
+                        "severity": "warning",
+                        "title": "规则用了 CF 指标，但 CF 数据不可用",
+                        "detail": "；".join(bad)
+                        + "。CF 规则在数据缺失/陈旧时不会触发。",
+                        "setting": "资源页 → CF 账户与连接负载（测试、刷新、检查 Token）",
+                        "suggestion": "在资源页测试 CF 只读连接并触发刷新，确认状态为正常。",
+                        "fixes": [],
+                    }
+                )
+        # db size warning
+        try:
+            dbc = cfg.get("database") or {}
+            max_mb = float(dbc.get("max_mb") or 100)
+            size_mb = self._db_size_mb()
+            if max_mb > 0 and size_mb / max_mb >= 0.8:
+                issues.append(
+                    {
+                        "id": "db_size",
+                        "severity": "warning",
+                        "title": "数据库接近大小上限",
+                        "detail": "当前 %.1f MB，上限 %d MB，已用 %.0f%%。"
+                        % (size_mb, max_mb, size_mb / max_mb * 100),
+                        "setting": "设置 → ⑫ 数据库与存储；资源页 → 资源控制与优化设置",
+                        "suggestion": "缩短样本/快照保留天数或适当调大数据库上限。",
+                        "fixes": [],
+                    }
+                )
+        except Exception:
+            pass
+        summary = {
+            "error": sum(1 for i in issues if i.get("severity") == "error"),
+            "warning": sum(1 for i in issues if i.get("severity") == "warning"),
+            "info": sum(1 for i in issues if i.get("severity") == "info"),
+        }
+        data = {
+            "ts": now,
+            "status": "error"
+            if summary["error"]
+            else ("warning" if summary["warning"] else "ok"),
+            "summary": summary,
+            "issues": issues,
+        }
+        self.diag_cache = (now, data)
+        return data
 
     def storage_info(self):
         dbc = self.cfg.data.get("database") or {}

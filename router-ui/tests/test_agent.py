@@ -632,5 +632,78 @@ class CloudflareAndLoadTest(unittest.TestCase):
         engine.db.close()
 
 
+class DiagnosticsTest(unittest.TestCase):
+    def _engine(self, cfg_patch=None):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        base = {
+            "data_dir": tmp,
+            "manage_all_groups": True,
+            "scoring": {
+                "score_mode": "window",
+                "window_minutes": 45,
+                "min_samples": 3,
+                "health_gate": {
+                    "enabled": True,
+                    "last_n": 6,
+                    "max_fail": 2,
+                    "min_success_pct": 60,
+                },
+            },
+            "sampling": {
+                "stale_minutes": 10,
+                "active": {"enabled": True, "stale_minutes": 10},
+            },
+        }
+        cfg.save(deep_merge(base, cfg_patch or {}))
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "test": {"all": ["n1"], "now": "n1", "type": "Selector"},
+            "n1": {"type": "Vmess"},
+        }
+        return engine
+
+    def _seq(self, engine, node, delays, spacing=650, end_age=30):
+        now = int(time.time())
+        url = engine.cfg.data["sampling"]["test_url"]
+        rows = []
+        total = len(delays)
+        for idx, delay in enumerate(delays):
+            ts = now - end_age - spacing * (total - 1 - idx)
+            rows.append((node, "", "p", url, ts, int(delay), 1, "kernel"))
+        engine.db.insert_samples(rows)
+
+    def test_gate_reasons_explain_insufficient_samples(self):
+        engine = self._engine()
+        self._seq(engine, "n1", [180, 190, 200, 210], spacing=650)
+        info = engine.compute_node_score("n1")
+        self.assertFalse(info["recent_pass"])
+        self.assertFalse(info["eligible"])
+        codes = [r["code"] for r in info["gate_reasons"]]
+        self.assertIn("insufficient_samples", codes)
+        self.assertIn("健康门槛", info["gate_reasons"][0]["setting"])
+        self.assertTrue(
+            any(r["code"] == "insufficient_samples" for r in info["ineligible_reasons"])
+        )
+        engine.db.close()
+
+    def test_config_diagnostics_detects_gate_deadlock(self):
+        engine = self._engine()
+        self._seq(engine, "n1", [180, 190, 200, 210], spacing=650)
+        data = engine.config_diagnostics()
+        self.assertEqual(data["status"], "error")
+        gate_issue = next(
+            i for i in data["issues"] if i["id"] == "gate_samples:test"
+        )
+        patch = gate_issue["fixes"][0]["patch"]
+        self.assertEqual(patch["scoring"]["health_gate"]["last_n"], 4)
+        self.assertEqual(patch["sampling"]["stale_minutes"], 15)
+        self.assertEqual(
+            engine._sample_gap_info(["n1"])["median_sec"], 650
+        )
+        engine.db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
