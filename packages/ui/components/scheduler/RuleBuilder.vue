@@ -356,6 +356,64 @@ const navRows = computed(() => {
   })
 })
 
+function discardRuleChanges(id: string) {
+  const index = rules.value.findIndex((rule) => rule.id === id)
+  if (index < 0) return
+  const savedJson = savedRuleMap.value[id]
+  if (!savedJson) {
+    if (!confirm('这条规则还没有保存过，放弃修改会移除它，是否继续？')) return
+    rules.value.splice(index, 1)
+    if (editingId.value === id) {
+      editingId.value = ''
+      viewMode.value = 'directory'
+    }
+    toast.success('已移除未保存的新规则（未写入路由器）')
+    refreshPreviews()
+    return
+  }
+  if (
+    !confirm(
+      '放弃这条规则未保存的修改，恢复为上次保存的内容？\n\n只恢复当前编辑中的草稿，不会写入路由器。',
+    )
+  ) {
+    return
+  }
+  const saved = JSON.parse(savedJson)
+  const targetIndex = savedOrder.value.indexOf(id)
+  rules.value.splice(index, 1)
+  rules.value.splice(
+    targetIndex < 0 ? index : Math.min(targetIndex, rules.value.length),
+    0,
+    saved,
+  )
+  toast.success('已放弃未保存修改，未保存标记已取消')
+  refreshPreviews()
+}
+
+function discardAllChanges() {
+  if (!dirtyIds.value.size) return
+  if (
+    !confirm(
+      `放弃全部 ${dirtyIds.value.size} 条规则的未保存修改，恢复为上次保存状态？\n\n新增但未保存的规则会被移除；不会写入路由器。`,
+    )
+  ) {
+    return
+  }
+  rules.value = savedOrder.value
+    .map((id) => savedRuleMap.value[id])
+    .filter(Boolean)
+    .map((text) => JSON.parse(text))
+  if (
+    editingId.value &&
+    !rules.value.some((rule) => rule.id === editingId.value)
+  ) {
+    editingId.value = ''
+    viewMode.value = 'directory'
+  }
+  toast.success('已放弃全部未保存修改，未保存标记已取消')
+  refreshPreviews()
+}
+
 function normalizeCondition(node: any, defaultGroup: string): any {
   if (!node || typeof node !== 'object') return { type: 'and', items: [] }
   if (node.type === 'ref')
@@ -799,6 +857,16 @@ onBeforeUnmount(() => {
       >
         展开规则导航
       </button>
+      <span v-if="dirtyIds.size" class="badge badge-xs badge-warning">
+        未保存 {{ dirtyIds.size }} 条
+      </span>
+      <button
+        v-if="dirtyIds.size"
+        class="btn btn-ghost text-warning btn-xs"
+        @click="discardAllChanges"
+      >
+        放弃全部修改
+      </button>
       <span class="text-xs text-base-content/50">
         运行时按“紧急 → 优先级 1–9（数字小优先）→
         列表顺序”排序；同级可多个，同级按列表从上到下。
@@ -863,6 +931,7 @@ onBeforeUnmount(() => {
               <span
                 v-if="dirtyIds.has(item.rule.id)"
                 class="badge shrink-0 badge-xs badge-warning"
+                title="有修改尚未保存；可在编辑页点“放弃此规则修改”或顶部“放弃全部修改”取消，无需保存"
               >
                 未保存
               </span>
@@ -1111,6 +1180,13 @@ onBeforeUnmount(() => {
             >
               未保存
             </span>
+            <button
+              v-if="currentEditingRule && dirtyIds.has(currentEditingRule.id)"
+              class="btn btn-ghost text-warning btn-xs"
+              @click="discardRuleChanges(currentEditingRule.id)"
+            >
+              放弃此规则修改
+            </button>
             <span v-if="currentEditingRule" class="badge badge-xs badge-info">
               P{{ currentEditingRule.priority || 5 }}
             </span>
