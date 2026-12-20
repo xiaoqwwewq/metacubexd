@@ -309,6 +309,20 @@ def make_handler(engine, static_dir):
                 return "每轮最多修改目标组数必须是数字"
             if mtargets < 1 or mtargets > 10:
                 return "每轮最多修改目标组数必须在 1–10 之间"
+            mstats = merged.get("node_stats") or {}
+            if mstats.get("path") is not None and not isinstance(mstats.get("path"), str):
+                return "节点长期统计数据库路径必须是字符串"
+            for key, label, low, high in (
+                ("max_mb", "节点长期统计数据库上限（MB）", 20, 5000),
+                ("raw_days", "节点长期统计原始样本保留（天）", 1, 90),
+                ("snapshot_days", "节点长期统计快照保留（天）", 1, 365),
+                ("hourly_days", "节点长期统计小时聚合保留（天）", 7, 3650),
+            ):
+                val = _num(mstats, key)
+                if val == "bad":
+                    return "%s必须是数字" % label
+                if val is not None and (val < low or val > high):
+                    return "%s必须在 %s–%s 之间" % (label, low, high)
             return None
 
         def do_OPTIONS(self):
@@ -578,6 +592,33 @@ def make_handler(engine, static_dir):
                             "mask": MASK,
                         }
                     )
+                if path == "/api/node-stats/overview":
+                    provider = (query.get("provider") or [""])[0]
+                    group = (query.get("group") or [""])[0]
+                    rng = int((query.get("range") or ["86400"])[0] or 0)
+                    sort = (query.get("sort") or ["score"])[0]
+                    q = (query.get("q") or [""])[0]
+                    limit = int((query.get("limit") or ["500"])[0] or 500)
+                    with engine.lock:
+                        return self._json(
+                            engine.node_stats.overview(
+                                provider=provider,
+                                group=group,
+                                range_sec=rng,
+                                sort=sort,
+                                q=q,
+                                limit=limit,
+                            )
+                        )
+                if path == "/api/node-stats/node":
+                    uid = (query.get("uid") or [""])[0]
+                    if not uid:
+                        return self._json({"error": "uid required"}, 400)
+                    rng = int((query.get("range") or ["86400"])[0] or 0)
+                    with engine.lock:
+                        return self._json(
+                            engine.node_stats.node_detail(uid, range_sec=rng)
+                        )
                 if path == "/api/config-center/overview":
                     with engine.lock:
                         disc = center.discover()

@@ -518,6 +518,51 @@ const cfRequestOptions = computed<Highcharts.Options>(() => {
   }
 })
 
+const cfRequestDeltaOptions = computed<Highcharts.Options>(() => {
+  const accounts = settings.value?.cloudflare?.accounts || []
+  const series = accounts
+    .filter((acc: any) => acc?.name)
+    .map((acc: any) => {
+      const rows = [...(cfHistory.value[acc.name] || [])].sort(
+        (a: any, b: any) => Number(a.ts) - Number(b.ts),
+      )
+      let prev: number | null = null
+      const buckets: Record<number, number> = {}
+      for (const row of rows) {
+        const ts = Number(row.ts || 0)
+        const requests = Number(row.requests || 0)
+        let delta = 0
+        if (prev !== null) {
+          delta = requests >= prev ? requests - prev : requests
+        }
+        prev = requests
+        if (delta > 0 && ts > 0) {
+          const key = Math.floor(ts / 600) * 600
+          buckets[key] = (buckets[key] || 0) + delta
+        }
+      }
+      return {
+        type: 'column',
+        name: `${acc.name} 请求数`,
+        data: Object.keys(buckets)
+          .map((k) => Number(k))
+          .sort((a, b) => a - b)
+          .map((k) => [k * 1000, buckets[k]]),
+      }
+    }) as Highcharts.SeriesOptionsType[]
+  return {
+    chart: { type: 'column', backgroundColor: 'transparent', height: 250 },
+    credits: { enabled: false },
+    title: { text: undefined },
+    xAxis: { type: 'datetime' },
+    yAxis: { title: { text: '每 10 分钟请求数' }, min: 0 },
+    tooltip: { shared: true, valueSuffix: ' 次' },
+    legend: { enabled: true },
+    plotOptions: { column: { pointPadding: 0.02, borderWidth: 0 } },
+    series,
+  }
+})
+
 const cfConnectionOptions = computed<Highcharts.Options>(() => {
   const provs = Object.keys(connStats.value || {})
   const series: Highcharts.SeriesOptionsType[] = []
@@ -1468,6 +1513,25 @@ onBeforeUnmount(() => {
               <div v-else class="py-6 text-center text-base-content/40">
                 等待连接采样（每 15 秒一次）
               </div>
+            </div>
+          </div>
+
+          <div
+            class="mt-4 rounded-2xl border border-base-content/10 bg-base-100/30 p-3"
+          >
+            <div class="mb-2 flex flex-wrap items-center gap-2 font-medium">
+              CF 各时间段请求数（每 10 分钟增量）
+              <span class="text-[11px] font-normal text-base-content/50">
+                柱越高表示该时间段请求越集中；跨天重置时按当天当前请求数计算。
+              </span>
+            </div>
+            <ChartBox
+              v-if="cfRequestDeltaOptions.series?.length"
+              :options="cfRequestDeltaOptions"
+              :height="250"
+            />
+            <div v-else class="py-6 text-center text-base-content/40">
+              保存账户并刷新后显示各时间段请求数
             </div>
           </div>
 

@@ -229,6 +229,14 @@ const autoSwitchAfterTest = (proxyGroups: ProxyType[]) => {
   }
 }
 
+const backendScores = computed<Record<string, number | null>>(() => {
+  const out: Record<string, number | null> = {}
+  for (const [name, info] of Object.entries(backendNodesStore.nodes || {})) {
+    if (info && typeof info.score === 'number') out[name] = info.score
+  }
+  return out
+})
+
 const renderProxies = computed(() =>
   proxiesStore.proxies.filter((proxy) => !proxy.hidden),
 )
@@ -272,6 +280,7 @@ function getSortedProxyNames(proxyGroup: ProxyType) {
     urlForLatencyTest: configStore.urlForLatencyTest,
     performanceData: nodeRecommendationStore.performanceData,
     scoringWeights: nodeRecommendationStore.scoringWeights,
+    backendScores: backendScores.value,
   })
 
   const available = filterProxiesByAvailability({
@@ -300,6 +309,7 @@ function getProviderProxyNames(
     urlForLatencyTest: configStore.urlForLatencyTest,
     performanceData: nodeRecommendationStore.performanceData,
     scoringWeights: nodeRecommendationStore.scoringWeights,
+    backendScores: backendScores.value,
   })
 
   return filterProxiesByName(sorted, configStore.proxiesGroupNameFilter)

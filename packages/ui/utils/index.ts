@@ -278,6 +278,7 @@ export function sortProxiesByOrderingType({
   urlForLatencyTest,
   performanceData,
   scoringWeights,
+  backendScores,
 }: {
   proxyNames: string[]
   orderingType: PROXIES_ORDERING_TYPE
@@ -288,6 +289,7 @@ export function sortProxiesByOrderingType({
   urlForLatencyTest: string
   performanceData?: Map<string, NodePerformanceData>
   scoringWeights?: ScoringWeights
+  backendScores?: Record<string, number | null | undefined>
 }) {
   if (orderingType === PROXIES_ORDERING_TYPE.NATURAL) {
     return proxyNames
@@ -304,8 +306,13 @@ export function sortProxiesByOrderingType({
     const isGroup = isProxyGroup?.(name) ?? false
     let score = 0
     if (needsScore) {
-      const data = performanceData?.get(name)
-      score = data ? calculateNodeScore(data, scoringWeights) : 0
+      const backendScore = backendScores?.[name]
+      if (typeof backendScore === 'number' && Number.isFinite(backendScore)) {
+        score = backendScore
+      } else {
+        const data = performanceData?.get(name)
+        score = data ? calculateNodeScore(data, scoringWeights) : 0
+      }
     }
     return { name, latency, isGroup, score }
   })

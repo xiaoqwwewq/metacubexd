@@ -632,6 +632,32 @@ class CloudflareAndLoadTest(unittest.TestCase):
         engine.db.close()
 
 
+class ProviderManualMigrationTest(unittest.TestCase):
+    def test_provider_manual_migrated_to_traffic_quotas(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        cfg.save(
+            {
+                "data_dir": tmp,
+                "providers_manual": {
+                    "cf456": {
+                        "total_gb": 100,
+                        "used_gb": 20,
+                        "expire_at": "2027-01-01",
+                    }
+                },
+            }
+        )
+        engine = Engine(cfg_path)
+        q = (engine.cfg.data.get("traffic_quotas") or {}).get("provider:cf456") or {}
+        self.assertEqual(q.get("monthly_limit_gb"), 100)
+        self.assertEqual(q.get("manual_used_monthly_gb"), 20)
+        self.assertEqual(q.get("expire_at"), "2027-01-01")
+        self.assertTrue(q.get("manual_monthly_key"))
+        engine.db.close()
+
+
 class DiagnosticsTest(unittest.TestCase):
     def _engine(self, cfg_patch=None):
         tmp = tempfile.mkdtemp()

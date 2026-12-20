@@ -1,0 +1,231 @@
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from agent.config import DEFAULT_CONFIG, deep_merge
+from agent.nodestats import NodeStats
+
+PROVIDER_YAML = """proxies:
+  - name: n1
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: pass-a
+  - name: n2
+    type: ss
+    server: 2.2.2.2
+    port: 443
+    cipher: aes-128-gcm
+    password: pass-b
+"""
+
+CONFIG_YAML = """proxy-providers:
+  cf:
+    type: file
+    path: ./cf.yaml
+    override:
+      additional-prefix: "cf-"
+"""
+
+
+class FakeCfg:
+    def __init__(self, data):
+        self.data = data
+
+
+class FakeEngine:
+    def __init__(self, tmp):
+        self.data_dir = tmp
+        self.proxies = {
+            "G": {
+                "all": ["cf-n1", "cf-n2"],
+                "now": "cf-n1",
+                "type": "Selector",
+            },
+            "H": {
+                "all": ["unmanaged"],
+                "now": "unmanaged",
+                "type": "Selector",
+            },
+            "cf-n1": {"type": "Shadowsocks"},
+            "cf-n2": {"type": "Shadowsocks"},
+            "unmanaged": {"type": "Shadowsocks"},
+        }
+        self.providers = {
+            "cf": {
+                "vehicleType": "HTTP",
+                "proxies": [
+                    {"name": "cf-n1", "type": "Shadowsocks"},
+                    {"name": "cf-n2", "type": "Shadowsocks"},
+                ],
+            }
+        }
+        data = deep_merge(
+            DEFAULT_CONFIG,
+            {
+                "data_dir": tmp,
+                "mihomo": {"config_path": os.path.join(tmp, "config.yaml")},
+                "provider_dir": tmp,
+                "scoring": {
+                    "weights": {"latency": 50, "stability": 30, "successRate": 20},
+                    "score_plan": "classic",
+                    "color": {"green_max_ms": 500, "yellow_max_ms": 1000},
+                },
+                "node_stats": {"enabled": True},
+            },
+        )
+        self.cfg = FakeCfg(data)
+
+    def groups(self):
+        return {k: v for k, v in self.proxies.items() if v.get("all")}
+
+    def group_enabled(self, name):
+        return name == "G"
+
+    def _node_provider_map(self):
+        return {"cf-n1": "cf", "cf-n2": "cf"}
+
+
+class NodeStatsTest(unittest.TestCase):
+    def _setup(self):
+        tmp = tempfile.mkdtemp()
+        self.provider_path = os.path.join(tmp, "cf.yaml")
+        self.config_path = os.path.join(tmp, "config.yaml")
+        with open(self.provider_path, "w", encoding="utf-8") as f:
+            f.write(PROVIDER_YAML)
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write(CONFIG_YAML)
+        engine = FakeEngine(tmp)
+        stats = NodeStats(engine)
+        return tmp, engine, stats
+
+    def test_only_enabled_group_nodes_and_cleanup_on_remove(self):
+        tmp, engine, stats = self._setup()
+        universe = stats.reconcile()
+        names = sorted(x["name"] for x in universe.values())
+        self.assertEqual(names, ["cf-n1", "cf-n2"])
+        now = int(time.time())
+        rows = [
+            ("cf-n1", "", "cf", "u", now + 1, 200, 1, "kernel"),
+            ("cf-n2", "", "cf", "u", now + 1, 700, 1, "kernel"),
+            ("unmanaged", "", "cf", "u", now + 1, 100, 1, "kernel"),
+        ]
+        self.assertEqual(stats.record_samples(rows), 2)
+        # remove cf-n2 from provider & group
+        with open(self.provider_path, "w", encoding="utf-8") as f:
+            f.write(
+                """proxies:
+  - name: n1
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: pass-a
+"""
+            )
+        engine.proxies["G"]["all"] = ["cf-n1"]
+        engine.providers["cf"]["proxies"] = [
+            {"name": "cf-n1", "type": "Shadowsocks"}
+        ]
+        universe2 = stats.reconcile()
+        self.assertEqual([x["name"] for x in universe2.values()], ["cf-n1"])
+        count = stats._conn.execute("SELECT COUNT(*) AS n FROM samples").fetchone()["n"]
+        self.assertEqual(count, 1)
+        ident = stats._conn.execute("SELECT COUNT(*) AS n FROM identities").fetchone()["n"]
+        self.assertEqual(ident, 1)
+        stats._conn.close()
+
+    def test_rename_keeps_history_but_config_change_resets(self):
+        tmp, engine, stats = self._setup()
+        u1 = stats.reconcile()
+        uid_n1 = next(uid for uid, v in u1.items() if v["name"] == "cf-n1")
+        now = int(time.time())
+        stats.record_samples(
+            [("cf-n1", "", "cf", "u", now + 1, 200, 1, "kernel")]
+        )
+        # rename n1 -> renamed with same connection params
+        with open(self.provider_path, "w", encoding="utf-8") as f:
+            f.write(PROVIDER_YAML.replace("  - name: n1", "  - name: renamed"))
+        engine.proxies["G"]["all"] = ["cf-renamed", "cf-n2"]
+        engine.providers["cf"]["proxies"][0]["name"] = "cf-renamed"
+        u2 = stats.reconcile()
+        renamed = next(v for v in u2.values() if v["name"] == "cf-renamed")
+        self.assertEqual(renamed["uid"], uid_n1)
+        count = stats._conn.execute(
+            "SELECT COUNT(*) AS n FROM samples WHERE uid=?", (uid_n1,)
+        ).fetchone()["n"]
+        self.assertEqual(count, 1)
+        # change connection params -> new uid and old history deleted
+        with open(self.provider_path, "w", encoding="utf-8") as f:
+            f.write(
+                PROVIDER_YAML.replace("  - name: n1", "  - name: renamed").replace(
+                    "server: 1.1.1.1", "server: 9.9.9.9"
+                )
+            )
+        u3 = stats.reconcile()
+        changed = next(v for v in u3.values() if v["name"] == "cf-renamed")
+        self.assertNotEqual(changed["uid"], uid_n1)
+        old_count = stats._conn.execute(
+            "SELECT COUNT(*) AS n FROM samples WHERE uid=?", (uid_n1,)
+        ).fetchone()["n"]
+        self.assertEqual(old_count, 0)
+        stats._conn.close()
+
+    def test_overview_ranking_and_detail_and_hourly(self):
+        tmp, engine, stats = self._setup()
+        universe = stats.reconcile()
+        uid1 = next(uid for uid, v in universe.items() if v["name"] == "cf-n1")
+        uid2 = next(uid for uid, v in universe.items() if v["name"] == "cf-n2")
+        now = int(time.time())
+        stats.record_samples(
+            [
+                ("cf-n1", "", "cf", "u", now + 1, 200, 1, "kernel"),
+                ("cf-n1", "", "cf", "u", now + 2, 300, 1, "kernel"),
+                ("cf-n2", "", "cf", "u", now + 1, 900, 1, "kernel"),
+                ("cf-n2", "", "cf", "u", now + 2, 0, 0, "kernel"),
+            ]
+        )
+        stats.record_snapshots(
+            now + 2,
+            [
+                {"node": "cf-n1", "score": 95, "latency": 90, "stability": 80, "success": 100, "samples": 2, "recent_pass": True, "base_score": 90, "color_string": "G G", "score_plan": "classic"},
+                {"node": "cf-n2", "score": 40, "latency": 30, "stability": 20, "success": 50, "samples": 2, "recent_pass": False, "base_score": 35, "color_string": "Y R", "score_plan": "classic"},
+            ],
+        )
+        ov = stats.overview(range_sec=86400)
+        self.assertTrue(ov["enabled"])
+        self.assertEqual(len(ov["ranking"]), 2)
+        self.assertEqual(ov["ranking"][0]["name"], "cf-n1")
+        self.assertEqual(ov["ranking"][0]["score"], 95)
+        self.assertEqual(ov["ranking"][0]["green_pct"], 100.0)
+        self.assertEqual(ov["ranking"][1]["name"], "cf-n2")
+        self.assertEqual(ov["ranking"][1]["success_pct"], 50.0)
+        self.assertEqual(len(ov["nav"]), 1)
+        self.assertEqual(ov["nav"][0]["provider"], "cf")
+        detail = stats.node_detail(uid1, range_sec=86400)
+        self.assertEqual(detail["series"]["mode"], "raw")
+        self.assertEqual(len(detail["series"]["samples"]), 2)
+        self.assertEqual(len(detail["series"]["snapshots"]), 1)
+        self.assertEqual(detail["summary"]["avg_delay"], 250.0)
+        self.assertEqual(detail["node"]["name"], "cf-n1")
+        # force hourly rollup + detail in hourly mode
+        stats.maintain(now=now + 5, force=True)
+        hourly = stats._conn.execute(
+            "SELECT * FROM hourly WHERE uid=?", (uid1,)
+        ).fetchone()
+        self.assertIsNotNone(hourly)
+        self.assertEqual(hourly["count"], 2)
+        detail_long = stats.node_detail(uid1, range_sec=0)
+        self.assertEqual(detail_long["series"]["mode"], "hourly")
+        self.assertGreaterEqual(len(detail_long["series"]["hourly"]), 1)
+        stats._conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

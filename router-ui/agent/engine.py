@@ -18,6 +18,7 @@ from .mihomo import (
     collect_samples,
 )
 from .notify import Notifier
+from .nodestats import NodeStats
 from .rules import compare, eval_condition, validate_rule
 
 BUILTIN_POLICIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
@@ -117,6 +118,7 @@ class Engine:
         m = self.cfg.data["mihomo"]
         self.client = Mihomo(m.get("base_url"), m.get("secret", ""))
         self.notifier = Notifier(self.cfg, self.db)
+        self._migrate_provider_manual_quota()
         self.lock = threading.RLock()
         self.proxies = {}
         self.providers = {}
@@ -163,6 +165,7 @@ class Engine:
         self.last_full_run = 0.0
         self._stop = threading.Event()
         self._thread = None
+        self.node_stats = NodeStats(self)
 
     # ---- lifecycle -----------------------------------------------------
     def start(self):
@@ -801,6 +804,11 @@ class Engine:
                 )
             collected = self.db.insert_samples(filled)
             self.providers = providers
+            try:
+                self.node_stats.reconcile()
+                self.node_stats.record_samples(filled)
+            except Exception:
+                pass
         except Exception as exc:
             errors.append("collect: %s" % exc)
         self.last_active_probe = now
@@ -895,6 +903,10 @@ class Engine:
                 cf_days=dbc.get("cf_days", 30),
                 connection_days=dbc.get("connection_days", 3),
             )
+            try:
+                self.node_stats.maintain(now)
+            except Exception:
+                pass
             self.last_prune = now
 
     # ---- data refresh ---------------------------------------------------
@@ -936,6 +948,11 @@ class Engine:
                 pass
         self.update_providers(providers)
         self.cleanup_pools()
+        try:
+            self.node_stats.reconcile()
+            self.node_stats.record_samples(filled)
+        except Exception:
+            pass
 
     def detect_manual(self, proxies):
         now_ts = int(time.time())
@@ -2196,6 +2213,49 @@ class Engine:
             return [scope_name] if scope_name else []
         return list(self.all_node_map().keys())
 
+    def _migrate_provider_manual_quota(self):
+        """One-way copy old settings.providers_manual values into traffic_quotas."""
+        try:
+            manual_all = self.cfg.data.get("providers_manual") or {}
+            if not isinstance(manual_all, dict) or not manual_all:
+                return
+            quotas = json.loads(
+                json.dumps(self.cfg.data.get("traffic_quotas") or {})
+            )
+            changed = False
+            for name, info in manual_all.items():
+                if not isinstance(info, dict):
+                    continue
+                key = "provider:%s" % name
+                quota = dict(quotas.get(key) or {})
+                try:
+                    total_gb = float(info.get("total_gb") or 0)
+                except Exception:
+                    total_gb = 0
+                try:
+                    used_gb = float(info.get("used_gb") or 0)
+                except Exception:
+                    used_gb = 0
+                expire_at = info.get("expire_at") or ""
+                if total_gb > 0 and not quota.get("monthly_limit_gb"):
+                    quota["monthly_limit_gb"] = total_gb
+                    changed = True
+                if expire_at and not quota.get("expire_at"):
+                    quota["expire_at"] = expire_at
+                    changed = True
+                if used_gb > 0 and not quota.get("manual_used_monthly_gb"):
+                    reset_day = quota.get("reset_day") or 1
+                    start_key, _end = self.month_window(reset_day)
+                    quota["manual_used_monthly_gb"] = used_gb
+                    quota["manual_monthly_key"] = start_key
+                    changed = True
+                if quota:
+                    quotas[key] = quota
+            if changed:
+                self.cfg.update({"traffic_quotas": quotas})
+        except Exception:
+            pass
+
     # ---- traffic / quota ------------------------------------------------
     def month_window(self, reset_day=1):
         today = datetime.date.today()
@@ -2553,6 +2613,7 @@ class Engine:
         self.last_node_snapshots = now
         groups = self.groups()
         rows = []
+        stats_rows = []
         for node in self.all_node_map():
             if node in groups or is_builtin(node):
                 continue
@@ -2577,8 +2638,33 @@ class Engine:
                     info.get("score_plan") or "",
                 )
             )
+            stats_rows.append(
+                {
+                    "node": node,
+                    "score": info["score"],
+                    "latency": info["latency"],
+                    "stability": info["stability"],
+                    "success": info["success"],
+                    "samples": info["samples"],
+                    "recent_pass": info.get("recent_pass"),
+                    "base_score": info.get("base_score"),
+                    "color_string": info.get("color_string") or "",
+                    "color_adj": info.get("color_adj"),
+                    "color_quality": info.get("color_quality"),
+                    "only_fallback": info.get("only_fallback"),
+                    "score_plan": info.get("score_plan") or "",
+                    "median_ms": info.get("median_ms"),
+                    "cv": info.get("cv"),
+                    "success_pct": info.get("success_pct"),
+                }
+            )
         if rows:
             self.db.insert_node_snapshots(rows)
+        if stats_rows:
+            try:
+                self.node_stats.record_snapshots(now, stats_rows)
+            except Exception:
+                pass
 
     def group_connection_count(self, name):
         return sum(self.connections_cache.get(n, 0) for n in self._leaf_names(name))

@@ -99,6 +99,14 @@ DEFAULT_CONFIG = {
         "cf_days": 30,
         "connection_days": 3,
     },
+    "node_stats": {
+        "enabled": True,
+        "path": "",
+        "max_mb": 200,
+        "raw_days": 7,
+        "snapshot_days": 30,
+        "hourly_days": 365,
+    },
     "cloudflare": {
         "enabled": True,
         "poll_seconds": 300,

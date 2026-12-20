@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { MobileNavReselectDetail } from '~/constants'
 import {
+  IconAdjustmentsAlt,
   IconChartAreaLine,
   IconFileStack,
   IconGlobe,
@@ -32,6 +33,7 @@ const rightPrimaryItems = computed(() => primaryItems.value.slice(2, 4))
 // Secondary items in the FAB popup
 const secondaryItems = computed(() => {
   const items = [
+    { href: '/scheduler', name: t('scheduler'), icon: IconAdjustmentsAlt },
     { href: '/traffic', name: t('dataUsage'), icon: IconChartAreaLine },
     { href: '/logs', name: t('logs'), icon: IconFileStack },
     { href: '/config', name: t('config'), icon: IconSettings },

@@ -15,9 +15,9 @@ function shortLabel(type: PROXIES_ORDERING_TYPE): string {
     case PROXIES_ORDERING_TYPE.LATENCY_DESC:
       return `${t('latency')} ↓`
     case PROXIES_ORDERING_TYPE.QUALITY_ASC:
-      return `${t('quality')} ↑`
+      return '智能评分 ↑'
     case PROXIES_ORDERING_TYPE.QUALITY_DESC:
-      return `${t('quality')} ↓`
+      return '智能评分 ↓'
     case PROXIES_ORDERING_TYPE.NAME_ASC:
       return `${t('name')} A-Z`
     case PROXIES_ORDERING_TYPE.NAME_DESC:

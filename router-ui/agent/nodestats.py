@@ -1,0 +1,1289 @@
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import time
+
+from .mihomo import provider_file_map
+from .vendor import yaml
+
+BUILTIN_POLICIES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
+
+
+def is_builtin(name):
+    return (name or "").strip().upper() in BUILTIN_POLICIES
+
+
+SENSITIVE_NODE_KEYS = {
+    "password",
+    "uuid",
+    "auth",
+    "auth-str",
+    "auth_str",
+    "obfs-password",
+    "private-key",
+    "pre-shared-key",
+    "psk",
+    "short-id",
+    "token",
+    "secret",
+}
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS identities (
+  uid TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  config_fp TEXT NOT NULL,
+  node_info TEXT NOT NULL DEFAULT '{}',
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_identities_provider ON identities(provider);
+
+CREATE TABLE IF NOT EXISTS samples (
+  uid TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  delay INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT '',
+  color TEXT NOT NULL DEFAULT 'R',
+  PRIMARY KEY (uid, ts, source, delay)
+);
+CREATE INDEX IF NOT EXISTS idx_ns_samples_uid_ts ON samples(uid, ts);
+CREATE INDEX IF NOT EXISTS idx_ns_samples_ts ON samples(ts);
+
+CREATE TABLE IF NOT EXISTS scoring_versions (
+  hash TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  meta TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+  uid TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  score REAL,
+  base_score REAL,
+  latency_score REAL,
+  stability_score REAL,
+  success_score REAL,
+  samples INTEGER,
+  recent_pass INTEGER,
+  color TEXT DEFAULT '',
+  color_adj REAL,
+  color_quality REAL,
+  only_fallback INTEGER DEFAULT 0,
+  score_plan TEXT DEFAULT '',
+  median_ms REAL,
+  cv REAL,
+  success_pct REAL,
+  scoring_hash TEXT DEFAULT '',
+  PRIMARY KEY (uid, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_ns_snapshots_uid_ts ON snapshots(uid, ts);
+CREATE INDEX IF NOT EXISTS idx_ns_snapshots_ts ON snapshots(ts);
+
+CREATE TABLE IF NOT EXISTS hourly (
+  uid TEXT NOT NULL,
+  hour INTEGER NOT NULL,
+  count INTEGER DEFAULT 0,
+  ok_count INTEGER DEFAULT 0,
+  green INTEGER DEFAULT 0,
+  yellow INTEGER DEFAULT 0,
+  red INTEGER DEFAULT 0,
+  avg_delay REAL,
+  min_delay REAL,
+  max_delay REAL,
+  avg_score REAL,
+  min_score REAL,
+  max_score REAL,
+  avg_latency_score REAL,
+  avg_stability_score REAL,
+  avg_success_score REAL,
+  PRIMARY KEY (uid, hour)
+);
+CREATE INDEX IF NOT EXISTS idx_ns_hourly_hour ON hourly(hour);
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+"""
+
+
+def _sanitize_node(node):
+    if not isinstance(node, dict):
+        return {}
+    out = {}
+    for key, value in node.items():
+        low = str(key).lower()
+        if low in SENSITIVE_NODE_KEYS or "password" in low or "private" in low:
+            continue
+        if low in ("name", "type", "server", "port", "network", "tls", "sni", "servername", "udp", "flow", "cipher", "alpn", "skip-cert-verify", "client-fingerprint"):
+            out[key] = value
+        elif low in ("ws-opts", "grpc-opts", "h2-opts", "http-opts", "reality-opts"):
+            if isinstance(value, dict):
+                sub = {}
+                for sk, sv in value.items():
+                    sl = str(sk).lower()
+                    if sl in ("path", "host", "headers", "mode", "service-name", "authority"):
+                        if sl == "headers" and isinstance(sv, dict):
+                            sub[sk] = {
+                                hk: hv
+                                for hk, hv in sv.items()
+                                if "auth" not in str(hk).lower()
+                            }
+                        else:
+                            sub[sk] = sv
+                out[key] = sub
+    return out
+
+
+def _node_fingerprint(provider, node):
+    clean = {}
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if str(key) == "name":
+                continue
+            clean[str(key)] = value
+    raw = json.dumps(
+        [str(provider or ""), clean],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+class NodeStats:
+    def __init__(self, engine):
+        self.engine = engine
+        self.lock = threading.RLock()
+        self._provider_cache = {}
+        self._provider_cache_key = None
+        self._universe = {}
+        self._node_to_uid = {}
+        self._last_maintain = 0
+        self._conn = None
+        self._db_path_used = None
+        self._ensure_db()
+
+    # ---------------- config / db ----------------
+    def cfg(self):
+        return self.engine.cfg.data.get("node_stats") or {}
+
+    def enabled(self):
+        return bool(self.cfg().get("enabled", True))
+
+    def db_path(self):
+        path = (self.cfg().get("path") or "").strip()
+        if not path:
+            path = os.path.join(self.engine.data_dir, "node_stats.db")
+        return os.path.abspath(path)
+
+    def _ensure_db(self):
+        path = self.db_path()
+        if self._conn is not None and self._db_path_used == path:
+            return
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA)
+        conn.commit()
+        self._conn = conn
+        self._db_path_used = path
+
+    def info(self):
+        self._ensure_db()
+        path = self.db_path()
+        size_mb = 0.0
+        try:
+            size_mb = round(os.path.getsize(path) / 1048576.0, 2)
+        except Exception:
+            pass
+        cfg = self.cfg()
+        counts = {"identities": 0, "samples": 0, "snapshots": 0, "hourly": 0}
+        try:
+            for table in counts:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM %s" % table
+                ).fetchone()
+                counts[table] = int(row["n"] or 0)
+        except Exception:
+            pass
+        return {
+            "enabled": self.enabled(),
+            "path": path,
+            "size_mb": size_mb,
+            "max_mb": int(cfg.get("max_mb") or 200),
+            "raw_days": int(cfg.get("raw_days") or 7),
+            "snapshot_days": int(cfg.get("snapshot_days") or 30),
+            "hourly_days": int(cfg.get("hourly_days") or 365),
+            "counts": counts,
+        }
+
+    # ---------------- node config / universe ----------------
+    def _load_provider_nodes(self):
+        cfg = self.engine.cfg.data
+        config_path = (cfg.get("mihomo") or {}).get("config_path") or "/cus/mihomo/config.yaml"
+        provider_dir = cfg.get("provider_dir") or "/cus/mihomo/proxy_providers"
+        files = provider_file_map(config_path)
+        key_parts = [config_path]
+
+        def _file_sig(path):
+            try:
+                with open(path, "rb") as fh:
+                    return hashlib.md5(fh.read()).hexdigest()
+            except Exception:
+                return ""
+
+        key_parts.append(_file_sig(config_path))
+        for pname in sorted(files):
+            path = files[pname].get("path") or os.path.join(
+                provider_dir, pname + ".yaml"
+            )
+            key_parts.append((pname, path, _file_sig(path)))
+        key = tuple(key_parts)
+        if key == self._provider_cache_key:
+            return self._provider_cache
+        mapping = {}
+        # manual proxies from config.yaml
+        try:
+            with open(config_path, "r", encoding="utf-8", errors="replace") as f:
+                conf = yaml.safe_load(f) or {}
+            if isinstance(conf, dict):
+                for node in conf.get("proxies") or []:
+                    if isinstance(node, dict) and node.get("name"):
+                        mapping[str(node["name"])] = {
+                            "provider": "",
+                            "node": node,
+                        }
+        except Exception:
+            pass
+        # provider files
+        for pname, meta in files.items():
+            path = meta.get("path") or os.path.join(provider_dir, pname + ".yaml")
+            prefix = meta.get("prefix") or ""
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    raw = yaml.safe_load(f) or {}
+            except Exception:
+                continue
+            if isinstance(raw, dict):
+                nodes = raw.get("proxies") or []
+            elif isinstance(raw, list):
+                nodes = raw
+            else:
+                nodes = []
+            for node in nodes:
+                if not isinstance(node, dict) or not node.get("name"):
+                    continue
+                api_name = prefix + str(node.get("name"))
+                mapping[api_name] = {"provider": pname, "node": node}
+                mapping.setdefault(str(node.get("name")), {"provider": pname, "node": node})
+        # fallback current providers (API only, no full credentials)
+        for pname, provider in (self.engine.providers or {}).items():
+            if provider.get("vehicleType") == "Compatible":
+                continue
+            for item in provider.get("proxies") or []:
+                name = item.get("name")
+                if name and name not in mapping:
+                    mapping[name] = {
+                        "provider": pname,
+                        "node": {"name": name, "type": item.get("type", "")},
+                    }
+        self._provider_cache = mapping
+        self._provider_cache_key = key
+        return mapping
+
+    def _enabled_groups(self):
+        out = []
+        try:
+            for name, group in self.engine.groups().items():
+                if name == "GLOBAL":
+                    continue
+                if self.engine.group_enabled(name):
+                    out.append(name)
+        except Exception:
+            return []
+        return out
+
+    def _collect_group_leaves(self, gname, proxies, groups, seen, depth=0):
+        if depth > 6 or gname in seen:
+            return []
+        seen = seen | {gname}
+        group = proxies.get(gname) or {}
+        if not group.get("all"):
+            return [] if gname in groups else [gname]
+        out = []
+        for member in group.get("all") or []:
+            if not member or is_builtin(member):
+                continue
+            if member in groups:
+                out.extend(
+                    self._collect_group_leaves(
+                        member, proxies, groups, seen, depth + 1
+                    )
+                )
+            else:
+                out.append(member)
+        return out
+
+    def current_universe(self):
+        proxies = self.engine.proxies or {}
+        groups = self.engine.groups()
+        if not proxies or not groups:
+            return {}
+        provider_map = {}
+        try:
+            provider_map = self.engine._node_provider_map()
+        except Exception:
+            provider_map = {}
+        file_map = self._load_provider_nodes()
+        enabled_groups = self._enabled_groups()
+        node_groups = {}
+        for gname in enabled_groups:
+            for leaf in self._collect_group_leaves(gname, proxies, groups, set()):
+                if not leaf or is_builtin(leaf) or leaf in groups:
+                    continue
+                node_groups.setdefault(leaf, [])
+                if gname not in node_groups[leaf]:
+                    node_groups[leaf].append(gname)
+        universe = {}
+        for name, glist in node_groups.items():
+            info = file_map.get(name) or {}
+            node = info.get("node") or {}
+            provider = info.get("provider") or provider_map.get(name, "")
+            if not node:
+                proxy = proxies.get(name) or {}
+                node = {"name": name, "type": proxy.get("type", "")}
+            fp = _node_fingerprint(provider, node)
+            uid = hashlib.sha1(
+                ("%s|%s" % (provider, fp)).encode("utf-8")
+            ).hexdigest()[:24]
+            universe[uid] = {
+                "uid": uid,
+                "provider": provider,
+                "name": name,
+                "config_fp": fp,
+                "node_info": _sanitize_node(node),
+                "groups": sorted(glist),
+            }
+        return universe
+
+    def _current_nodes(self, enabled_only=True):
+        proxies = self.engine.proxies or {}
+        groups = self.engine.groups()
+        out = set()
+        try:
+            for gname, group in (proxies or {}).items():
+                if not group.get("all"):
+                    continue
+                if gname != "GLOBAL" and enabled_only and not self.engine.group_enabled(gname):
+                    continue
+                now = group.get("now")
+                if now and not is_builtin(now):
+                    out.add(now)
+        except Exception:
+            pass
+        return out
+
+    def reconcile(self):
+        if not self.enabled():
+            return {}
+        self._ensure_db()
+        with self.lock:
+            universe = self.current_universe()
+            if not self.engine.proxies:
+                return universe
+            now = int(time.time())
+            current_uids = set(universe.keys())
+            try:
+                existing = {
+                    row["uid"]: dict(row)
+                    for row in self._conn.execute("SELECT * FROM identities")
+                }
+            except Exception:
+                existing = {}
+            for uid, item in universe.items():
+                info_json = json.dumps(item["node_info"], ensure_ascii=False)
+                if uid in existing:
+                    old = existing[uid]
+                    changed = (
+                        old.get("name") != item["name"]
+                        or old.get("node_info") != info_json
+                    )
+                    self._conn.execute(
+                        "UPDATE identities SET provider=?, name=?, node_info=?, last_seen=?, updated_at=CASE WHEN ? THEN ? ELSE updated_at END WHERE uid=?",
+                        (
+                            item["provider"],
+                            item["name"],
+                            info_json,
+                            now,
+                            now if changed else 0,
+                            now,
+                            uid,
+                        ),
+                    )
+                else:
+                    self._conn.execute(
+                        "INSERT INTO identities(uid,provider,name,config_fp,node_info,first_seen,last_seen,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            uid,
+                            item["provider"],
+                            item["name"],
+                            item["config_fp"],
+                            info_json,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+            stale = [uid for uid in existing if uid not in current_uids]
+            for uid in stale:
+                self._delete_uid(uid)
+            self._conn.commit()
+            self._universe = universe
+            self._node_to_uid = {
+                item["name"]: uid for uid, item in universe.items()
+            }
+            return universe
+
+    def _delete_uid(self, uid):
+        for table in ("samples", "snapshots", "hourly", "identities"):
+            try:
+                self._conn.execute("DELETE FROM %s WHERE uid=?" % table, (uid,))
+            except Exception:
+                pass
+
+    # ---------------- recording ----------------
+    def _color_for(self, delay, ok):
+        try:
+            color_cfg = (self.engine.cfg.data.get("scoring") or {}).get("color") or {}
+            green = float(color_cfg.get("green_max_ms") or 500)
+            yellow = float(color_cfg.get("yellow_max_ms") or 1000)
+        except Exception:
+            green, yellow = 500.0, 1000.0
+        try:
+            delay_val = int(delay or 0)
+        except Exception:
+            delay_val = 0
+        if not ok or delay_val <= 0:
+            return "R"
+        if delay_val <= green:
+            return "G"
+        if delay_val <= yellow:
+            return "Y"
+        return "R"
+
+    def record_samples(self, filled):
+        if not self.enabled():
+            return 0
+        self._ensure_db()
+        with self.lock:
+            if not self._node_to_uid:
+                self.reconcile()
+            if not self._node_to_uid:
+                return 0
+            existing = {}
+            try:
+                for row in self._conn.execute(
+                    "SELECT uid, first_seen FROM identities"
+                ):
+                    existing[row["uid"]] = int(row["first_seen"] or 0)
+            except Exception:
+                pass
+            inserted = 0
+            for row in filled or []:
+                try:
+                    node, _fp, _provider, _url, ts, delay, ok, source = row
+                except Exception:
+                    continue
+                uid = self._node_to_uid.get(node)
+                if not uid:
+                    continue
+                try:
+                    ts = int(ts)
+                    delay = int(delay or 0)
+                    ok = 1 if ok else 0
+                except Exception:
+                    continue
+                first_seen = existing.get(uid, 0)
+                if first_seen and ts < first_seen - 5:
+                    continue
+                color = self._color_for(delay, ok)
+                try:
+                    cur = self._conn.execute(
+                        "INSERT OR IGNORE INTO samples(uid,ts,delay,ok,source,color) VALUES(?,?,?,?,?,?)",
+                        (uid, ts, delay, ok, str(source or ""), color),
+                    )
+                    inserted += cur.rowcount
+                except Exception:
+                    continue
+            if inserted:
+                self._conn.commit()
+            return inserted
+
+    def scoring_context(self):
+        scoring = self.engine.cfg.data.get("scoring") or {}
+        ctx = {
+            "weights": scoring.get("weights"),
+            "score_plan": scoring.get("score_plan"),
+            "qualified_score": scoring.get("qualified_score"),
+            "min_samples": scoring.get("min_samples"),
+            "window_minutes": scoring.get("window_minutes"),
+            "score_mode": scoring.get("score_mode"),
+            "recent_n": scoring.get("recent_n"),
+            "health_gate": scoring.get("health_gate"),
+            "color": scoring.get("color"),
+        }
+        raw = json.dumps(ctx, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16], ctx
+
+    def record_snapshots(self, now, rows):
+        if not self.enabled() or not rows:
+            return 0
+        self._ensure_db()
+        with self.lock:
+            if not self._node_to_uid:
+                self.reconcile()
+            if not self._node_to_uid:
+                return 0
+            version_hash, ctx = self.scoring_context()
+            try:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO scoring_versions(hash,created_at,meta) VALUES(?,?,?)",
+                    (version_hash, int(now), json.dumps(ctx, ensure_ascii=False)),
+                )
+            except Exception:
+                pass
+            inserted = 0
+            for row in rows or []:
+                node = row.get("node")
+                uid = self._node_to_uid.get(node)
+                if not uid:
+                    continue
+                try:
+                    cur = self._conn.execute(
+                        """INSERT OR REPLACE INTO snapshots(
+                          uid,ts,score,base_score,latency_score,stability_score,success_score,
+                          samples,recent_pass,color,color_adj,color_quality,only_fallback,
+                          score_plan,median_ms,cv,success_pct,scoring_hash
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            uid,
+                            int(now),
+                            row.get("score"),
+                            row.get("base_score"),
+                            row.get("latency"),
+                            row.get("stability"),
+                            row.get("success"),
+                            row.get("samples"),
+                            1 if row.get("recent_pass") else 0,
+                            row.get("color_string") or "",
+                            row.get("color_adj"),
+                            row.get("color_quality"),
+                            1 if row.get("only_fallback") else 0,
+                            row.get("score_plan") or "",
+                            row.get("median_ms"),
+                            row.get("cv"),
+                            row.get("success_pct"),
+                            version_hash,
+                        ),
+                    )
+                    inserted += cur.rowcount
+                except Exception:
+                    continue
+            if inserted:
+                self._conn.commit()
+            return inserted
+
+    # ---------------- maintenance / cleanup ----------------
+    def maintain(self, now=None, force=False):
+        now = int(now or time.time())
+        if not force and now - self._last_maintain < 300:
+            return {}
+        if not self.enabled():
+            return {}
+        self._ensure_db()
+        self._last_maintain = now
+        with self.lock:
+            try:
+                self._rollup_hourly(now)
+            except Exception:
+                pass
+            try:
+                return self._prune(now)
+            except Exception:
+                return {}
+
+    def _rollup_hourly(self, now):
+        since = now - 3 * 3600
+        rows = {}
+        for r in self._conn.execute(
+            """SELECT uid, (ts/3600)*3600 AS hour, COUNT(*) AS count,
+                      SUM(ok) AS ok_count,
+                      SUM(CASE WHEN color='G' THEN 1 ELSE 0 END) AS green,
+                      SUM(CASE WHEN color='Y' THEN 1 ELSE 0 END) AS yellow,
+                      SUM(CASE WHEN color='R' THEN 1 ELSE 0 END) AS red,
+                      AVG(CASE WHEN ok=1 AND delay>0 THEN delay END) AS avg_delay,
+                      MIN(CASE WHEN ok=1 AND delay>0 THEN delay END) AS min_delay,
+                      MAX(CASE WHEN ok=1 AND delay>0 THEN delay END) AS max_delay
+               FROM samples WHERE ts>=? GROUP BY uid, hour""",
+            (since,),
+        ):
+            key = (r["uid"], int(r["hour"]))
+            rows[key] = {
+                "count": int(r["count"] or 0),
+                "ok_count": int(r["ok_count"] or 0),
+                "green": int(r["green"] or 0),
+                "yellow": int(r["yellow"] or 0),
+                "red": int(r["red"] or 0),
+                "avg_delay": r["avg_delay"],
+                "min_delay": r["min_delay"],
+                "max_delay": r["max_delay"],
+                "avg_score": None,
+                "min_score": None,
+                "max_score": None,
+                "avg_latency_score": None,
+                "avg_stability_score": None,
+                "avg_success_score": None,
+            }
+        for r in self._conn.execute(
+            """SELECT uid, (ts/3600)*3600 AS hour, AVG(score) AS avg_score,
+                      MIN(score) AS min_score, MAX(score) AS max_score,
+                      AVG(latency_score) AS avg_latency_score,
+                      AVG(stability_score) AS avg_stability_score,
+                      AVG(success_score) AS avg_success_score
+               FROM snapshots WHERE ts>=? GROUP BY uid, hour""",
+            (since,),
+        ):
+            key = (r["uid"], int(r["hour"]))
+            item = rows.setdefault(
+                key,
+                {
+                    "count": 0,
+                    "ok_count": 0,
+                    "green": 0,
+                    "yellow": 0,
+                    "red": 0,
+                    "avg_delay": None,
+                    "min_delay": None,
+                    "max_delay": None,
+                },
+            )
+            item.update(
+                {
+                    "avg_score": r["avg_score"],
+                    "min_score": r["min_score"],
+                    "max_score": r["max_score"],
+                    "avg_latency_score": r["avg_latency_score"],
+                    "avg_stability_score": r["avg_stability_score"],
+                    "avg_success_score": r["avg_success_score"],
+                }
+            )
+        for (uid, hour), item in rows.items():
+            self._conn.execute(
+                """INSERT OR REPLACE INTO hourly(
+                  uid,hour,count,ok_count,green,yellow,red,avg_delay,min_delay,max_delay,
+                  avg_score,min_score,max_score,avg_latency_score,avg_stability_score,avg_success_score
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    uid,
+                    hour,
+                    item.get("count") or 0,
+                    item.get("ok_count") or 0,
+                    item.get("green") or 0,
+                    item.get("yellow") or 0,
+                    item.get("red") or 0,
+                    item.get("avg_delay"),
+                    item.get("min_delay"),
+                    item.get("max_delay"),
+                    item.get("avg_score"),
+                    item.get("min_score"),
+                    item.get("max_score"),
+                    item.get("avg_latency_score"),
+                    item.get("avg_stability_score"),
+                    item.get("avg_success_score"),
+                ),
+            )
+        self._conn.commit()
+
+    def _prune(self, now):
+        cfg = self.cfg()
+        raw_days = max(1, int(cfg.get("raw_days") or 7))
+        snap_days = max(1, int(cfg.get("snapshot_days") or 30))
+        hourly_days = max(1, int(cfg.get("hourly_days") or 365))
+        max_mb = max(10, int(cfg.get("max_mb") or 200))
+        deleted = {"samples": 0, "snapshots": 0, "hourly": 0}
+        cur = self._conn.execute(
+            "DELETE FROM samples WHERE ts < ?", (now - raw_days * 86400,)
+        )
+        deleted["samples"] += cur.rowcount or 0
+        cur = self._conn.execute(
+            "DELETE FROM snapshots WHERE ts < ?", (now - snap_days * 86400,)
+        )
+        deleted["snapshots"] += cur.rowcount or 0
+        cur = self._conn.execute(
+            "DELETE FROM hourly WHERE hour < ?", (now - hourly_days * 86400,)
+        )
+        deleted["hourly"] += cur.rowcount or 0
+        self._conn.commit()
+        path = self.db_path()
+        max_bytes = max_mb * 1024 * 1024
+        attempts = 0
+        while attempts < 12:
+            attempts += 1
+            try:
+                size = os.path.getsize(path)
+            except Exception:
+                size = 0
+            if size <= max_bytes:
+                break
+            trimmed = 0
+            for table, col in (
+                ("samples", "ts"),
+                ("snapshots", "ts"),
+                ("hourly", "hour"),
+            ):
+                try:
+                    total = self._conn.execute(
+                        "SELECT COUNT(*) AS n FROM %s" % table
+                    ).fetchone()["n"]
+                    if total < 20:
+                        continue
+                    limit = max(10, int(total * 0.25))
+                    cur = self._conn.execute(
+                        "DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s ORDER BY %s ASC LIMIT ?)"
+                        % (table, table, col),
+                        (limit,),
+                    )
+                    trimmed += cur.rowcount or 0
+                    deleted[table] += cur.rowcount or 0
+                except Exception:
+                    continue
+            self._conn.commit()
+            if trimmed == 0:
+                break
+            try:
+                self._conn.execute("VACUUM")
+            except Exception:
+                pass
+        deleted["size_mb"] = round(
+            (os.path.getsize(path) if os.path.exists(path) else 0) / 1048576.0,
+            2,
+        )
+        return deleted
+
+    # ---------------- queries ----------------
+    def _raw_stats(self, since):
+        out = {}
+        rows = self._conn.execute(
+            """SELECT uid, COUNT(*) AS n, SUM(ok) AS ok_count,
+                      AVG(CASE WHEN ok=1 AND delay>0 THEN delay END) AS avg_delay,
+                      AVG(CASE WHEN ok=1 AND delay>0 THEN delay*delay END) AS avg_delay2,
+                      SUM(CASE WHEN color='G' THEN 1 ELSE 0 END) AS green,
+                      SUM(CASE WHEN color='Y' THEN 1 ELSE 0 END) AS yellow,
+                      SUM(CASE WHEN color='R' THEN 1 ELSE 0 END) AS red,
+                      MAX(ts) AS last_ts
+               FROM samples WHERE ts>=? GROUP BY uid""",
+            (since,),
+        )
+        for r in rows:
+            out[r["uid"]] = dict(r)
+        return out
+
+    def _hourly_stats(self, since_hour):
+        out = {}
+        rows = self._conn.execute(
+            """SELECT uid,
+                      SUM(count) AS n, SUM(ok_count) AS ok_count,
+                      SUM(avg_delay * ok_count) AS delay_sum,
+                      SUM(green) AS green, SUM(yellow) AS yellow, SUM(red) AS red,
+                      MAX(hour+3600) AS last_ts
+               FROM hourly WHERE hour>=? GROUP BY uid""",
+            (since_hour,),
+        )
+        for r in rows:
+            d = dict(r)
+            ok = d.get("ok_count") or 0
+            d["avg_delay"] = (
+                (d.get("delay_sum") or 0) / ok if ok else None
+            )
+            d["avg_delay2"] = None
+            out[r["uid"]] = d
+        return out
+
+    def _snapshot_stats(self, since):
+        out = {}
+        rows = self._conn.execute(
+            """SELECT uid, AVG(score) AS avg_score,
+                      AVG(latency_score) AS avg_latency_score,
+                      AVG(stability_score) AS avg_stability_score,
+                      AVG(success_score) AS avg_success_score,
+                      COUNT(*) AS snap_count
+               FROM snapshots WHERE ts>=? GROUP BY uid""",
+            (since,),
+        )
+        for r in rows:
+            out[r["uid"]] = dict(r)
+        return out
+
+    def _latest_snapshots(self):
+        out = {}
+        rows = self._conn.execute(
+            """SELECT s.* FROM snapshots s
+               JOIN (SELECT uid, MAX(ts) AS mts FROM snapshots GROUP BY uid) t
+               ON s.uid=t.uid AND s.ts=t.mts"""
+        )
+        for r in rows:
+            out[r["uid"]] = dict(r)
+        return out
+
+    def _identity_map(self):
+        return {
+            row["uid"]: dict(row)
+            for row in self._conn.execute("SELECT * FROM identities")
+        }
+
+    def overview(
+        self,
+        provider="",
+        group="",
+        range_sec=86400,
+        sort="score",
+        q="",
+        limit=500,
+    ):
+        if not self.enabled():
+            return {
+                "enabled": False,
+                "info": self.info(),
+                "ranking": [],
+                "nav": [],
+                "providers": [],
+                "groups": [],
+            }
+        self._ensure_db()
+        with self.lock:
+            universe = self.reconcile()
+            universe = universe or self._universe
+            identities = self._identity_map()
+            now = int(time.time())
+            range_sec = int(range_sec or 0)
+            raw_days = int(self.cfg().get("raw_days") or 7)
+            use_hourly = range_sec == 0 or range_sec > raw_days * 86400
+            latest = self._latest_snapshots()
+            if use_hourly:
+                since_ts = now - range_sec if range_sec > 0 else 0
+                since_ts = (since_ts // 3600) * 3600
+                stats = self._hourly_stats(since_ts)
+                snap_stats = self._snapshot_stats(now - int(self.cfg().get("snapshot_days") or 30) * 86400)
+            else:
+                since_ts = now - range_sec
+                stats = self._raw_stats(since_ts)
+                snap_stats = self._snapshot_stats(since_ts)
+            current_nodes = self._current_nodes()
+            # enabled groups list
+            enabled_groups = self._enabled_groups()
+            group_items = []
+            try:
+                for gname in enabled_groups:
+                    leaves = self._collect_group_leaves(
+                        gname, self.engine.proxies or {}, self.engine.groups(), set()
+                    )
+                    group_items.append({"name": gname, "node_count": len(set(leaves))})
+            except Exception:
+                pass
+            provider_counts = {}
+            for uid, item in universe.items():
+                if provider and item["provider"] != provider:
+                    continue
+                if group and group not in (item.get("groups") or []):
+                    continue
+                provider_counts[item["provider"] or "手动/其它"] = (
+                    provider_counts.get(item["provider"] or "手动/其它", 0) + 1
+                )
+            ql = (q or "").strip().lower()
+            rows = []
+            for uid, item in universe.items():
+                if provider and item["provider"] != provider:
+                    continue
+                if group and group not in (item.get("groups") or []):
+                    continue
+                if ql and ql not in item["name"].lower():
+                    continue
+                ident = identities.get(uid) or {}
+                st = stats.get(uid) or {}
+                ss = snap_stats.get(uid) or {}
+                last = latest.get(uid) or {}
+                n = int(st.get("n") or 0)
+                ok_count = int(st.get("ok_count") or 0)
+                green = int(st.get("green") or 0)
+                yellow = int(st.get("yellow") or 0)
+                red = int(st.get("red") or 0)
+                success_pct = round(100.0 * ok_count / n, 1) if n else None
+                green_pct = round(100.0 * green / n, 1) if n else None
+                yellow_pct = round(100.0 * yellow / n, 1) if n else None
+                red_pct = round(100.0 * red / n, 1) if n else None
+                avg_delay = st.get("avg_delay")
+                if avg_delay is not None:
+                    avg_delay = round(float(avg_delay), 1)
+                score = last.get("score")
+                avg_score = ss.get("avg_score")
+                if avg_score is None and last:
+                    avg_score = score
+                rows.append(
+                    {
+                        "uid": uid,
+                        "name": ident.get("name") or item["name"],
+                        "provider": ident.get("provider", item["provider"]),
+                        "groups": item.get("groups") or [],
+                        "current": item["name"] in current_nodes,
+                        "score": score,
+                        "avg_score": round(float(avg_score), 1)
+                        if avg_score is not None
+                        else None,
+                        "avg_delay": avg_delay,
+                        "success_pct": success_pct,
+                        "green_pct": green_pct,
+                        "yellow_pct": yellow_pct,
+                        "red_pct": red_pct,
+                        "latency_score": last.get("latency_score")
+                        if last
+                        else ss.get("avg_latency_score"),
+                        "stability_score": last.get("stability_score")
+                        if last
+                        else ss.get("avg_stability_score"),
+                        "success_score": last.get("success_score")
+                        if last
+                        else ss.get("avg_success_score"),
+                        "samples": n,
+                        "first_seen": ident.get("first_seen"),
+                        "last_ts": st.get("last_ts") or last.get("ts") or ident.get("last_seen"),
+                        "recent_pass": bool(last.get("recent_pass")) if last else None,
+                        "color": last.get("color") or "",
+                        "node_info": json.loads(ident.get("node_info") or "{}"),
+                    }
+                )
+            reverse = True
+            if sort == "delay":
+                rows.sort(
+                    key=lambda r: (
+                        r["avg_delay"] is None,
+                        r["avg_delay"] if r["avg_delay"] is not None else 9e9,
+                    )
+                )
+            elif sort == "success":
+                rows.sort(
+                    key=lambda r: (
+                        r["success_pct"] is None,
+                        -(r["success_pct"] or 0),
+                    )
+                )
+            elif sort == "avg_score":
+                rows.sort(
+                    key=lambda r: (
+                        r["avg_score"] is None,
+                        -(r["avg_score"] or 0),
+                    )
+                )
+            elif sort == "stability":
+                rows.sort(
+                    key=lambda r: (
+                        r["stability_score"] is None,
+                        -(float(r["stability_score"] or 0)),
+                    )
+                )
+            elif sort == "green":
+                rows.sort(
+                    key=lambda r: (
+                        r["green_pct"] is None,
+                        -(r["green_pct"] or 0),
+                    )
+                )
+            else:
+                rows.sort(
+                    key=lambda r: (
+                        r["score"] is None,
+                        -(float(r["score"] or 0)),
+                        r["avg_score"] is None,
+                        -(float(r["avg_score"] or 0)),
+                        -(r["success_pct"] or 0),
+                    )
+                )
+            for idx, row in enumerate(rows):
+                row["rank"] = idx + 1
+            # nav from filtered rows (ignore search/limit)
+            nav_rows = []
+            for uid, item in universe.items():
+                if provider and item["provider"] != provider:
+                    continue
+                if group and group not in (item.get("groups") or []):
+                    continue
+                ident = identities.get(uid) or {}
+                last = latest.get(uid) or {}
+                nav_rows.append(
+                    {
+                        "uid": uid,
+                        "name": ident.get("name") or item["name"],
+                        "provider": ident.get("provider", item["provider"]),
+                        "groups": item.get("groups") or [],
+                        "score": last.get("score"),
+                        "current": item["name"] in current_nodes,
+                    }
+                )
+            nav_by_provider = {}
+            for item in nav_rows:
+                p = item["provider"] or "手动/其它"
+                nav_by_provider.setdefault(p, []).append(item)
+            nav = []
+            for p in sorted(nav_by_provider):
+                nodes = nav_by_provider[p]
+                nodes.sort(key=lambda x: (x["score"] is None, -(float(x["score"] or 0)), x["name"]))
+                nav.append({"provider": p, "nodes": nodes})
+            return {
+                "enabled": True,
+                "ts": now,
+                "range_sec": range_sec,
+                "mode": "hourly" if use_hourly else "raw",
+                "info": self.info(),
+                "providers": [
+                    {"name": k, "node_count": v}
+                    for k, v in sorted(provider_counts.items())
+                ],
+                "groups": group_items,
+                "nav": nav,
+                "ranking": rows[: max(1, int(limit or 500))],
+                "total": len(rows),
+            }
+
+    def node_detail(self, uid, range_sec=86400):
+        if not self.enabled():
+            return {"error": "节点长期统计未开启"}
+        self._ensure_db()
+        with self.lock:
+            universe = self._universe
+            if not universe:
+                universe = self.reconcile()
+            ident = self._conn.execute(
+                "SELECT * FROM identities WHERE uid=?", (uid,)
+            ).fetchone()
+            if not ident:
+                return {"error": "节点档案不存在或已被清理"}
+            ident = dict(ident)
+            item = universe.get(uid) or {}
+            now = int(time.time())
+            range_sec = int(range_sec or 0)
+            raw_days = int(self.cfg().get("raw_days") or 7)
+            use_hourly = range_sec == 0 or range_sec > raw_days * 86400
+            latest = self._conn.execute(
+                "SELECT * FROM snapshots WHERE uid=? ORDER BY ts DESC LIMIT 1", (uid,)
+            ).fetchone()
+            latest = dict(latest) if latest else {}
+            if use_hourly:
+                since = (
+                    ((now - range_sec) // 3600) * 3600 if range_sec > 0 else 0
+                )
+                hourly_rows = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT * FROM hourly WHERE uid=? AND hour>=? ORDER BY hour ASC",
+                        (uid, since),
+                    )
+                ]
+                samples = []
+                snapshots = []
+                series = {
+                    "mode": "hourly",
+                    "hourly": hourly_rows,
+                }
+                # summary from hourly
+                count = sum(int(r.get("count") or 0) for r in hourly_rows)
+                ok_count = sum(int(r.get("ok_count") or 0) for r in hourly_rows)
+                green = sum(int(r.get("green") or 0) for r in hourly_rows)
+                yellow = sum(int(r.get("yellow") or 0) for r in hourly_rows)
+                red = sum(int(r.get("red") or 0) for r in hourly_rows)
+                delay_sum = sum(
+                    (r.get("avg_delay") or 0) * (r.get("ok_count") or 0)
+                    for r in hourly_rows
+                    if r.get("avg_delay") is not None
+                )
+                avg_delay = delay_sum / ok_count if ok_count else None
+                scores = [
+                    r["avg_score"]
+                    for r in hourly_rows
+                    if r.get("avg_score") is not None
+                ]
+                avg_score = sum(scores) / len(scores) if scores else None
+                stability = [
+                    r["avg_stability_score"]
+                    for r in hourly_rows
+                    if r.get("avg_stability_score") is not None
+                ]
+                avg_stability = (
+                    sum(stability) / len(stability) if stability else None
+                )
+            else:
+                since = now - range_sec
+                samples = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? AND ts>=? ORDER BY ts ASC",
+                        (uid, since),
+                    )
+                ]
+                snapshots = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM snapshots WHERE uid=? AND ts>=? ORDER BY ts ASC",
+                        (uid, since),
+                    )
+                ]
+                count = len(samples)
+                ok_count = sum(1 for r in samples if r.get("ok"))
+                green = sum(1 for r in samples if r.get("color") == "G")
+                yellow = sum(1 for r in samples if r.get("color") == "Y")
+                red = sum(1 for r in samples if r.get("color") == "R")
+                delays = [
+                    float(r["delay"])
+                    for r in samples
+                    if r.get("ok") and (r.get("delay") or 0) > 0
+                ]
+                avg_delay = sum(delays) / len(delays) if delays else None
+                score_vals = [
+                    float(r["score"])
+                    for r in snapshots
+                    if r.get("score") is not None
+                ]
+                avg_score = (
+                    sum(score_vals) / len(score_vals) if score_vals else None
+                )
+                stab_vals = [
+                    float(r["stability_score"])
+                    for r in snapshots
+                    if r.get("stability_score") is not None
+                ]
+                avg_stability = (
+                    sum(stab_vals) / len(stab_vals) if stab_vals else None
+                )
+                series = {"mode": "raw", "samples": samples, "snapshots": snapshots}
+            recent = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? ORDER BY ts DESC LIMIT 60",
+                    (uid,),
+                )
+            ]
+            recent.reverse()
+            versions = {}
+            for row in self._conn.execute(
+                "SELECT hash,created_at,meta FROM scoring_versions ORDER BY created_at DESC LIMIT 50"
+            ):
+                try:
+                    versions[row["hash"]] = {
+                        "created_at": row["created_at"],
+                        "meta": json.loads(row["meta"] or "{}"),
+                    }
+                except Exception:
+                    versions[row["hash"]] = {
+                        "created_at": row["created_at"],
+                        "meta": {},
+                    }
+            summary = {
+                "count": count,
+                "ok_count": ok_count,
+                "success_pct": round(100.0 * ok_count / count, 1)
+                if count
+                else None,
+                "green": green,
+                "yellow": yellow,
+                "red": red,
+                "green_pct": round(100.0 * green / count, 1) if count else None,
+                "yellow_pct": round(100.0 * yellow / count, 1)
+                if count
+                else None,
+                "red_pct": round(100.0 * red / count, 1) if count else None,
+                "avg_delay": round(avg_delay, 1) if avg_delay is not None else None,
+                "avg_score": round(avg_score, 1)
+                if avg_score is not None
+                else None,
+                "avg_stability": round(avg_stability, 1)
+                if avg_stability is not None
+                else None,
+            }
+            groups = []
+            node_name = ident.get("name")
+            for gname, group in (self.engine.groups() or {}).items():
+                if gname == "GLOBAL" or not self.engine.group_enabled(gname):
+                    continue
+                try:
+                    leaves = self._collect_group_leaves(
+                        gname, self.engine.proxies or {}, self.engine.groups(), set()
+                    )
+                    if node_name in leaves:
+                        groups.append(gname)
+                except Exception:
+                    pass
+            node_info = {}
+            try:
+                node_info = json.loads(ident.get("node_info") or "{}")
+            except Exception:
+                node_info = {}
+            return {
+                "enabled": True,
+                "ts": now,
+                "uid": uid,
+                "node": {
+                    "uid": uid,
+                    "name": node_name,
+                    "provider": ident.get("provider"),
+                    "provider_name": ident.get("provider") or "手动/其它",
+                    "config_fp": ident.get("config_fp"),
+                    "node_info": node_info,
+                    "first_seen": ident.get("first_seen"),
+                    "last_seen": ident.get("last_seen"),
+                    "updated_at": ident.get("updated_at"),
+                    "groups": sorted(set((item.get("groups") or []) + groups)),
+                    "active_groups": groups,
+                },
+                "latest": {
+                    "ts": latest.get("ts"),
+                    "score": latest.get("score"),
+                    "base_score": latest.get("base_score"),
+                    "latency_score": latest.get("latency_score"),
+                    "stability_score": latest.get("stability_score"),
+                    "success_score": latest.get("success_score"),
+                    "samples": latest.get("samples"),
+                    "recent_pass": bool(latest.get("recent_pass"))
+                    if latest
+                    else None,
+                    "color": latest.get("color"),
+                    "color_adj": latest.get("color_adj"),
+                    "color_quality": latest.get("color_quality"),
+                    "only_fallback": bool(latest.get("only_fallback"))
+                    if latest
+                    else None,
+                    "score_plan": latest.get("score_plan"),
+                    "median_ms": latest.get("median_ms"),
+                    "cv": latest.get("cv"),
+                    "success_pct": latest.get("success_pct"),
+                    "scoring_hash": latest.get("scoring_hash"),
+                }
+                if latest
+                else None,
+                "summary": summary,
+                "series": series,
+                "recent": recent,
+                "scoring_versions": versions,
+                "range_sec": range_sec,
+                "info": self.info(),
+            }

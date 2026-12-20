@@ -17,6 +17,7 @@ import ConditionNode from '~/components/scheduler/ConditionNode.vue'
 import ConfigCenter from '~/components/scheduler/ConfigCenter.vue'
 import ConfigDiagnostics from '~/components/scheduler/ConfigDiagnostics.vue'
 import LatencyHeatmap from '~/components/scheduler/LatencyHeatmap.vue'
+import NodeStatsPanel from '~/components/scheduler/NodeStatsPanel.vue'
 import OverviewPanel from '~/components/scheduler/OverviewPanel.vue'
 import RecommendPanel from '~/components/scheduler/RecommendPanel.vue'
 import ResearchPanel from '~/components/scheduler/ResearchPanel.vue'
@@ -171,6 +172,7 @@ function applyUiPrefs() {
     'status',
     'recommend',
     'research',
+    'nodestats',
     'resources',
     'overview',
     'charts',
@@ -215,6 +217,7 @@ const activeTab = ref<
   | 'status'
   | 'recommend'
   | 'research'
+  | 'nodestats'
   | 'resources'
   | 'overview'
   | 'charts'
@@ -230,6 +233,7 @@ const tabs = [
   { key: 'status', label: '状态' },
   { key: 'recommend', label: '推荐' },
   { key: 'research', label: '研究' },
+  { key: 'nodestats', label: '节点统计' },
   { key: 'resources', label: '资源' },
   { key: 'overview', label: '总览' },
   { key: 'charts', label: '图表' },
@@ -777,7 +781,6 @@ function ensureForms() {
       }
     }
   }
-  if (!settings.value.providers_manual) settings.value.providers_manual = {}
   if (!settings.value.database) {
     settings.value.database = {
       path: '',
@@ -787,6 +790,16 @@ function ensureForms() {
       snapshots_days: 3,
       cf_days: 30,
       connection_days: 3,
+    }
+  }
+  if (!settings.value.node_stats) {
+    settings.value.node_stats = {
+      enabled: true,
+      path: '',
+      max_mb: 200,
+      raw_days: 7,
+      snapshot_days: 30,
+      hourly_days: 365,
     }
   }
   if (settings.value.database.cf_days === undefined) {
@@ -924,6 +937,15 @@ async function setMode(mode: string) {
   await savePatch({ mode })
 }
 
+function setAllSettingsCards(open: boolean) {
+  if (typeof document === 'undefined') return
+  document
+    .querySelectorAll<HTMLDetailsElement>('details.settings-body')
+    .forEach((el) => {
+      el.open = open
+    })
+}
+
 async function saveSettings() {
   const s = settings.value
   if (!s) return
@@ -1012,7 +1034,6 @@ async function saveSettings() {
       confirm_rounds: Number(s.anti_flap.confirm_rounds),
     },
     groups: s.groups || {},
-    providers_manual: s.providers_manual || {},
     database: {
       path: s.database?.path || '',
       max_mb: Number(s.database?.max_mb ?? 100),
@@ -1021,6 +1042,14 @@ async function saveSettings() {
       snapshots_days: Number(s.database?.snapshots_days ?? 3),
       cf_days: Number(s.database?.cf_days ?? 30),
       connection_days: Number(s.database?.connection_days ?? 3),
+    },
+    node_stats: {
+      enabled: !!s.node_stats?.enabled,
+      path: s.node_stats?.path || '',
+      max_mb: Number(s.node_stats?.max_mb ?? 200),
+      raw_days: Number(s.node_stats?.raw_days ?? 7),
+      snapshot_days: Number(s.node_stats?.snapshot_days ?? 30),
+      hourly_days: Number(s.node_stats?.hourly_days ?? 365),
     },
     ui: {
       rule_preview_refresh_sec: Number(s.ui?.rule_preview_refresh_sec ?? 15),
@@ -1368,6 +1397,23 @@ async function loadCharts() {
   const since = Math.floor(Date.now() / 1000) - chartRangeHours.value * 3600
   const providersData = await api('/api/providers')
   chartProviders.value = providersData || []
+  try {
+    const entries = await Promise.all(
+      (providersData || []).map(async (p: any) => {
+        try {
+          const res = await api(
+            `/api/traffic?scope_type=provider&scope_name=${encodeURIComponent(p.name)}&period=month`,
+          )
+          return [p.name, res?.usage || null]
+        } catch {
+          return [p.name, null]
+        }
+      }),
+    )
+    providerUsage.value = Object.fromEntries(entries)
+  } catch {
+    providerUsage.value = {}
+  }
   const keys = ['traffic_up', 'traffic_down', 'connections', 'tick_ms']
   for (const key of chartSelection.value) {
     keys.push(selectionMetric(key, 'score'))
@@ -1655,9 +1701,17 @@ const decisionOptions = computed<Highcharts.Options>(() => {
 const quotaOptions = computed<Highcharts.Options>(() => {
   const rows = providers.value
     .map((p) => {
-      const manual = (settings.value?.providers_manual || {})[p.name] || {}
-      const total = Number(manual.total_gb || 0)
-      const used = Number(manual.used_gb || 0)
+      const usage = providerUsage.value[p.name]
+      if (usage && usage.remaining_pct != null) {
+        return {
+          name: p.name,
+          remaining: Math.max(0, Math.min(100, Number(usage.remaining_pct))),
+        }
+      }
+      const quota =
+        (settings.value?.traffic_quotas || {})[`provider:${p.name}`] || {}
+      const total = Number(quota.monthly_limit_gb || 0)
+      const used = Number(quota.manual_used_monthly_gb || 0)
       return {
         name: p.name,
         remaining: total > 0 ? Math.round((100 * (total - used)) / total) : 0,
@@ -1850,7 +1904,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Tabs -->
-    <div role="tablist" class="tabs-boxed tabs w-fit">
+    <div role="tablist" class="tabs-boxed tabs max-w-full flex-wrap">
       <button
         v-for="tab in tabs"
         :key="tab.key"
@@ -2075,6 +2129,11 @@ onBeforeUnmount(() => {
     <!-- Recommend tab -->
     <template v-if="activeTab === 'recommend'">
       <RecommendPanel />
+    </template>
+
+    <!-- Node long-term stats tab -->
+    <template v-if="activeTab === 'nodestats'">
+      <NodeStatsPanel />
     </template>
 
     <!-- Resources tab -->
@@ -2388,6 +2447,15 @@ onBeforeUnmount(() => {
         <span class="text-base-content/50">
           修改后点右侧“保存全部设置”才会写入路由器；各卡片已标注作用、影响与范围。
         </span>
+        <button class="btn btn-ghost btn-xs" @click="setAllSettingsCards(true)">
+          全部展开
+        </button>
+        <button
+          class="btn btn-ghost btn-xs"
+          @click="setAllSettingsCards(false)"
+        >
+          全部收起
+        </button>
         <button
           class="btn ml-auto btn-primary btn-sm"
           :disabled="saving"
@@ -2410,159 +2478,214 @@ onBeforeUnmount(() => {
               >决定节点怎么打分和排序</span
             >
           </div>
-          <p class="mb-3 text-base-content/50">
-            三项权重按总和归一（不是必须加起来 100，页面会显示归一后比例）；
-            评分方案决定最终分怎么算；合格线用于规则里的“合格节点数”。
-          </p>
-          <label class="mb-2 block">
-            延迟权重 {{ settings.scoring.weights.latency }}
-            <span class="text-base-content/40">
-              （归一后 {{ normalizedWeights.latency }}%；延迟越低分越高）
-            </span>
-            <input
-              v-model.number="settings.scoring.weights.latency"
-              type="range"
-              min="0"
-              max="100"
-              class="range w-full range-sm"
-            />
-          </label>
-          <label class="mb-2 block">
-            稳定性权重 {{ settings.scoring.weights.stability }}
-            <span class="text-base-content/40">
-              （归一后 {{ normalizedWeights.stability }}%；延迟波动越小分越高）
-            </span>
-            <input
-              v-model.number="settings.scoring.weights.stability"
-              type="range"
-              min="0"
-              max="100"
-              class="range w-full range-sm"
-            />
-          </label>
-          <label class="mb-3 block">
-            成功率权重 {{ settings.scoring.weights.successRate }}
-            <span class="text-base-content/40">
-              （归一后
-              {{ normalizedWeights.successRate }}%；成功样本比例越高分越高）
-            </span>
-            <input
-              v-model.number="settings.scoring.weights.successRate"
-              type="range"
-              min="0"
-              max="100"
-              class="range w-full range-sm"
-            />
-          </label>
-
-          <div class="mb-3 flex flex-wrap items-start gap-3">
-            <label class="flex flex-col gap-1">
-              评分方案
-              <select
-                v-model="settings.scoring.score_plan"
-                class="select-bordered select select-xs"
-              >
-                <option value="classic">经典（延迟+稳定+成功）</option>
-                <option value="overlay">叠加（基础分+颜色修正）</option>
-                <option value="independent">独立（延迟+颜色质量）</option>
-              </select>
-              <span class="max-w-56 text-[11px] text-base-content/40">
-                {{
-                  settings.scoring.score_plan === 'classic'
-                    ? '只使用原有三项权重，不应用颜色修正'
-                    : settings.scoring.score_plan === 'overlay'
-                      ? '基础三项分 + 颜色修正；当前推荐使用'
-                      : '延迟分 + 颜色序列质量，稳定性/成功率权重合并给颜色质量'
-                }}
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              评分模式
-              <select
-                v-model="settings.scoring.score_mode"
-                class="select-bordered select select-xs"
-              >
-                <option value="window">窗口聚合</option>
-                <option value="recent">最近 N 次</option>
-              </select>
-              <span class="max-w-56 text-[11px] text-base-content/40">
-                窗口聚合看“统计窗口”；最近 N 次只看最新 N
-                条样本；两种模式都必须再通过健康门槛
-              </span>
-            </label>
-            <label
-              v-if="settings.scoring.score_mode === 'recent'"
-              class="flex flex-col gap-1"
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
             >
-              最近 N 次
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              三项权重按总和归一（不是必须加起来 100，页面会显示归一后比例）；
+              评分方案决定最终分怎么算；合格线用于规则里的“合格节点数”。
+            </p>
+            <div
+              class="mb-3 grid grid-cols-[6.5rem_minmax(0,1fr)_5.5rem] items-center gap-2"
+            >
+              <div>
+                <div class="font-medium">延迟权重</div>
+                <div class="text-[10px] leading-tight text-base-content/40">
+                  延迟越低分越高
+                </div>
+              </div>
               <input
-                v-model.number="settings.scoring.recent_n"
-                type="number"
-                min="2"
-                max="30"
-                class="input-bordered input w-16 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                数值越小越敏感（2–30）
-              </span>
-            </label>
-          </div>
-
-          <div class="mb-3 flex flex-wrap items-start gap-3">
-            <label class="flex flex-col gap-1">
-              合格分数线
-              <input
-                v-model.number="settings.scoring.qualified_score"
-                type="number"
+                v-model.number="settings.scoring.weights.latency"
+                type="range"
                 min="0"
                 max="100"
-                class="input-bordered input w-20 input-xs"
+                class="weight-range"
+                :style="{
+                  '--fill': `${settings.scoring.weights.latency}%`,
+                  '--color': '#38bdf8',
+                }"
               />
-              <span class="text-[11px] text-base-content/40">
-                0–100；分数 ≥
-                此值且过健康门槛才叫“合格节点”，规则里的合格数量按它算
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              最小样本数
+              <div class="text-right">
+                <div class="text-sm font-semibold text-[#38bdf8]">
+                  {{ normalizedWeights.latency }}%
+                </div>
+                <div class="text-[10px] text-base-content/40">
+                  归一后 · 原始 {{ settings.scoring.weights.latency }}
+                </div>
+              </div>
+            </div>
+            <div
+              class="mb-3 grid grid-cols-[6.5rem_minmax(0,1fr)_5.5rem] items-center gap-2"
+            >
+              <div>
+                <div class="font-medium">稳定性权重</div>
+                <div class="text-[10px] leading-tight text-base-content/40">
+                  延迟波动越小分越高
+                </div>
+              </div>
               <input
-                v-model.number="settings.scoring.min_samples"
-                type="number"
-                min="1"
+                v-model.number="settings.scoring.weights.stability"
+                type="range"
+                min="0"
                 max="100"
-                class="input-bordered input w-20 input-xs"
+                class="weight-range"
+                :style="{
+                  '--fill': `${settings.scoring.weights.stability}%`,
+                  '--color': '#a78bfa',
+                }"
               />
-              <span class="text-[11px] text-base-content/40">
-                样本不足不评分；最近 N 次模式下取 min(此值, N)
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              统计窗口（分钟）
+              <div class="text-right">
+                <div class="text-sm font-semibold text-[#a78bfa]">
+                  {{ normalizedWeights.stability }}%
+                </div>
+                <div class="text-[10px] text-base-content/40">
+                  归一后 · 原始 {{ settings.scoring.weights.stability }}
+                </div>
+              </div>
+            </div>
+            <div
+              class="mb-3 grid grid-cols-[6.5rem_minmax(0,1fr)_5.5rem] items-center gap-2"
+            >
+              <div>
+                <div class="font-medium">成功率权重</div>
+                <div class="text-[10px] leading-tight text-base-content/40">
+                  成功比例越高分越高
+                </div>
+              </div>
               <input
-                v-model.number="settings.scoring.window_minutes"
-                type="number"
-                min="1"
-                max="1440"
-                class="input-bordered input w-20 input-xs"
+                v-model.number="settings.scoring.weights.successRate"
+                type="range"
+                min="0"
+                max="100"
+                class="weight-range"
+                :style="{
+                  '--fill': `${settings.scoring.weights.successRate}%`,
+                  '--color': '#f472b6',
+                }"
               />
-              <span class="text-[11px] text-base-content/40">
-                只统计最近多少分钟；越短越敏感，越长越平滑
-              </span>
-            </label>
-          </div>
-          <div class="rounded-xl bg-base-100/40 p-2 text-base-content/50">
-            提示：颜色评分自身的“最新红节点低于合格线”分数为
-            <b class="text-base-content/80">
-              {{
-                (
-                  Number(settings.scoring.qualified_score || 0) +
-                  Number(settings.scoring.color?.latest_red_penalty || 0) *
-                    Number(settings.scoring.color?.intensity ?? 1)
-                ).toFixed(0)
-              }}
-            </b>
-            分：基础分低于该值且最新为红的节点会掉到合格线以下。
-          </div>
+              <div class="text-right">
+                <div class="text-sm font-semibold text-[#f472b6]">
+                  {{ normalizedWeights.successRate }}%
+                </div>
+                <div class="text-[10px] text-base-content/40">
+                  归一后 · 原始 {{ settings.scoring.weights.successRate }}
+                </div>
+              </div>
+            </div>
+
+            <div class="mb-3 flex flex-wrap items-start gap-3">
+              <label class="flex flex-col gap-1">
+                评分方案
+                <select
+                  v-model="settings.scoring.score_plan"
+                  class="select-bordered select select-xs"
+                >
+                  <option value="classic">经典（延迟+稳定+成功）</option>
+                  <option value="overlay">叠加（基础分+颜色修正）</option>
+                  <option value="independent">独立（延迟+颜色质量）</option>
+                </select>
+                <span class="max-w-56 text-[11px] text-base-content/40">
+                  {{
+                    settings.scoring.score_plan === 'classic'
+                      ? '只使用原有三项权重，不应用颜色修正'
+                      : settings.scoring.score_plan === 'overlay'
+                        ? '基础三项分 + 颜色修正；当前推荐使用'
+                        : '延迟分 + 颜色序列质量，稳定性/成功率权重合并给颜色质量'
+                  }}
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                评分模式
+                <select
+                  v-model="settings.scoring.score_mode"
+                  class="select-bordered select select-xs"
+                >
+                  <option value="window">窗口聚合</option>
+                  <option value="recent">最近 N 次</option>
+                </select>
+                <span class="max-w-56 text-[11px] text-base-content/40">
+                  窗口聚合看“统计窗口”；最近 N 次只看最新 N
+                  条样本；两种模式都必须再通过健康门槛
+                </span>
+              </label>
+              <label
+                v-if="settings.scoring.score_mode === 'recent'"
+                class="flex flex-col gap-1"
+              >
+                最近 N 次
+                <input
+                  v-model.number="settings.scoring.recent_n"
+                  type="number"
+                  min="2"
+                  max="30"
+                  class="input-bordered input w-16 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  数值越小越敏感（2–30）
+                </span>
+              </label>
+            </div>
+
+            <div class="mb-3 flex flex-wrap items-start gap-3">
+              <label class="flex flex-col gap-1">
+                合格分数线
+                <input
+                  v-model.number="settings.scoring.qualified_score"
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  0–100；分数 ≥
+                  此值且过健康门槛才叫“合格节点”，规则里的合格数量按它算
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                最小样本数
+                <input
+                  v-model.number="settings.scoring.min_samples"
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  样本不足不评分；最近 N 次模式下取 min(此值, N)
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                统计窗口（分钟）
+                <input
+                  v-model.number="settings.scoring.window_minutes"
+                  type="number"
+                  min="1"
+                  max="1440"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  只统计最近多少分钟；越短越敏感，越长越平滑
+                </span>
+              </label>
+            </div>
+            <div class="rounded-xl bg-base-100/40 p-2 text-base-content/50">
+              提示：颜色评分自身的“最新红节点低于合格线”分数为
+              <b class="text-base-content/80">
+                {{
+                  (
+                    Number(settings.scoring.qualified_score || 0) +
+                    Number(settings.scoring.color?.latest_red_penalty || 0) *
+                      Number(settings.scoring.color?.intensity ?? 1)
+                  ).toFixed(0)
+                }}
+              </b>
+              分：基础分低于该值且最新为红的节点会掉到合格线以下。
+            </div>
+          </details>
         </section>
 
         <!-- 2. health gate -->
@@ -2580,80 +2703,90 @@ onBeforeUnmount(() => {
               启用
             </label>
           </div>
-          <p class="mb-3 text-base-content/50">
-            硬性资格检查：最近 N
-            次测速里失败太多、成功率不够或延迟/稳定性分太低的节点，直接不参与评分排名和规则最佳选择；
-            与颜色评分扣分是两套机制，可能同时影响同一节点。
-          </p>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label class="flex flex-col gap-1">
-              检查最近 N 次
-              <input
-                v-model.number="settings.scoring.health_gate.last_n"
-                type="number"
-                min="1"
-                max="20"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                建议 4–8；越大要求越严，需要更多样本
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              允许失败次数
-              <input
-                v-model.number="settings.scoring.health_gate.max_fail"
-                type="number"
-                min="0"
-                max="20"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                0 = 最近 N 次一次都不能失败；越大越宽松
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              最近成功率下限（%）
-              <input
-                v-model.number="settings.scoring.health_gate.min_success_pct"
-                type="number"
-                min="0"
-                max="100"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                最近 N 次成功比例低于此值不参与推荐
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              延迟分下限（0=不限）
-              <input
-                v-model.number="settings.scoring.health_gate.min_latency_score"
-                type="number"
-                min="0"
-                max="100"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                延迟分低于此值直接判不健康（0–100）
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              稳定性分下限（0=不限）
-              <input
-                v-model.number="
-                  settings.scoring.health_gate.min_stability_score
-                "
-                type="number"
-                min="0"
-                max="100"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                稳定性分低于此值直接判不健康（0–100）
-              </span>
-            </label>
-          </div>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              硬性资格检查：最近 N
+              次测速里失败太多、成功率不够或延迟/稳定性分太低的节点，直接不参与评分排名和规则最佳选择；
+              与颜色评分扣分是两套机制，可能同时影响同一节点。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label class="flex flex-col gap-1">
+                检查最近 N 次
+                <input
+                  v-model.number="settings.scoring.health_gate.last_n"
+                  type="number"
+                  min="1"
+                  max="20"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  建议 4–8；越大要求越严，需要更多样本
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                允许失败次数
+                <input
+                  v-model.number="settings.scoring.health_gate.max_fail"
+                  type="number"
+                  min="0"
+                  max="20"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  0 = 最近 N 次一次都不能失败；越大越宽松
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                最近成功率下限（%）
+                <input
+                  v-model.number="settings.scoring.health_gate.min_success_pct"
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  最近 N 次成功比例低于此值不参与推荐
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                延迟分下限（0=不限）
+                <input
+                  v-model.number="
+                    settings.scoring.health_gate.min_latency_score
+                  "
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  延迟分低于此值直接判不健康（0–100）
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                稳定性分下限（0=不限）
+                <input
+                  v-model.number="
+                    settings.scoring.health_gate.min_stability_score
+                  "
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  稳定性分低于此值直接判不健康（0–100）
+                </span>
+              </label>
+            </div>
+          </details>
         </section>
 
         <!-- 3. color scoring -->
@@ -2674,325 +2807,335 @@ onBeforeUnmount(() => {
               红 &gt; 黄阈值 或 失败/超时
             </span>
           </div>
-          <p class="mb-3 text-base-content/50">
-            只看主评分 URL
-            最近时间内的真实测速：最新一次是什么颜色、最近几次是否连续绿、有没有断档、样本是否过期。
-            所有参数保存到路由器，研究页可先试算不保存；最新样本超过采样新鲜度（{{
-              settings.sampling?.stale_minutes ?? 10
-            }}
-            分钟）直接视为过期，不评分不推荐。
-          </p>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              只看主评分 URL
+              最近时间内的真实测速：最新一次是什么颜色、最近几次是否连续绿、有没有断档、样本是否过期。
+              所有参数保存到路由器，研究页可先试算不保存；最新样本超过采样新鲜度（{{
+                settings.sampling?.stale_minutes ?? 10
+              }}
+              分钟）直接视为过期，不评分不推荐。
+            </p>
 
-          <div class="mb-3 rounded-xl bg-base-100/40 p-3">
-            <div class="mb-2 font-medium text-base-content/80">
-              颜色定义与观察窗口
+            <div class="mb-3 rounded-xl bg-base-100/40 p-3">
+              <div class="mb-2 font-medium text-base-content/80">
+                颜色定义与观察窗口
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <label class="flex flex-col gap-1">
+                  绿阈值（≤ 绿色，ms）
+                  <input
+                    v-model.number="settings.scoring.color.green_max_ms"
+                    type="number"
+                    min="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    延迟 ≤ 此值为绿；越小要求越快
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  黄阈值（≤ 黄色，ms）
+                  <input
+                    v-model.number="settings.scoring.color.yellow_max_ms"
+                    type="number"
+                    min="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    延迟在此与绿阈值之间为黄；超过为红（必须 ≥ 绿阈值）
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  颜色窗口（分钟）
+                  <input
+                    v-model.number="settings.scoring.color.window_minutes"
+                    type="number"
+                    min="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    只取最近多少分钟的样本看颜色/断档；越短越新，越长越稳定
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  观察最近 N 次
+                  <input
+                    v-model.number="settings.scoring.color.observe_n"
+                    type="number"
+                    min="1"
+                    max="30"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    看最近多少次颜色（1–30）；越大越平滑
+                  </span>
+                </label>
+              </div>
             </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <label class="flex flex-col gap-1">
-                绿阈值（≤ 绿色，ms）
-                <input
-                  v-model.number="settings.scoring.color.green_max_ms"
-                  type="number"
-                  min="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  延迟 ≤ 此值为绿；越小要求越快
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                黄阈值（≤ 黄色，ms）
-                <input
-                  v-model.number="settings.scoring.color.yellow_max_ms"
-                  type="number"
-                  min="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  延迟在此与绿阈值之间为黄；超过为红（必须 ≥ 绿阈值）
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                颜色窗口（分钟）
-                <input
-                  v-model.number="settings.scoring.color.window_minutes"
-                  type="number"
-                  min="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  只取最近多少分钟的样本看颜色/断档；越短越新，越长越稳定
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                观察最近 N 次
-                <input
-                  v-model.number="settings.scoring.color.observe_n"
-                  type="number"
-                  min="1"
-                  max="30"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  看最近多少次颜色（1–30）；越大越平滑
-                </span>
-              </label>
-            </div>
-          </div>
 
-          <div class="mb-3 rounded-xl bg-base-100/40 p-3">
-            <div class="mb-2 font-medium text-base-content/80">
-              连续绿奖励（有上限，防止一直涨分）
+            <div class="mb-3 rounded-xl bg-base-100/40 p-3">
+              <div class="mb-2 font-medium text-base-content/80">
+                连续绿奖励（有上限，防止一直涨分）
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <label class="flex flex-col gap-1">
+                  每次连续绿奖励（分）
+                  <input
+                    v-model.number="settings.scoring.color.green_reward"
+                    type="number"
+                    step="0.1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    每多一次连续绿加多少分
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  连续绿奖励上限（分）
+                  <input
+                    v-model.number="settings.scoring.color.green_reward_cap"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    无论多绿，奖励最多这么多
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  连续绿封顶次数
+                  <input
+                    v-model.number="
+                      settings.scoring.color.green_reward_max_streak
+                    "
+                    type="number"
+                    min="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    连续绿达到这次数后不再增加奖励
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  红后回绿迟滞（次）
+                  <input
+                    v-model.number="settings.scoring.color.green_recovery_delay"
+                    type="number"
+                    min="0"
+                    max="10"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    刚红过之后，前几次绿暂不恢复连续绿奖励，防止红绿抖动刷分
+                  </span>
+                </label>
+              </div>
             </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <label class="flex flex-col gap-1">
-                每次连续绿奖励（分）
-                <input
-                  v-model.number="settings.scoring.color.green_reward"
-                  type="number"
-                  step="0.1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  每多一次连续绿加多少分
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                连续绿奖励上限（分）
-                <input
-                  v-model.number="settings.scoring.color.green_reward_cap"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  无论多绿，奖励最多这么多
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                连续绿封顶次数
-                <input
-                  v-model.number="
-                    settings.scoring.color.green_reward_max_streak
-                  "
-                  type="number"
-                  min="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  连续绿达到这次数后不再增加奖励
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                红后回绿迟滞（次）
-                <input
-                  v-model.number="settings.scoring.color.green_recovery_delay"
-                  type="number"
-                  min="0"
-                  max="10"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  刚红过之后，前几次绿暂不恢复连续绿奖励，防止红绿抖动刷分
-                </span>
-              </label>
-            </div>
-          </div>
 
-          <div class="mb-3 rounded-xl bg-base-100/40 p-3">
-            <div class="mb-2 font-medium text-base-content/80">
-              扣分规则（最新一次 + 最近几次）
+            <div class="mb-3 rounded-xl bg-base-100/40 p-3">
+              <div class="mb-2 font-medium text-base-content/80">
+                扣分规则（最新一次 + 最近几次）
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <label class="flex flex-col gap-1">
+                  最新黄扣分（分）
+                  <input
+                    v-model.number="
+                      settings.scoring.color.latest_yellow_penalty
+                    "
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    离现在最近一条测速为黄时扣分
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  最新红扣分（分）
+                  <input
+                    v-model.number="settings.scoring.color.latest_red_penalty"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    最近一条为红/失败时扣分；越大越不愿意选刚变差的节点
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  其他黄每个扣分
+                  <input
+                    v-model.number="settings.scoring.color.other_yellow_penalty"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    除最新外，观察窗口里每个黄再扣多少
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  其他红每个扣分
+                  <input
+                    v-model.number="settings.scoring.color.other_red_penalty"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    除最新外，观察窗口里每个红再扣多少
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  其他黄红累计扣分上限
+                  <input
+                    v-model.number="settings.scoring.color.penalty_cap"
+                    type="number"
+                    step="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    其他颜色累计扣分最多扣到多少
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  连续红 ≥2 额外扣分
+                  <input
+                    v-model.number="settings.scoring.color.red_streak_penalty"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    连续两次红再额外扣分；红防抖开启时生效
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  连续红 ≥N 标“仅兜底”
+                  <input
+                    v-model.number="settings.scoring.color.fallback_red_streak"
+                    type="number"
+                    min="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    连续红达到次数标“仅兜底”，有其它节点时不优先；不禁止
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  颜色强度（0–2）
+                  <input
+                    v-model.number="settings.scoring.color.intensity"
+                    type="number"
+                    min="0"
+                    max="2"
+                    step="0.1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    0=颜色完全不参与；1=按设置；2=颜色影响加倍
+                  </span>
+                </label>
+              </div>
             </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <label class="flex flex-col gap-1">
-                最新黄扣分（分）
-                <input
-                  v-model.number="settings.scoring.color.latest_yellow_penalty"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  离现在最近一条测速为黄时扣分
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                最新红扣分（分）
-                <input
-                  v-model.number="settings.scoring.color.latest_red_penalty"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  最近一条为红/失败时扣分；越大越不愿意选刚变差的节点
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                其他黄每个扣分
-                <input
-                  v-model.number="settings.scoring.color.other_yellow_penalty"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  除最新外，观察窗口里每个黄再扣多少
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                其他红每个扣分
-                <input
-                  v-model.number="settings.scoring.color.other_red_penalty"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  除最新外，观察窗口里每个红再扣多少
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                其他黄红累计扣分上限
-                <input
-                  v-model.number="settings.scoring.color.penalty_cap"
-                  type="number"
-                  step="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  其他颜色累计扣分最多扣到多少
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                连续红 ≥2 额外扣分
-                <input
-                  v-model.number="settings.scoring.color.red_streak_penalty"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  连续两次红再额外扣分；红防抖开启时生效
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                连续红 ≥N 标“仅兜底”
-                <input
-                  v-model.number="settings.scoring.color.fallback_red_streak"
-                  type="number"
-                  min="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  连续红达到次数标“仅兜底”，有其它节点时不优先；不禁止
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                颜色强度（0–2）
-                <input
-                  v-model.number="settings.scoring.color.intensity"
-                  type="number"
-                  min="0"
-                  max="2"
-                  step="0.1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  0=颜色完全不参与；1=按设置；2=颜色影响加倍
-                </span>
-              </label>
-            </div>
-          </div>
 
-          <div class="mb-3 rounded-xl bg-base-100/40 p-3">
-            <div class="mb-2 font-medium text-base-content/80">
-              断档与样本年龄
+            <div class="mb-3 rounded-xl bg-base-100/40 p-3">
+              <div class="mb-2 font-medium text-base-content/80">
+                断档与样本年龄
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <label class="flex flex-col gap-1">
+                  断档间隔（分钟）
+                  <input
+                    v-model.number="settings.scoring.color.gap_minutes"
+                    type="number"
+                    min="1"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    相邻两次测速间隔超过此值就算断档，不把断档前后连成连续绿
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  每处断档扣分
+                  <input
+                    v-model.number="settings.scoring.color.gap_penalty"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    每出现一处断档扣多少
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  断档扣分上限
+                  <input
+                    v-model.number="settings.scoring.color.gap_penalty_cap"
+                    type="number"
+                    step="0.5"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    断档扣分最多扣多少
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  最旧样本年龄权重（0–1）
+                  <input
+                    v-model.number="settings.scoring.color.recency_decay_floor"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    class="input-bordered input input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    窗口内越旧样本权重越低；0.5=最旧只算一半权重
+                  </span>
+                </label>
+              </div>
+              <div class="mt-2 flex flex-wrap items-center gap-4">
+                <label class="flex cursor-pointer items-center gap-1">
+                  <input
+                    v-model="settings.scoring.color.gap_adaptive"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  断档自适应（max(设定间隔, 采样周期×2)）
+                </label>
+                <label class="flex cursor-pointer items-center gap-1">
+                  <input
+                    v-model="settings.scoring.color.red_debounce"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  红防抖（仅连续红 ≥2 才额外扣）
+                </label>
+                <label class="flex cursor-pointer items-center gap-1">
+                  <input
+                    v-model="settings.scoring.color.recency_decay"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  样本年龄衰减（越旧权重越低）
+                </label>
+              </div>
             </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <label class="flex flex-col gap-1">
-                断档间隔（分钟）
-                <input
-                  v-model.number="settings.scoring.color.gap_minutes"
-                  type="number"
-                  min="1"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  相邻两次测速间隔超过此值就算断档，不把断档前后连成连续绿
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                每处断档扣分
-                <input
-                  v-model.number="settings.scoring.color.gap_penalty"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  每出现一处断档扣多少
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                断档扣分上限
-                <input
-                  v-model.number="settings.scoring.color.gap_penalty_cap"
-                  type="number"
-                  step="0.5"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  断档扣分最多扣多少
-                </span>
-              </label>
-              <label class="flex flex-col gap-1">
-                最旧样本年龄权重（0–1）
-                <input
-                  v-model.number="settings.scoring.color.recency_decay_floor"
-                  type="number"
-                  min="0"
-                  max="1"
-                  step="0.05"
-                  class="input-bordered input input-xs"
-                />
-                <span class="text-[11px] text-base-content/40">
-                  窗口内越旧样本权重越低；0.5=最旧只算一半权重
-                </span>
-              </label>
+            <div class="text-[11px] text-base-content/40">
+              叠加公式：最终分 = clamp(基础分 + 连续绿奖励 − 最新黄/红扣分 −
+              其他黄红扣分 − 断档扣分 − 连续红额外扣分, 0, 100)。
+              独立方案：延迟分与颜色质量分按权重合并。红不禁止推荐，连续红到阈值只作最后兜底。
             </div>
-            <div class="mt-2 flex flex-wrap items-center gap-4">
-              <label class="flex cursor-pointer items-center gap-1">
-                <input
-                  v-model="settings.scoring.color.gap_adaptive"
-                  type="checkbox"
-                  class="toggle toggle-xs"
-                />
-                断档自适应（max(设定间隔, 采样周期×2)）
-              </label>
-              <label class="flex cursor-pointer items-center gap-1">
-                <input
-                  v-model="settings.scoring.color.red_debounce"
-                  type="checkbox"
-                  class="toggle toggle-xs"
-                />
-                红防抖（仅连续红 ≥2 才额外扣）
-              </label>
-              <label class="flex cursor-pointer items-center gap-1">
-                <input
-                  v-model="settings.scoring.color.recency_decay"
-                  type="checkbox"
-                  class="toggle toggle-xs"
-                />
-                样本年龄衰减（越旧权重越低）
-              </label>
-            </div>
-          </div>
-          <div class="text-[11px] text-base-content/40">
-            叠加公式：最终分 = clamp(基础分 + 连续绿奖励 − 最新黄/红扣分 −
-            其他黄红扣分 − 断档扣分 − 连续红额外扣分, 0, 100)。
-            独立方案：延迟分与颜色质量分按权重合并。红不禁止推荐，连续红到阈值只作最后兜底。
-          </div>
+          </details>
         </section>
 
         <!-- 4. sampling -->
@@ -3005,59 +3148,68 @@ onBeforeUnmount(() => {
               控制多久读一次、多久算过期
             </span>
           </div>
-          <p class="mb-3 text-base-content/50">
-            调度器每轮从 mihomo
-            读节点/连接并写数据库；这里改的是调度频率和样本时间口径。
-            资源保护阈值、连接采样、评分快照和数据库大小等也在“资源”页集中控制。
-          </p>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label class="flex flex-col gap-1">
-              完整调度轮询间隔（秒）
-              <input
-                v-model.number="settings.sampling.poll_seconds"
-                type="number"
-                min="20"
-                max="600"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                20–600；改小更新更快但 CPU 和请求增加；建议 60，压力大可 90–120
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              数据新鲜度（分钟）
-              <input
-                v-model.number="settings.sampling.stale_minutes"
-                type="number"
-                min="2"
-                max="120"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                2–120；样本超过此时间算过期，不评分、不推荐；建议 10
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              最小测试间隔（秒）
-              <input
-                v-model.number="settings.sampling.min_test_interval_sec"
-                type="number"
-                min="10"
-                max="3600"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                保留参数；主动补测实际由下方“补测最小间隔”控制
-              </span>
-            </label>
-            <div class="flex flex-col gap-1 text-base-content/50">
-              <span>连接/流量采样间隔、评分快照间隔</span>
-              <span class="text-[11px]">
-                在“资源”页 → 资源控制与优化设置里修改（当前连接采样 15
-                秒、评分快照 300 秒）。
-              </span>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              调度器每轮从 mihomo
+              读节点/连接并写数据库；这里改的是调度频率和样本时间口径。
+              资源保护阈值、连接采样、评分快照和数据库大小等也在“资源”页集中控制。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label class="flex flex-col gap-1">
+                完整调度轮询间隔（秒）
+                <input
+                  v-model.number="settings.sampling.poll_seconds"
+                  type="number"
+                  min="20"
+                  max="600"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  20–600；改小更新更快但 CPU 和请求增加；建议 60，压力大可
+                  90–120
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                数据新鲜度（分钟）
+                <input
+                  v-model.number="settings.sampling.stale_minutes"
+                  type="number"
+                  min="2"
+                  max="120"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  2–120；样本超过此时间算过期，不评分、不推荐；建议 10
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                最小测试间隔（秒）
+                <input
+                  v-model.number="settings.sampling.min_test_interval_sec"
+                  type="number"
+                  min="10"
+                  max="3600"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  保留参数；主动补测实际由下方“补测最小间隔”控制
+                </span>
+              </label>
+              <div class="flex flex-col gap-1 text-base-content/50">
+                <span>连接/流量采样间隔、评分快照间隔</span>
+                <span class="text-[11px]">
+                  在“资源”页 → 资源控制与优化设置里修改（当前连接采样 15
+                  秒、评分快照 300 秒）。
+                </span>
+              </div>
             </div>
-          </div>
+          </details>
         </section>
 
         <!-- 5. active probe -->
@@ -3082,133 +3234,141 @@ onBeforeUnmount(() => {
               立即补测一次
             </button>
           </div>
-          <p class="mb-3 text-base-content/50">
-            只对“按组管理”里启用的组工作：节点数据过期/缺失时主动调用 mihomo
-            组测速补齐样本。关闭后过期节点会一直不参与推荐；补测会增加路由器和节点请求量。
-          </p>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label class="flex flex-col gap-1">
-              补测过期阈值（分钟）
-              <input
-                v-model.number="settings.sampling.active.stale_minutes"
-                type="number"
-                min="2"
-                max="120"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                专门用于判断要不要主动补测；超过此时间无样本才补测
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              常规每轮节点上限（个）
-              <input
-                v-model.number="settings.sampling.active.max_nodes"
-                type="number"
-                min="5"
-                max="300"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                5–300；越大补得快但一轮耗时和 CPU 升高；建议 20
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              单次超时（毫秒）
-              <input
-                v-model.number="settings.sampling.active.timeout_ms"
-                type="number"
-                min="1000"
-                max="15000"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                1000–15000；过小误判失败，过大拖慢补测轮次；建议 5000
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              最小间隔（秒）
-              <input
-                v-model.number="settings.sampling.active.min_interval_sec"
-                type="number"
-                min="30"
-                max="1800"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                30–1800；两次补测至少间隔多久；过小会频繁测速
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              闲时时段
-              <input
-                v-model="settings.sampling.active.idle_window"
-                placeholder="02:00-06:00"
-                class="input-bordered input w-28 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                此时间段内用下面较大的闲时上限；支持跨午夜如 23:00-06:00
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              闲时每轮节点上限（个）
-              <input
-                v-model.number="settings.sampling.active.idle_max_nodes"
-                type="number"
-                min="5"
-                max="400"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                5–400；建议 40；过大夜间也占带宽/CPU
-              </span>
-            </label>
-            <label class="flex flex-col gap-1 sm:col-span-2">
-              主动补测测速地址（留空用默认）
-              <input
-                v-model="settings.sampling.active.test_url"
-                placeholder="留空使用主评分测速地址"
-                class="input-bordered input w-full input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                只影响主动补测请求的 URL，不改变评分数据的来源 URL
-              </span>
-            </label>
-          </div>
-          <div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label class="flex flex-col gap-1 opacity-60">
-              并发（保留项）
-              <input
-                v-model.number="settings.sampling.active.concurrency"
-                type="number"
-                min="1"
-                max="32"
-                class="input-bordered input w-24 input-xs"
-                disabled
-              />
-              <span class="text-[11px] text-base-content/40">
-                当前版本组测速并发由内核处理，此项仅保留配置、暂不影响实际并发
-              </span>
-            </label>
-            <label class="flex flex-col gap-1 opacity-60">
-              闲时并发（保留项）
-              <input
-                v-model.number="settings.sampling.active.idle_concurrency"
-                type="number"
-                min="1"
-                max="32"
-                class="input-bordered input w-24 input-xs"
-                disabled
-              />
-              <span class="text-[11px] text-base-content/40">
-                同上，当前版本暂不生效
-              </span>
-            </label>
-          </div>
-          <div class="mt-2 text-[11px] text-base-content/40">
-            最近一次补测：{{ fmtTime(status?.active_probe?.last_ts) }} ·
-            {{ status?.active_probe?.note || '--' }}
-          </div>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              只对“按组管理”里启用的组工作：节点数据过期/缺失时主动调用 mihomo
+              组测速补齐样本。关闭后过期节点会一直不参与推荐；补测会增加路由器和节点请求量。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label class="flex flex-col gap-1">
+                补测过期阈值（分钟）
+                <input
+                  v-model.number="settings.sampling.active.stale_minutes"
+                  type="number"
+                  min="2"
+                  max="120"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  专门用于判断要不要主动补测；超过此时间无样本才补测
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                常规每轮节点上限（个）
+                <input
+                  v-model.number="settings.sampling.active.max_nodes"
+                  type="number"
+                  min="5"
+                  max="300"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  5–300；越大补得快但一轮耗时和 CPU 升高；建议 20
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                单次超时（毫秒）
+                <input
+                  v-model.number="settings.sampling.active.timeout_ms"
+                  type="number"
+                  min="1000"
+                  max="15000"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1000–15000；过小误判失败，过大拖慢补测轮次；建议 5000
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                最小间隔（秒）
+                <input
+                  v-model.number="settings.sampling.active.min_interval_sec"
+                  type="number"
+                  min="30"
+                  max="1800"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  30–1800；两次补测至少间隔多久；过小会频繁测速
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                闲时时段
+                <input
+                  v-model="settings.sampling.active.idle_window"
+                  placeholder="02:00-06:00"
+                  class="input-bordered input w-28 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  此时间段内用下面较大的闲时上限；支持跨午夜如 23:00-06:00
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                闲时每轮节点上限（个）
+                <input
+                  v-model.number="settings.sampling.active.idle_max_nodes"
+                  type="number"
+                  min="5"
+                  max="400"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  5–400；建议 40；过大夜间也占带宽/CPU
+                </span>
+              </label>
+              <label class="flex flex-col gap-1 sm:col-span-2">
+                主动补测测速地址（留空用默认）
+                <input
+                  v-model="settings.sampling.active.test_url"
+                  placeholder="留空使用主评分测速地址"
+                  class="input-bordered input w-full input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  只影响主动补测请求的 URL，不改变评分数据的来源 URL
+                </span>
+              </label>
+            </div>
+            <div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label class="flex flex-col gap-1 opacity-60">
+                并发（保留项）
+                <input
+                  v-model.number="settings.sampling.active.concurrency"
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="input-bordered input w-24 input-xs"
+                  disabled
+                />
+                <span class="text-[11px] text-base-content/40">
+                  当前版本组测速并发由内核处理，此项仅保留配置、暂不影响实际并发
+                </span>
+              </label>
+              <label class="flex flex-col gap-1 opacity-60">
+                闲时并发（保留项）
+                <input
+                  v-model.number="settings.sampling.active.idle_concurrency"
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="input-bordered input w-24 input-xs"
+                  disabled
+                />
+                <span class="text-[11px] text-base-content/40">
+                  同上，当前版本暂不生效
+                </span>
+              </label>
+            </div>
+            <div class="mt-2 text-[11px] text-base-content/40">
+              最近一次补测：{{ fmtTime(status?.active_probe?.last_ts) }} ·
+              {{ status?.active_probe?.note || '--' }}
+            </div>
+          </details>
         </section>
 
         <!-- 6. freeze / dry run -->
@@ -3221,74 +3381,82 @@ onBeforeUnmount(() => {
               >保护人工操作与首次上线</span
             >
           </div>
-          <p class="mb-3 text-base-content/50">
-            冻结：你在面板手动切换某个策略组后，该组暂时不自动切换；
-            干跑：新开启自动切换后先只记录“会怎么切”不真正切。
-          </p>
-          <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <div class="flex flex-col gap-1">
-              <label class="flex items-center gap-1">
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              冻结：你在面板手动切换某个策略组后，该组暂时不自动切换；
+              干跑：新开启自动切换后先只记录“会怎么切”不真正切。
+            </p>
+            <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div class="flex flex-col gap-1">
+                <label class="flex items-center gap-1">
+                  <input
+                    v-model="settings.freeze.enabled"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  手动切换后冻结
+                </label>
+                <span class="text-[11px] text-base-content/40">
+                  开启后手动切组会锁定该组；关闭后手动切换不会冻结
+                </span>
+              </div>
+              <label class="flex flex-col gap-1">
+                冻结时长（小时）
                 <input
-                  v-model="settings.freeze.enabled"
-                  type="checkbox"
-                  class="toggle toggle-xs"
+                  v-model.number="settings.freeze.hours"
+                  type="number"
+                  min="0"
+                  max="72"
+                  class="input-bordered input w-20 input-xs"
                 />
-                手动切换后冻结
+                <span class="text-[11px] text-base-content/40">
+                  0–72；从最后一次手动切换开始算，期满自动恢复智能接管
+                </span>
               </label>
-              <span class="text-[11px] text-base-content/40">
-                开启后手动切组会锁定该组；关闭后手动切换不会冻结
-              </span>
+              <label class="flex flex-col gap-1">
+                干跑时长（小时）
+                <input
+                  v-model.number="settings.dry_run.hours"
+                  type="number"
+                  min="0"
+                  max="168"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  0=不干跑；开启自动切换时从此刻起只观察记录、不真实切换
+                </span>
+              </label>
+              <div class="flex flex-col gap-1 text-base-content/50">
+                <span>当前干跑状态</span>
+                <span v-if="status?.dry_run?.active" class="text-[11px]">
+                  干跑中：到 {{ fmtTime(status.dry_run.until) }}
+                </span>
+                <span v-else class="text-[11px]">当前不在干跑</span>
+              </div>
             </div>
-            <label class="flex flex-col gap-1">
-              冻结时长（小时）
-              <input
-                v-model.number="settings.freeze.hours"
-                type="number"
-                min="0"
-                max="72"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                0–72；从最后一次手动切换开始算，期满自动恢复智能接管
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              干跑时长（小时）
-              <input
-                v-model.number="settings.dry_run.hours"
-                type="number"
-                min="0"
-                max="168"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                0=不干跑；开启自动切换时从此刻起只观察记录、不真实切换
-              </span>
-            </label>
-            <div class="flex flex-col gap-1 text-base-content/50">
-              <span>当前干跑状态</span>
-              <span v-if="status?.dry_run?.active" class="text-[11px]">
-                干跑中：到 {{ fmtTime(status.dry_run.until) }}
-              </span>
-              <span v-else class="text-[11px]">当前不在干跑</span>
+            <div class="flex flex-wrap gap-2">
+              <button
+                class="btn btn-ghost btn-xs"
+                :disabled="saving"
+                @click="resetDryRun"
+              >
+                重置干跑
+              </button>
+              <button
+                class="btn btn-ghost btn-xs"
+                :disabled="saving"
+                @click="endDryRun"
+              >
+                提前结束干跑
+              </button>
             </div>
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <button
-              class="btn btn-ghost btn-xs"
-              :disabled="saving"
-              @click="resetDryRun"
-            >
-              重置干跑
-            </button>
-            <button
-              class="btn btn-ghost btn-xs"
-              :disabled="saving"
-              @click="endDryRun"
-            >
-              提前结束干跑
-            </button>
-          </div>
+          </details>
         </section>
 
         <!-- 7. anti flap + rule execution -->
@@ -3301,105 +3469,113 @@ onBeforeUnmount(() => {
               >避免来回切、控制每轮改几个组</span
             >
           </div>
-          <p class="mb-3 text-base-content/50">
-            冷却和每小时上限同时约束“自动评分切换”和“规则切换”；领先分数与连续确认轮数只约束自动评分切换。
-            规则切换不比较领先分数，规则命中后按自己的条件执行（但仍受冷却/每小时上限约束）。
-          </p>
-          <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label class="flex flex-col gap-1">
-              切换冷却（秒）
-              <input
-                v-model.number="settings.anti_flap.cooldown_sec"
-                type="number"
-                min="0"
-                max="86400"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                同一个目标组切换后多少秒内不再切；0=关闭冷却；当前 900 秒=15
-                分钟
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              每小时最多切（次/组）
-              <input
-                v-model.number="settings.anti_flap.max_switches_per_hour"
-                type="number"
-                min="1"
-                max="100"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                每个目标组最近 60 分钟最多切几次；不是所有组合计；当前 3
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              领先分数（分）
-              <input
-                v-model.number="settings.anti_flap.margin"
-                type="number"
-                min="0"
-                max="100"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                仅自动评分切换：新推荐必须比当前高多少分才切；不影响规则
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              连续确认轮数
-              <input
-                v-model.number="settings.anti_flap.confirm_rounds"
-                type="number"
-                min="1"
-                max="10"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                仅自动评分切换：推荐结果连续几轮一致才切；规则不需要等确认
-              </span>
-            </label>
-          </div>
-          <div class="rounded-xl bg-base-100/40 p-3">
-            <div class="mb-2 font-medium text-base-content/80">
-              规则执行模式（与“规则画布”顶部同一配置）
-            </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              冷却和每小时上限同时约束“自动评分切换”和“规则切换”；领先分数与连续确认轮数只约束自动评分切换。
+              规则切换不比较领先分数，规则命中后按自己的条件执行（但仍受冷却/每小时上限约束）。
+            </p>
+            <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label class="flex flex-col gap-1">
-                优先级模式
-                <select
-                  v-model="settings.rule_priority_mode"
-                  class="select-bordered select select-xs"
-                >
-                  <option value="per_target">
-                    B 并行（按目标组各自第一条命中）
-                  </option>
-                  <option value="global">A 保守（一轮只执行一条规则）</option>
-                </select>
+                切换冷却（秒）
+                <input
+                  v-model.number="settings.anti_flap.cooldown_sec"
+                  type="number"
+                  min="0"
+                  max="86400"
+                  class="input-bordered input w-24 input-xs"
+                />
                 <span class="text-[11px] text-base-content/40">
-                  per_target=
-                  每个目标组各自取从上往下第一条命中，互不阻塞；global=
-                  一轮只执行最靠前的一条命中规则
+                  同一个目标组切换后多少秒内不再切；0=关闭冷却；当前 900 秒=15
+                  分钟
                 </span>
               </label>
               <label class="flex flex-col gap-1">
-                每轮最多改几个目标组
+                每小时最多切（次/组）
                 <input
-                  v-model.number="settings.max_targets_per_round"
+                  v-model.number="settings.anti_flap.max_switches_per_hour"
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  每个目标组最近 60 分钟最多切几次；不是所有组合计；当前 3
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                领先分数（分）
+                <input
+                  v-model.number="settings.anti_flap.margin"
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  仅自动评分切换：新推荐必须比当前高多少分才切；不影响规则
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                连续确认轮数
+                <input
+                  v-model.number="settings.anti_flap.confirm_rounds"
                   type="number"
                   min="1"
                   max="10"
                   class="input-bordered input w-24 input-xs"
-                  :disabled="settings.rule_priority_mode === 'global'"
                 />
                 <span class="text-[11px] text-base-content/40">
-                  仅 B 并行模式生效，1–10；当前 6 正好覆盖全部 6
-                  个可切目标组；改小会让部分组延后到下一轮；紧急规则可突破；global
-                  模式最多改 1 个组
+                  仅自动评分切换：推荐结果连续几轮一致才切；规则不需要等确认
                 </span>
               </label>
             </div>
-          </div>
+            <div class="rounded-xl bg-base-100/40 p-3">
+              <div class="mb-2 font-medium text-base-content/80">
+                规则执行模式（与“规则画布”顶部同一配置）
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label class="flex flex-col gap-1">
+                  优先级模式
+                  <select
+                    v-model="settings.rule_priority_mode"
+                    class="select-bordered select select-xs"
+                  >
+                    <option value="per_target">
+                      B 并行（按目标组各自第一条命中）
+                    </option>
+                    <option value="global">A 保守（一轮只执行一条规则）</option>
+                  </select>
+                  <span class="text-[11px] text-base-content/40">
+                    per_target=
+                    每个目标组各自取从上往下第一条命中，互不阻塞；global=
+                    一轮只执行最靠前的一条命中规则
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  每轮最多改几个目标组
+                  <input
+                    v-model.number="settings.max_targets_per_round"
+                    type="number"
+                    min="1"
+                    max="10"
+                    class="input-bordered input w-24 input-xs"
+                    :disabled="settings.rule_priority_mode === 'global'"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    仅 B 并行模式生效，1–10；当前 6 正好覆盖全部 6
+                    个可切目标组；改小会让部分组延后到下一轮；紧急规则可突破；global
+                    模式最多改 1 个组
+                  </span>
+                </label>
+              </div>
+            </div>
+          </details>
         </section>
 
         <!-- 8. UI / logs -->
@@ -3410,37 +3586,45 @@ onBeforeUnmount(() => {
             <span class="font-medium">⑧ 界面与日志显示</span>
             <span class="badge badge-ghost badge-xs">只影响页面体验</span>
           </div>
-          <p class="mb-3 text-base-content/50">
-            这两个参数只影响“规则目录体检自动刷新”的页面刷新和相同规则日志去重，不影响评分与切换本身。
-          </p>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label class="flex flex-col gap-1">
-              规则目录体检自动刷新（秒，0=关闭）
-              <input
-                v-model.number="settings.ui.rule_preview_refresh_sec"
-                type="number"
-                min="0"
-                max="300"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                0–300；小=体检结果更及时但请求更多；0=不自动刷新
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              日志去重（分钟）
-              <input
-                v-model.number="settings.ui.log_dedupe_minutes"
-                type="number"
-                min="0"
-                max="120"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                同一规则、同一组、同一结果在多少分钟内不重复写日志；0=不去重
-              </span>
-            </label>
-          </div>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              这两个参数只影响“规则目录体检自动刷新”的页面刷新和相同规则日志去重，不影响评分与切换本身。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label class="flex flex-col gap-1">
+                规则目录体检自动刷新（秒，0=关闭）
+                <input
+                  v-model.number="settings.ui.rule_preview_refresh_sec"
+                  type="number"
+                  min="0"
+                  max="300"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  0–300；小=体检结果更及时但请求更多；0=不自动刷新
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                日志去重（分钟）
+                <input
+                  v-model.number="settings.ui.log_dedupe_minutes"
+                  type="number"
+                  min="0"
+                  max="120"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  同一规则、同一组、同一结果在多少分钟内不重复写日志；0=不去重
+                </span>
+              </label>
+            </div>
+          </details>
         </section>
 
         <!-- 9. groups opt-in -->
@@ -3458,160 +3642,194 @@ onBeforeUnmount(() => {
               管理所有策略组
             </label>
           </div>
-          <p class="mb-3 text-base-content/50">
-            “管理所有策略组”开启时忽略下面勾选、所有 Selector
-            组都纳入自动调度的管理范围；
-            关闭时只有勾选“管理”的组会被自动切换（状态页仍展示所有组推荐）。
-            “冻结”=允许手动切换后冻结该组；“仅规则”=关闭该组的自动评分选择，只由规则切换它。
-          </p>
-          <div class="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3">
-            <div
-              v-for="name in targetGroupNames"
-              :key="name"
-              class="flex items-center gap-2 truncate rounded-lg bg-base-100/30 px-2 py-1"
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
             >
-              <label
-                class="flex cursor-pointer items-center gap-1"
-                title="纳入智能调度管理：自动评分和规则都可切换该组"
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              “管理所有策略组”开启时忽略下面勾选、所有 Selector
+              组都纳入自动调度的管理范围；
+              关闭时只有勾选“管理”的组会被自动切换（状态页仍展示所有组推荐）。
+              “冻结”=允许手动切换后冻结该组；“仅规则”=关闭该组的自动评分选择，只由规则切换它。
+            </p>
+            <details class="mb-2">
+              <summary
+                class="settings-toggle cursor-pointer text-[11px] text-base-content/50"
               >
-                <input
-                  v-model="settings.groups[name].enabled"
-                  type="checkbox"
-                  class="checkbox checkbox-xs"
-                />
-                <span>管理</span>
-              </label>
-              <label
-                class="flex cursor-pointer items-center gap-1"
-                title="允许手动切换后冻结该组；取消勾选则手动切该组不冻结"
-              >
-                <input
-                  v-model="settings.groups[name].freeze_enabled"
-                  type="checkbox"
-                  class="checkbox checkbox-xs"
-                />
-                <span>冻结</span>
-              </label>
-              <label
-                class="flex cursor-pointer items-center gap-1"
-                title="仅规则：关闭自动评分选择，只由规则切换；适合流量均摊的叶子机场组"
-              >
-                <input
-                  v-model="settings.groups[name].rule_only"
-                  type="checkbox"
-                  class="checkbox checkbox-xs"
-                />
-                <span>仅规则</span>
-              </label>
-              <span class="truncate text-base-content/70" :title="name">{{
-                name
-              }}</span>
-            </div>
-          </div>
-
-          <div v-if="poolGroups.length" class="mt-4">
-            <div class="mb-1 text-base-content/50">
-              候选池（仅“组套组”的组，如 🚀
-              节点选择）：白名单优先，只从勾选的直接子组里选；候选池为空时用“空池兜底组”，再没有就回到全部直接成员。
-            </div>
-            <div
-              v-for="g in poolGroups"
-              :key="g.name"
-              class="mb-2 rounded-xl bg-base-100/40 p-2"
-            >
-              <details>
-                <summary class="cursor-pointer">
-                  {{ g.name }} · 已选
-                  {{ settings.groups[g.name]?.candidates?.length || 0 }} /
-                  {{ g.direct_groups?.length || 0 }}
-                  <span
-                    v-if="settings.groups[g.name]?.fallback_group"
-                    class="text-base-content/50"
-                  >
-                    · 空池兜底 {{ settings.groups[g.name].fallback_group }}
-                  </span>
-                </summary>
-                <div class="mt-2 flex flex-wrap gap-2">
+                <span class="when-closed"
+                  >▸ 策略组列表（管理 / 冻结 / 仅规则，点击展开勾选）</span
+                >
+                <span class="when-open">▾ 收起策略组列表</span>
+              </summary>
+              <div class="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3">
+                <div
+                  v-for="name in targetGroupNames"
+                  :key="name"
+                  class="flex items-center gap-2 truncate rounded-lg bg-base-100/30 px-2 py-1"
+                >
                   <label
-                    v-for="child in g.direct_groups"
-                    :key="child"
                     class="flex cursor-pointer items-center gap-1"
+                    title="纳入智能调度管理：自动评分和规则都可切换该组"
                   >
                     <input
-                      v-model="settings.groups[g.name].candidates"
+                      v-model="settings.groups[name].enabled"
                       type="checkbox"
                       class="checkbox checkbox-xs"
-                      :value="child"
                     />
-                    <span>{{ child }}</span>
+                    <span>管理</span>
                   </label>
-                </div>
-                <label class="mt-2 flex flex-wrap items-center gap-1">
-                  空池兜底策略组
-                  <select
-                    v-model="settings.groups[g.name].fallback_group"
-                    class="select-bordered select select-xs"
+                  <label
+                    class="flex cursor-pointer items-center gap-1"
+                    title="允许手动切换后冻结该组；取消勾选则手动切该组不冻结"
                   >
-                    <option value="">不设置（回到全部直接成员）</option>
-                    <option
-                      v-for="child in g.direct_groups"
-                      :key="child"
-                      :value="child"
-                    >
-                      {{ child }}
-                    </option>
-                  </select>
-                  <span class="text-base-content/40">
-                    候选池为空时才用这个兜底子组
-                  </span>
-                </label>
-              </details>
-            </div>
-          </div>
-          <div class="mt-4">
-            <div class="mb-1 text-base-content/50">
-              组级颜色阈值覆盖（留空继承全局；只影响该组推荐和规则解析，比如
-              cf456 整体偏慢可单独放宽）：
-            </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div
-                v-for="name in targetGroupNames"
-                :key="`ct-${name}`"
-                class="rounded-xl bg-base-100/40 p-2"
-              >
-                <div class="mb-1 truncate font-medium" :title="name">
-                  {{ name }}
-                </div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <label class="flex items-center gap-1">
-                    绿≤
                     <input
-                      v-model.number="
-                        settings.groups[name].color_thresholds.green_max_ms
-                      "
-                      type="number"
-                      placeholder="继承"
-                      class="input-bordered input w-16 input-xs"
+                      v-model="settings.groups[name].freeze_enabled"
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
                     />
+                    <span>冻结</span>
                   </label>
-                  <label class="flex items-center gap-1">
-                    黄≤
+                  <label
+                    class="flex cursor-pointer items-center gap-1"
+                    title="仅规则：关闭自动评分选择，只由规则切换；适合流量均摊的叶子机场组"
+                  >
                     <input
-                      v-model.number="
-                        settings.groups[name].color_thresholds.yellow_max_ms
-                      "
-                      type="number"
-                      placeholder="继承"
-                      class="input-bordered input w-16 input-xs"
+                      v-model="settings.groups[name].rule_only"
+                      type="checkbox"
+                      class="checkbox checkbox-xs"
                     />
+                    <span>仅规则</span>
                   </label>
-                  <span class="text-[11px] text-base-content/40">
-                    留空=用全局；填数字=该组单独生效
-                  </span>
+                  <span class="truncate text-base-content/70" :title="name">{{
+                    name
+                  }}</span>
                 </div>
               </div>
-            </div>
-          </div>
+            </details>
+
+            <details v-if="poolGroups.length" class="mt-3">
+              <summary
+                class="settings-toggle cursor-pointer text-[11px] text-base-content/50"
+              >
+                <span class="when-closed"
+                  >▸ 候选池配置（仅“组套组”的组，点击展开）</span
+                >
+                <span class="when-open">▾ 收起候选池配置</span>
+              </summary>
+
+              <div class="mb-1 text-base-content/50">
+                候选池（仅“组套组”的组，如 🚀
+                节点选择）：白名单优先，只从勾选的直接子组里选；候选池为空时用“空池兜底组”，再没有就回到全部直接成员。
+              </div>
+              <div
+                v-for="g in poolGroups"
+                :key="g.name"
+                class="mb-2 rounded-xl bg-base-100/40 p-2"
+              >
+                <details>
+                  <summary class="cursor-pointer">
+                    {{ g.name }} · 已选
+                    {{ settings.groups[g.name]?.candidates?.length || 0 }} /
+                    {{ g.direct_groups?.length || 0 }}
+                    <span
+                      v-if="settings.groups[g.name]?.fallback_group"
+                      class="text-base-content/50"
+                    >
+                      · 空池兜底 {{ settings.groups[g.name].fallback_group }}
+                    </span>
+                  </summary>
+                  <div class="mt-2 flex flex-wrap gap-2">
+                    <label
+                      v-for="child in g.direct_groups"
+                      :key="child"
+                      class="flex cursor-pointer items-center gap-1"
+                    >
+                      <input
+                        v-model="settings.groups[g.name].candidates"
+                        type="checkbox"
+                        class="checkbox checkbox-xs"
+                        :value="child"
+                      />
+                      <span>{{ child }}</span>
+                    </label>
+                  </div>
+                  <label class="mt-2 flex flex-wrap items-center gap-1">
+                    空池兜底策略组
+                    <select
+                      v-model="settings.groups[g.name].fallback_group"
+                      class="select-bordered select select-xs"
+                    >
+                      <option value="">不设置（回到全部直接成员）</option>
+                      <option
+                        v-for="child in g.direct_groups"
+                        :key="child"
+                        :value="child"
+                      >
+                        {{ child }}
+                      </option>
+                    </select>
+                    <span class="text-base-content/40">
+                      候选池为空时才用这个兜底子组
+                    </span>
+                  </label>
+                </details>
+              </div>
+            </details>
+            <details class="mt-3">
+              <summary
+                class="settings-toggle cursor-pointer text-[11px] text-base-content/50"
+              >
+                <span class="when-closed"
+                  >▸
+                  组级颜色阈值覆盖（留空继承全局；只影响该组推荐和规则解析，比如
+                  cf456 整体偏慢可单独放宽）</span
+                >
+                <span class="when-open">▾ 收起组级颜色阈值覆盖</span>
+              </summary>
+
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div
+                  v-for="name in targetGroupNames"
+                  :key="`ct-${name}`"
+                  class="rounded-xl bg-base-100/40 p-2"
+                >
+                  <div class="mb-1 truncate font-medium" :title="name">
+                    {{ name }}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <label class="flex items-center gap-1">
+                      绿≤
+                      <input
+                        v-model.number="
+                          settings.groups[name].color_thresholds.green_max_ms
+                        "
+                        type="number"
+                        placeholder="继承"
+                        class="input-bordered input w-16 input-xs"
+                      />
+                    </label>
+                    <label class="flex items-center gap-1">
+                      黄≤
+                      <input
+                        v-model.number="
+                          settings.groups[name].color_thresholds.yellow_max_ms
+                        "
+                        type="number"
+                        placeholder="继承"
+                        class="input-bordered input w-16 input-xs"
+                      />
+                    </label>
+                    <span class="text-[11px] text-base-content/40">
+                      留空=用全局；填数字=该组单独生效
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </details>
         </section>
 
         <!-- 10. telegram -->
@@ -3622,137 +3840,93 @@ onBeforeUnmount(() => {
             <span class="font-medium">⑩ Telegram 通知</span>
             <span class="badge badge-ghost badge-xs">可选，按事件推送手机</span>
           </div>
-          <p class="mb-3 text-base-content/50">
-            Token 只存路由器、页面不返回明文（留空不修改）；默认通过本机 7890
-            代理发送；每小时上限限制自动通知频率，避免刷屏。
-            事件：switch=实际切换、fallback=兜底切换、freeze=手动冻结、error=程序异常、rule=规则通知、failure=连续失败、provider_update=机场更新。
-          </p>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            <label class="flex items-center gap-2">
-              <input
-                v-model="settings.telegram.enabled"
-                type="checkbox"
-                class="toggle toggle-sm"
-              />
-              启用
-            </label>
-            <label class="flex flex-col gap-1">
-              Bot Token
-              <input
-                v-model="settings.telegram.token"
-                type="password"
-                :placeholder="
-                  settings._secrets_configured?.telegram_token
-                    ? '已配置，留空不修改'
-                    : '未配置'
-                "
-                class="input-bordered input input-sm"
-              />
-            </label>
-            <label class="flex flex-col gap-1">
-              Chat ID
-              <input
-                v-model="settings.telegram.chat_id"
-                class="input-bordered input input-sm"
-              />
-            </label>
-            <label class="flex flex-col gap-1">
-              代理地址
-              <input
-                v-model="settings.telegram.proxy"
-                class="input-bordered input input-sm"
-              />
-              <span class="text-[11px] text-base-content/40">
-                默认 http://127.0.0.1:7890；留空则直连 Telegram API
-              </span>
-            </label>
-          </div>
-          <div class="mt-3 flex flex-wrap items-center gap-3">
-            <label
-              v-for="(value, key) in settings.telegram.events"
-              :key="key"
-              class="flex cursor-pointer items-center gap-1 rounded-lg border border-base-content/10 px-2 py-1"
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
             >
-              <input
-                v-model="settings.telegram.events[key]"
-                type="checkbox"
-                class="checkbox checkbox-xs"
-              />
-              {{ key }}
-            </label>
-            <label class="flex items-center gap-1">
-              每小时最多通知
-              <input
-                v-model.number="settings.telegram.max_per_hour"
-                type="number"
-                min="1"
-                max="200"
-                class="input-bordered input w-16 input-xs"
-              />
-            </label>
-            <button class="btn btn-sm" :disabled="saving" @click="saveTelegram">
-              保存通知
-            </button>
-            <button class="btn btn-ghost btn-sm" @click="testTelegram">
-              发测试消息
-            </button>
-          </div>
-        </section>
-
-        <!-- 11. manual provider quota -->
-        <section
-          class="rounded-2xl border border-base-content/10 bg-base-200 p-4 text-xs lg:col-span-2"
-        >
-          <div class="mb-1 flex flex-wrap items-center gap-2">
-            <span class="font-medium">⑪ 机场额度（手工填写）</span>
-            <span class="badge badge-ghost badge-xs">用于规则条件</span>
-          </div>
-          <p class="mb-3 text-base-content/50">
-            这里的总额度/已用/到期日主要给规则里的“机场剩余流量
-            %”“机场剩余天数”用；
-            自动流量统计见“流量额度”页（按节点聚合，上传+下载合计）。填 0
-            或留空表示不限制。
-          </p>
-          <div class="overflow-auto">
-            <table class="table table-xs">
-              <thead>
-                <tr>
-                  <th>机场</th>
-                  <th>总额度 GB</th>
-                  <th>已用 GB</th>
-                  <th>到期日</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="p in providers" :key="p.name">
-                  <td>{{ p.name }}</td>
-                  <td>
-                    <input
-                      v-model.number="
-                        settings.providers_manual[p.name].total_gb
-                      "
-                      type="number"
-                      class="input-bordered input w-24 input-xs"
-                    />
-                  </td>
-                  <td>
-                    <input
-                      v-model.number="settings.providers_manual[p.name].used_gb"
-                      type="number"
-                      class="input-bordered input w-24 input-xs"
-                    />
-                  </td>
-                  <td>
-                    <input
-                      v-model="settings.providers_manual[p.name].expire_at"
-                      type="date"
-                      class="input-bordered input input-xs"
-                    />
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              Token 只存路由器、页面不返回明文（留空不修改）；默认通过本机 7890
+              代理发送；每小时上限限制自动通知频率，避免刷屏。
+              事件：switch=实际切换、fallback=兜底切换、freeze=手动冻结、error=程序异常、rule=规则通知、failure=连续失败、provider_update=机场更新。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.telegram.enabled"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                启用
+              </label>
+              <label class="flex flex-col gap-1">
+                Bot Token
+                <input
+                  v-model="settings.telegram.token"
+                  type="password"
+                  :placeholder="
+                    settings._secrets_configured?.telegram_token
+                      ? '已配置，留空不修改'
+                      : '未配置'
+                  "
+                  class="input-bordered input input-sm"
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                Chat ID
+                <input
+                  v-model="settings.telegram.chat_id"
+                  class="input-bordered input input-sm"
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                代理地址
+                <input
+                  v-model="settings.telegram.proxy"
+                  class="input-bordered input input-sm"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  默认 http://127.0.0.1:7890；留空则直连 Telegram API
+                </span>
+              </label>
+            </div>
+            <div class="mt-3 flex flex-wrap items-center gap-3">
+              <label
+                v-for="(value, key) in settings.telegram.events"
+                :key="key"
+                class="flex cursor-pointer items-center gap-1 rounded-lg border border-base-content/10 px-2 py-1"
+              >
+                <input
+                  v-model="settings.telegram.events[key]"
+                  type="checkbox"
+                  class="checkbox checkbox-xs"
+                />
+                {{ key }}
+              </label>
+              <label class="flex items-center gap-1">
+                每小时最多通知
+                <input
+                  v-model.number="settings.telegram.max_per_hour"
+                  type="number"
+                  min="1"
+                  max="200"
+                  class="input-bordered input w-16 input-xs"
+                />
+              </label>
+              <button
+                class="btn btn-sm"
+                :disabled="saving"
+                @click="saveTelegram"
+              >
+                保存通知
+              </button>
+              <button class="btn btn-ghost btn-sm" @click="testTelegram">
+                发测试消息
+              </button>
+            </div>
+          </details>
         </section>
 
         <!-- 12. database -->
@@ -3775,150 +3949,159 @@ onBeforeUnmount(() => {
               刷新存储信息
             </button>
           </div>
-          <p class="mb-3 text-base-content/50">
-            样本、评分快照、决策日志、CF 统计历史和连接负载统计都存在这个 SQLite
-            数据库；超过上限或超过保留天数会自动清理最旧数据。
-            修改数据库路径后需要重启调度程序，新路径是空库、旧数据不迁移（建议先在“配置备份与数据导出”里备份）。
-          </p>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            <label class="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
-              数据库路径（留空 = 数据目录下的 agent.db）
-              <input
-                v-model="settings.database.path"
-                placeholder="/opt/router-ui/data/agent.db"
-                class="input-bordered input input-sm"
-              />
-            </label>
-            <label class="flex flex-col gap-1">
-              样本保留（天）
-              <input
-                v-model.number="settings.database.samples_days"
-                type="number"
-                min="1"
-                max="30"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                1–30；保留原始延迟样本多少天，越大库越大
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              决策日志保留（天）
-              <input
-                v-model.number="settings.database.decisions_days"
-                type="number"
-                min="1"
-                max="180"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                1–180；切换/规则/设置日志保留天数
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              评分快照保留（天）
-              <input
-                v-model.number="settings.database.snapshots_days"
-                type="number"
-                min="1"
-                max="14"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                1–14；每 5 分钟一次的评分快照保留天数
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              数据库上限（MB）
-              <input
-                v-model.number="settings.database.max_mb"
-                type="number"
-                min="20"
-                max="2000"
-                class="input-bordered input w-24 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                20–2000；超限会删最旧一半样本并 VACUUM；不要超过磁盘剩余
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              CF 统计历史保留（天）
-              <input
-                v-model.number="settings.database.cf_days"
-                type="number"
-                min="1"
-                max="365"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                1–365；每日请求数历史记录，供曲线和趋势查看
-              </span>
-            </label>
-            <label class="flex flex-col gap-1">
-              连接负载统计保留（天）
-              <input
-                v-model.number="settings.database.connection_days"
-                type="number"
-                min="1"
-                max="60"
-                class="input-bordered input w-20 input-xs"
-              />
-              <span class="text-[11px] text-base-content/40">
-                1–60；按分钟聚合的连接负载历史保留天数
-              </span>
-            </label>
-          </div>
-
-          <div v-if="storage?.candidates?.length" class="mt-3 overflow-auto">
-            <table class="table table-xs">
-              <thead>
-                <tr>
-                  <th>候选目录</th>
-                  <th>存在</th>
-                  <th>可写</th>
-                  <th>可用 / 总量</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in storage.candidates" :key="item.path">
-                  <td class="break-all">{{ item.path }}</td>
-                  <td>{{ item.exists ? '是' : '否' }}</td>
-                  <td>
-                    <span
-                      class="badge badge-xs"
-                      :class="item.writable ? 'badge-success' : 'badge-error'"
-                    >
-                      {{ item.writable ? '可写' : '不可写' }}
-                    </span>
-                  </td>
-                  <td>
-                    {{ item.free_gb ?? '--' }} / {{ item.total_gb ?? '--' }} GB
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-
-          <div class="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              class="btn btn-primary btn-sm"
-              :disabled="saving"
-              @click="saveSettings"
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
             >
-              保存全部设置
-            </button>
-            <button
-              class="btn btn-sm btn-warning"
-              :disabled="saving"
-              @click="restartAgent"
-            >
-              立即重启调度程序
-            </button>
-            <span class="text-base-content/40">
-              重启由 procd 自动拉起，约 5
-              秒不可用；修改数据库路径后需重启才生效。
-            </span>
-          </div>
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              样本、评分快照、决策日志、CF 统计历史和连接负载统计都存在这个
+              SQLite 数据库；超过上限或超过保留天数会自动清理最旧数据。
+              修改数据库路径后需要重启调度程序，新路径是空库、旧数据不迁移（建议先在“配置备份与数据导出”里备份）。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <label class="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
+                数据库路径（留空 = 数据目录下的 agent.db）
+                <input
+                  v-model="settings.database.path"
+                  placeholder="/opt/router-ui/data/agent.db"
+                  class="input-bordered input input-sm"
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                样本保留（天）
+                <input
+                  v-model.number="settings.database.samples_days"
+                  type="number"
+                  min="1"
+                  max="30"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–30；保留原始延迟样本多少天，越大库越大
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                决策日志保留（天）
+                <input
+                  v-model.number="settings.database.decisions_days"
+                  type="number"
+                  min="1"
+                  max="180"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–180；切换/规则/设置日志保留天数
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                评分快照保留（天）
+                <input
+                  v-model.number="settings.database.snapshots_days"
+                  type="number"
+                  min="1"
+                  max="14"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–14；每 5 分钟一次的评分快照保留天数
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                数据库上限（MB）
+                <input
+                  v-model.number="settings.database.max_mb"
+                  type="number"
+                  min="20"
+                  max="2000"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  20–2000；超限会删最旧一半样本并 VACUUM；不要超过磁盘剩余
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                CF 统计历史保留（天）
+                <input
+                  v-model.number="settings.database.cf_days"
+                  type="number"
+                  min="1"
+                  max="365"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–365；每日请求数历史记录，供曲线和趋势查看
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                连接负载统计保留（天）
+                <input
+                  v-model.number="settings.database.connection_days"
+                  type="number"
+                  min="1"
+                  max="60"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–60；按分钟聚合的连接负载历史保留天数
+                </span>
+              </label>
+            </div>
+
+            <div v-if="storage?.candidates?.length" class="mt-3 overflow-auto">
+              <table class="table table-xs">
+                <thead>
+                  <tr>
+                    <th>候选目录</th>
+                    <th>存在</th>
+                    <th>可写</th>
+                    <th>可用 / 总量</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in storage.candidates" :key="item.path">
+                    <td class="break-all">{{ item.path }}</td>
+                    <td>{{ item.exists ? '是' : '否' }}</td>
+                    <td>
+                      <span
+                        class="badge badge-xs"
+                        :class="item.writable ? 'badge-success' : 'badge-error'"
+                      >
+                        {{ item.writable ? '可写' : '不可写' }}
+                      </span>
+                    </td>
+                    <td>
+                      {{ item.free_gb ?? '--' }} /
+                      {{ item.total_gb ?? '--' }} GB
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                class="btn btn-primary btn-sm"
+                :disabled="saving"
+                @click="saveSettings"
+              >
+                保存全部设置
+              </button>
+              <button
+                class="btn btn-sm btn-warning"
+                :disabled="saving"
+                @click="restartAgent"
+              >
+                立即重启调度程序
+              </button>
+              <span class="text-base-content/40">
+                重启由 procd 自动拉起，约 5
+                秒不可用；修改数据库路径后需重启才生效。
+              </span>
+            </div>
+          </details>
         </section>
 
         <!-- 13. config backup / node data export -->
@@ -3935,109 +4118,225 @@ onBeforeUnmount(() => {
               下载诊断包
             </button>
           </div>
-          <p class="mb-2 text-base-content/50">
-            导出配置默认脱敏（不含 Telegram Token / mihomo Secret / CF API
-            Token）；导入前自动备份旧配置，敏感字段留空保持现有。
-            节点数据包用于离线模拟和研究：包含节点清单、原始测速时间线、评分快照、当前配置和规则。
-          </p>
-          <div class="flex flex-wrap items-center gap-2">
-            <button class="btn btn-sm" @click="downloadConfig(false)">
-              导出配置（脱敏）
-            </button>
-            <button class="btn btn-ghost btn-sm" @click="downloadConfig(true)">
-              导出配置（含敏感）
-            </button>
-            <button
-              class="btn btn-sm"
-              :disabled="saving"
-              @click="pickConfigFile"
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
             >
-              导入配置
-            </button>
-            <input
-              ref="configFileInput"
-              type="file"
-              accept=".json,application/json"
-              class="hidden"
-              @change="importConfig"
-            />
-            <button class="btn btn-sm" :disabled="saving" @click="backupDb">
-              备份数据库
-            </button>
-            <button
-              class="btn btn-ghost btn-sm"
-              :disabled="saving"
-              @click="pruneDb"
-            >
-              立即清理数据库
-            </button>
-            <button class="btn btn-ghost btn-sm" @click="loadDbStats">
-              刷新清理统计
-            </button>
-          </div>
-          <div v-if="dbStats" class="mt-2 text-base-content/60">
-            库大小 {{ dbStats.size_mb }} MB / {{ dbStats.limits?.max_mb }} MB ·
-            样本 {{ dbStats.tables?.samples ?? '--' }} 条 · 决策
-            {{ dbStats.tables?.decisions ?? '--' }} 条 · 快照
-            {{ dbStats.tables?.node_score_snapshots ?? '--' }} 条
-            <span v-if="dbStats.last_prune">
-              · 上次清理 {{ fmtTime(dbStats.last_prune.ts) }}，删除样本
-              {{ dbStats.last_prune.deleted?.samples ?? 0 }} 条，库
-              {{ dbStats.last_prune.size_mb ?? '--' }} MB
-            </span>
-          </div>
-
-          <div class="mt-3 rounded-xl bg-base-100/40 p-2">
-            <div class="mb-2 font-medium">
-              节点数据包导出（ZIP：节点清单 / 测速时间线 / 评分快照 / 当前配置）
-            </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div>
-                <div class="mb-1 text-base-content/50">策略组</div>
-                <div class="max-h-28 space-y-1 overflow-auto">
-                  <label
-                    v-for="g in groups.filter((x) => x.name !== 'GLOBAL')"
-                    :key="`eg-${g.name}`"
-                    class="flex cursor-pointer items-center gap-1"
-                  >
-                    <input
-                      type="checkbox"
-                      class="checkbox checkbox-xs"
-                      :checked="exportGroups.includes(g.name)"
-                      @change="toggleExportGroup(g.name)"
-                    />
-                    <span class="truncate" :title="g.name">{{ g.name }}</span>
-                  </label>
-                </div>
-              </div>
-              <div>
-                <div class="mb-1 text-base-content/50">代理提供商</div>
-                <div class="max-h-28 space-y-1 overflow-auto">
-                  <label
-                    v-for="p in providers"
-                    :key="`ep-${p.name}`"
-                    class="flex cursor-pointer items-center gap-1"
-                  >
-                    <input
-                      type="checkbox"
-                      class="checkbox checkbox-xs"
-                      :checked="exportProviders.includes(p.name)"
-                      @change="toggleExportProvider(p.name)"
-                    />
-                    <span class="truncate" :title="p.name">{{ p.name }}</span>
-                  </label>
-                </div>
-              </div>
-            </div>
-            <div class="mt-2 flex flex-wrap items-center gap-2">
-              <button class="btn btn-primary btn-sm" @click="exportPack">
-                导出节点数据包
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-2 text-base-content/50">
+              导出配置默认脱敏（不含 Telegram Token / mihomo Secret / CF API
+              Token）；导入前自动备份旧配置，敏感字段留空保持现有。
+              节点数据包用于离线模拟和研究：包含节点清单、原始测速时间线、评分快照、当前配置和规则。
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <button class="btn btn-sm" @click="downloadConfig(false)">
+                导出配置（脱敏）
               </button>
-              <span class="text-base-content/40">
-                用于离线分析和本地模拟；不修改路由器设置，只读取数据库与当前内核状态。
+              <button
+                class="btn btn-ghost btn-sm"
+                @click="downloadConfig(true)"
+              >
+                导出配置（含敏感）
+              </button>
+              <button
+                class="btn btn-sm"
+                :disabled="saving"
+                @click="pickConfigFile"
+              >
+                导入配置
+              </button>
+              <input
+                ref="configFileInput"
+                type="file"
+                accept=".json,application/json"
+                class="hidden"
+                @change="importConfig"
+              />
+              <button class="btn btn-sm" :disabled="saving" @click="backupDb">
+                备份数据库
+              </button>
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="saving"
+                @click="pruneDb"
+              >
+                立即清理数据库
+              </button>
+              <button class="btn btn-ghost btn-sm" @click="loadDbStats">
+                刷新清理统计
+              </button>
+            </div>
+            <div v-if="dbStats" class="mt-2 text-base-content/60">
+              库大小 {{ dbStats.size_mb }} MB / {{ dbStats.limits?.max_mb }} MB
+              · 样本 {{ dbStats.tables?.samples ?? '--' }} 条 · 决策
+              {{ dbStats.tables?.decisions ?? '--' }} 条 · 快照
+              {{ dbStats.tables?.node_score_snapshots ?? '--' }} 条
+              <span v-if="dbStats.last_prune">
+                · 上次清理 {{ fmtTime(dbStats.last_prune.ts) }}，删除样本
+                {{ dbStats.last_prune.deleted?.samples ?? 0 }} 条，库
+                {{ dbStats.last_prune.size_mb ?? '--' }} MB
               </span>
             </div>
+
+            <div class="mt-3 rounded-xl bg-base-100/40 p-2">
+              <div class="mb-2 font-medium">
+                节点数据包导出（ZIP：节点清单 / 测速时间线 / 评分快照 /
+                当前配置）
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <div class="mb-1 text-base-content/50">策略组</div>
+                  <div class="max-h-28 space-y-1 overflow-auto">
+                    <label
+                      v-for="g in groups.filter((x) => x.name !== 'GLOBAL')"
+                      :key="`eg-${g.name}`"
+                      class="flex cursor-pointer items-center gap-1"
+                    >
+                      <input
+                        type="checkbox"
+                        class="checkbox checkbox-xs"
+                        :checked="exportGroups.includes(g.name)"
+                        @change="toggleExportGroup(g.name)"
+                      />
+                      <span class="truncate" :title="g.name">{{ g.name }}</span>
+                    </label>
+                  </div>
+                </div>
+                <div>
+                  <div class="mb-1 text-base-content/50">代理提供商</div>
+                  <div class="max-h-28 space-y-1 overflow-auto">
+                    <label
+                      v-for="p in providers"
+                      :key="`ep-${p.name}`"
+                      class="flex cursor-pointer items-center gap-1"
+                    >
+                      <input
+                        type="checkbox"
+                        class="checkbox checkbox-xs"
+                        :checked="exportProviders.includes(p.name)"
+                        @change="toggleExportProvider(p.name)"
+                      />
+                      <span class="truncate" :title="p.name">{{ p.name }}</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+              <div class="mt-2 flex flex-wrap items-center gap-2">
+                <button class="btn btn-primary btn-sm" @click="exportPack">
+                  导出节点数据包
+                </button>
+                <span class="text-base-content/40">
+                  用于离线分析和本地模拟；不修改路由器设置，只读取数据库与当前内核状态。
+                </span>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- 14. node long-term stats db -->
+        <section
+          class="rounded-2xl border border-base-content/10 bg-base-200 p-4 text-xs lg:col-span-2"
+        >
+          <div class="mb-1 flex flex-wrap items-center gap-2">
+            <span class="font-medium">⑭ 节点长期统计（独立数据库）</span>
+            <span class="badge badge-ghost badge-xs"
+              >只记录已启用策略组涉及的节点</span
+            >
           </div>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              独立于上面的
+              agent.db，长期记录节点延迟、评分、绿黄红走势，用于“节点统计”页的排行和详情图表。
+              只记录“按组管理”中已启用策略组涉及的节点；节点连接参数变化会重新统计，节点消失会删除其档案。
+              超过保留天数或数据库上限会自动删最旧数据；修改路径后下一次维护自动切换，不需要重启调度程序。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.node_stats.enabled"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">启用节点长期统计</span>
+                  <span class="text-[11px] text-base-content/40">
+                    关闭后不写入长期统计数据库，已有历史保留但不再新增
+                  </span>
+                </span>
+              </label>
+              <label class="flex flex-col gap-1 sm:col-span-2">
+                独立数据库路径（留空 = 数据目录下的 node_stats.db）
+                <input
+                  v-model="settings.node_stats.path"
+                  placeholder="/opt/router-ui/data/node_stats.db"
+                  class="input-bordered input input-sm"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  单独存放长期统计，不与 agent.db 共用清理策略
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                数据库上限（MB）
+                <input
+                  v-model.number="settings.node_stats.max_mb"
+                  type="number"
+                  min="20"
+                  max="5000"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  20–5000；超过后按最旧优先删除样本/快照/小时聚合并压缩
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                原始样本保留（天）
+                <input
+                  v-model.number="settings.node_stats.raw_days"
+                  type="number"
+                  min="1"
+                  max="90"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–90；延迟折线图和绿黄红走势的原始明细保留天数
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                评分快照保留（天）
+                <input
+                  v-model.number="settings.node_stats.snapshot_days"
+                  type="number"
+                  min="1"
+                  max="365"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–365；评分折线图快照保留天数
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                小时聚合保留（天）
+                <input
+                  v-model.number="settings.node_stats.hourly_days"
+                  type="number"
+                  min="7"
+                  max="3650"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  7–3650；用于 30 天/半年/全部时间范围的走势图与长期排行
+                </span>
+              </label>
+            </div>
+          </details>
         </section>
       </div>
     </template>
@@ -4252,3 +4551,65 @@ onBeforeUnmount(() => {
     </template>
   </div>
 </template>
+
+<style scoped>
+.weight-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 8px;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--color) 18%, transparent);
+  background: linear-gradient(
+    90deg,
+    var(--color) 0%,
+    var(--color) var(--fill, 0%),
+    color-mix(in oklab, var(--color) 18%, transparent) var(--fill, 0%),
+    color-mix(in oklab, var(--color) 18%, transparent) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.weight-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--color) 30%, #0b1220);
+  border: 3px solid var(--color);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--color) 22%, transparent);
+  cursor: pointer;
+}
+
+.weight-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--color) 30%, #0b1220);
+  border: 3px solid var(--color);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--color) 22%, transparent);
+  cursor: pointer;
+}
+
+.weight-range::-moz-range-track {
+  background: transparent;
+}
+
+.settings-toggle {
+  list-style: none;
+}
+.settings-toggle::-webkit-details-marker {
+  display: none;
+}
+.settings-toggle .when-open {
+  display: none;
+}
+details[open] > .settings-toggle .when-open {
+  display: inline;
+}
+details[open] > .settings-toggle .when-closed {
+  display: none;
+}
+</style>
