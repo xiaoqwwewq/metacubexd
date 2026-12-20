@@ -7,7 +7,7 @@ import { useSchedulerApi } from '~/composables/useSchedulerApi'
 
 defineOptions({ name: 'NodeStatsPanel' })
 
-const { api } = useSchedulerApi()
+const { api, agentBase } = useSchedulerApi()
 
 const loading = ref(false)
 const detailLoading = ref(false)
@@ -26,6 +26,31 @@ const navCollapsed = ref(false)
 const navExpanded = ref<Record<string, boolean>>({})
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
+const filters = ref<any[]>([])
+const activeFilters = ref<any[]>([])
+const filterLogic = ref<'and' | 'or'>('and')
+const timeMode = ref<'preset' | 'range' | 'point'>('preset')
+const timeStart = ref('')
+const timeEnd = ref('')
+const timePoint = ref('')
+const timeWindow = ref(10)
+
+const exportOpen = ref(false)
+const exportTimeMode = ref<'current' | 'range' | 'point'>('current')
+const exportStart = ref('')
+const exportEnd = ref('')
+const exportPoint = ref('')
+const exportWindow = ref(10)
+const exportFields = ref<string[]>([
+  'name',
+  'info',
+  'latency',
+  'score',
+  'color',
+])
+const exportFormat = ref<'csv' | 'json'>('csv')
+const exporting = ref(false)
+
 const ranges = [
   { label: '1 小时', value: 3600 },
   { label: '6 小时', value: 21600 },
@@ -41,6 +66,41 @@ const sorts = [
   { label: '稳定性分', value: 'stability' },
   { label: '平均延迟（低优先）', value: 'delay' },
   { label: '绿色占比', value: 'green' },
+]
+const filterFields = [
+  { value: 'score', label: '当前评分' },
+  { value: 'avg_score', label: '平均分' },
+  { value: 'avg_delay', label: '平均延迟(ms)' },
+  { value: 'success_pct', label: '成功率(%)' },
+  { value: 'stability_score', label: '稳定性分' },
+  { value: 'latency_score', label: '延迟分' },
+  { value: 'success_score', label: '成功率分' },
+  { value: 'green_pct', label: '绿色占比(%)' },
+  { value: 'yellow_pct', label: '黄色占比(%)' },
+  { value: 'red_pct', label: '红色占比(%)' },
+  { value: 'samples', label: '样本数' },
+  { value: 'last_ts', label: '最近记录时间戳' },
+  { value: 'name', label: '节点名称' },
+  { value: 'provider', label: '提供商' },
+]
+const filterOps = [
+  { value: 'gte', label: '≥' },
+  { value: 'gt', label: '>' },
+  { value: 'lte', label: '≤' },
+  { value: 'lt', label: '<' },
+  { value: 'eq', label: '=' },
+  { value: 'neq', label: '≠' },
+  { value: 'between', label: '区间' },
+  { value: 'contains', label: '包含' },
+]
+const exportFieldOptions = [
+  { value: 'name', label: '节点名称' },
+  { value: 'info', label: '节点信息（提供商/策略组/指纹/参数/时间）' },
+  { value: 'latency', label: '延迟统计（平均延迟/成功率/样本数）' },
+  { value: 'score', label: '评分（当前/平均/子分/健康门槛）' },
+  { value: 'color', label: '绿/黄/红占比' },
+  { value: 'timeline', label: '时间线明细（延迟/评分序列）' },
+  { value: 'all', label: '全部信息（含时间线）' },
 ]
 
 const ranking = computed<any[]>(() => overview.value?.ranking || [])
@@ -118,18 +178,65 @@ function nodeInfoRows() {
     .map((k) => ({ key: k, value: String(infoObj[k]) }))
 }
 
+function toEpochLocal(value: string) {
+  if (!value) return null
+  const ms = new Date(value).getTime()
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null
+}
+
+function buildTimePayload() {
+  if (timeMode.value === 'range') {
+    const start = toEpochLocal(timeStart.value)
+    const end = toEpochLocal(timeEnd.value)
+    if (start !== null && end !== null) {
+      return { range: 0, start_ts: start, end_ts: end }
+    }
+  }
+  if (timeMode.value === 'point') {
+    const point = toEpochLocal(timePoint.value)
+    if (point !== null) {
+      return {
+        range: 0,
+        point_ts: point,
+        point_window_sec: Number(timeWindow.value) || 10,
+      }
+    }
+  }
+  return { range: range.value }
+}
+
+function activeDetailWindow() {
+  const payload: any = buildTimePayload()
+  if (payload.start_ts != null && payload.end_ts != null) {
+    return { start_ts: payload.start_ts, end_ts: payload.end_ts }
+  }
+  if (payload.point_ts != null) {
+    const win = (Number(payload.point_window_sec) || 10) * 60
+    return {
+      start_ts: payload.point_ts - win,
+      end_ts: payload.point_ts + win,
+    }
+  }
+  return null
+}
+
 async function loadOverview() {
   loading.value = true
   try {
-    const params = new URLSearchParams({
+    const payload = {
       provider: provider.value,
       group: group.value,
-      range: String(range.value),
       sort: sort.value,
       q: q.value.trim(),
-      limit: '500',
+      limit: 500,
+      filters: activeFilters.value,
+      logic: filterLogic.value,
+      ...buildTimePayload(),
+    }
+    const res = await api('/api/node-stats/query', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     })
-    const res = await api(`/api/node-stats/overview?${params.toString()}`)
     overview.value = res
     error.value = ''
     if (selectedUid.value) {
@@ -155,9 +262,17 @@ async function loadDetail(uid = selectedUid.value) {
   }
   detailLoading.value = true
   try {
-    const res = await api(
-      `/api/node-stats/node?uid=${encodeURIComponent(uid)}&range=${range.value}`,
-    )
+    const params = new URLSearchParams({
+      uid,
+      range: String(range.value),
+    })
+    const win = activeDetailWindow()
+    if (win) {
+      params.set('range', '0')
+      params.set('start_ts', String(win.start_ts))
+      params.set('end_ts', String(win.end_ts))
+    }
+    const res = await api(`/api/node-stats/node?${params.toString()}`)
     if (res.error) {
       toast.error(res.error)
       detail.value = null
@@ -194,6 +309,145 @@ function onSearchInput() {
   searchTimer = setTimeout(() => {
     loadOverview()
   }, 350)
+}
+
+function addFilter() {
+  filters.value.push({ field: 'score', op: 'gte', value: '', value2: '' })
+}
+
+function removeFilter(index: number) {
+  filters.value.splice(index, 1)
+}
+
+function validFilters() {
+  return filters.value.filter(
+    (f) =>
+      f.field &&
+      String(f.value ?? '').trim() !== '' &&
+      (f.op !== 'between' || String(f.value2 ?? '').trim() !== ''),
+  )
+}
+
+function applyFilters() {
+  activeFilters.value = validFilters().map((f) => ({ ...f }))
+  relayout()
+}
+
+function clearFilters() {
+  filters.value = []
+  activeFilters.value = []
+  timeMode.value = 'preset'
+  timeStart.value = ''
+  timeEnd.value = ''
+  timePoint.value = ''
+  relayout()
+}
+
+function openExport() {
+  exportTimeMode.value =
+    timeMode.value === 'preset' ? 'current' : timeMode.value
+  exportStart.value = timeStart.value
+  exportEnd.value = timeEnd.value
+  exportPoint.value = timePoint.value
+  exportWindow.value = timeWindow.value
+  exportOpen.value = true
+}
+
+function toggleExportField(value: string) {
+  if (value === 'all') {
+    exportFields.value = exportFields.value.includes('all') ? [] : ['all']
+    return
+  }
+  let list = exportFields.value.filter((x) => x !== 'all')
+  if (list.includes(value)) list = list.filter((x) => x !== value)
+  else list = [...list, value]
+  exportFields.value = list
+}
+
+function setExportAll() {
+  exportFields.value = exportFieldOptions.map((x) => x.value)
+}
+
+function clearExportFields() {
+  exportFields.value = []
+}
+
+async function exportNow() {
+  if (!exportFields.value.length) {
+    toast.error('请至少选择一项导出内容')
+    return
+  }
+  const payload: any = {
+    provider: provider.value,
+    group: group.value,
+    sort: sort.value,
+    q: q.value.trim(),
+    filters: activeFilters.value,
+    logic: filterLogic.value,
+    fields: exportFields.value,
+    format: exportFormat.value,
+    ...buildTimePayload(),
+  }
+  if (exportTimeMode.value === 'range') {
+    const start = toEpochLocal(exportStart.value)
+    const end = toEpochLocal(exportEnd.value)
+    if (start === null || end === null) {
+      toast.error('请填写完整的自定义时间范围')
+      return
+    }
+    payload.range = 0
+    payload.start_ts = start
+    payload.end_ts = end
+    delete payload.point_ts
+    delete payload.point_window_sec
+  } else if (exportTimeMode.value === 'point') {
+    const point = toEpochLocal(exportPoint.value)
+    if (point === null) {
+      toast.error('请选择时间点')
+      return
+    }
+    payload.range = 0
+    payload.point_ts = point
+    payload.point_window_sec = Number(exportWindow.value) || 10
+    delete payload.start_ts
+    delete payload.end_ts
+  }
+  exporting.value = true
+  try {
+    const res = await fetch(`${agentBase.value}/api/node-stats/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`
+      try {
+        const data = await res.json()
+        message = data?.error || message
+      } catch {
+        // ignore
+      }
+      throw new Error(message)
+    }
+    const blob = await res.blob()
+    const cd = res.headers.get('Content-Disposition') || ''
+    const match = /filename="?([^";]+)"?/i.exec(cd)
+    const filename = match ? match[1] : `node-stats.${exportFormat.value}`
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    toast.success(`已导出 ${filename}`)
+    exportOpen.value = false
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    exporting.value = false
+  }
 }
 
 function toggleProvider(name: string) {
@@ -623,8 +877,11 @@ watch(range, () => {
         >
           展开节点目录
         </button>
+        <button class="btn ml-auto btn-primary btn-xs" @click="openExport">
+          导出节点统计
+        </button>
         <button
-          class="btn ml-auto btn-ghost btn-xs"
+          class="btn btn-ghost btn-xs"
           :disabled="loading"
           @click="relayout"
         >
@@ -700,8 +957,157 @@ watch(range, () => {
               : '当前使用原始样本'
           }}
           · 共 {{ overview?.total || 0 }} 个节点
+          <template v-if="activeFilters.length">
+            · 已应用 {{ activeFilters.length }} 条筛选
+          </template>
+          <template v-if="timeMode !== 'preset'">
+            · 时间：
+            {{
+              timeMode === 'range'
+                ? `${timeStart || '--'} ~ ${timeEnd || '--'}`
+                : `${timePoint || '--'} 前后 ${timeWindow} 分钟`
+            }}
+          </template>
         </span>
       </div>
+      <details
+        class="rounded-xl border border-base-content/10 bg-base-100/30 p-2"
+      >
+        <summary class="cursor-pointer text-[11px] text-base-content/60">
+          高级筛选（多条件）与时间条件
+          <span
+            v-if="activeFilters.length"
+            class="ml-1 badge badge-xs badge-warning"
+          >
+            {{ activeFilters.length }} 条
+          </span>
+        </summary>
+        <div class="mt-2 flex flex-col gap-2">
+          <div class="flex flex-wrap items-center gap-2 text-[11px]">
+            <span>条件关系：</span>
+            <label class="flex items-center gap-1">
+              <input
+                v-model="filterLogic"
+                type="radio"
+                value="and"
+                class="radio radio-xs"
+              />
+              全部满足(AND)
+            </label>
+            <label class="flex items-center gap-1">
+              <input
+                v-model="filterLogic"
+                type="radio"
+                value="or"
+                class="radio radio-xs"
+              />
+              任一满足(OR)
+            </label>
+            <button class="btn btn-outline btn-xs" @click="addFilter">
+              ＋ 添加筛选条件
+            </button>
+          </div>
+          <div v-if="filters.length" class="flex flex-col gap-1.5">
+            <div
+              v-for="(f, fi) in filters"
+              :key="fi"
+              class="flex flex-wrap items-center gap-1.5 rounded-lg border border-base-content/10 bg-base-100/40 p-1.5"
+            >
+              <span class="badge badge-ghost badge-xs">#{{ fi + 1 }}</span>
+              <select
+                v-model="f.field"
+                class="select-bordered select select-xs"
+              >
+                <option
+                  v-for="opt in filterFields"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
+              <select v-model="f.op" class="select-bordered select select-xs">
+                <option
+                  v-for="opt in filterOps"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
+              <input
+                v-model="f.value"
+                class="input-bordered input w-24 input-xs"
+                placeholder="值"
+              />
+              <template v-if="f.op === 'between'">
+                <span>~</span>
+                <input
+                  v-model="f.value2"
+                  class="input-bordered input w-24 input-xs"
+                  placeholder="上限"
+                />
+              </template>
+              <button
+                class="btn btn-ghost text-error btn-xs"
+                @click="removeFilter(fi)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+          <div v-else class="text-[11px] text-base-content/45">
+            还没有筛选条件。可以按当前评分、平均分、平均延迟、成功率、稳定性分、绿/黄/红占比、样本数等多条件筛选。
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-[11px]">
+            <span>时间条件：</span>
+            <select v-model="timeMode" class="select-bordered select select-xs">
+              <option value="preset">跟随上方时间范围</option>
+              <option value="range">自定义时间范围</option>
+              <option value="point">指定时间点前后窗口</option>
+            </select>
+            <template v-if="timeMode === 'range'">
+              <input
+                v-model="timeStart"
+                type="datetime-local"
+                class="input-bordered input input-xs"
+              />
+              <span>~</span>
+              <input
+                v-model="timeEnd"
+                type="datetime-local"
+                class="input-bordered input input-xs"
+              />
+            </template>
+            <template v-if="timeMode === 'point'">
+              <input
+                v-model="timePoint"
+                type="datetime-local"
+                class="input-bordered input input-xs"
+              />
+              <span>前后</span>
+              <input
+                v-model.number="timeWindow"
+                type="number"
+                min="1"
+                max="720"
+                class="input-bordered input w-16 input-xs"
+              />
+              <span>分钟</span>
+            </template>
+            <button class="btn btn-primary btn-xs" @click="applyFilters">
+              应用筛选
+            </button>
+            <button class="btn btn-ghost btn-xs" @click="clearFilters">
+              清空条件
+            </button>
+            <span class="text-[10px] text-base-content/40">
+              例：当前评分 ≥ 80 且 成功率 ≥
+              90；时间点窗口会按该时间点前后统计评分/延迟/绿黄红。
+            </span>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div v-if="error" class="alert text-xs alert-error">
@@ -1429,6 +1835,147 @@ watch(range, () => {
           </template>
         </template>
       </main>
+    </div>
+
+    <!-- Export modal -->
+    <div
+      v-if="exportOpen"
+      class="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-3"
+      @click.self="exportOpen = false"
+    >
+      <div
+        class="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-base-content/15 bg-base-200 p-4 text-xs shadow-2xl"
+      >
+        <div class="mb-3 flex flex-wrap items-center gap-2">
+          <span class="text-sm font-medium">导出节点统计</span>
+          <span class="text-[11px] text-base-content/50">
+            使用当前快捷筛选（{{ activeFilters.length }} 条，{{
+              filterLogic === 'and' ? 'AND' : 'OR'
+            }}）
+          </span>
+          <button
+            class="btn ml-auto btn-ghost btn-xs"
+            @click="exportOpen = false"
+          >
+            关闭
+          </button>
+        </div>
+
+        <div
+          class="mb-3 rounded-xl border border-base-content/10 bg-base-100/30 p-2"
+        >
+          <div class="mb-2 font-medium">时间条件</div>
+          <div class="flex flex-wrap items-center gap-2 text-[11px]">
+            <select
+              v-model="exportTimeMode"
+              class="select-bordered select select-xs"
+            >
+              <option value="current">使用页面当前时间条件</option>
+              <option value="range">自定义时间范围</option>
+              <option value="point">指定时间点前后窗口</option>
+            </select>
+            <template v-if="exportTimeMode === 'range'">
+              <input
+                v-model="exportStart"
+                type="datetime-local"
+                class="input-bordered input input-xs"
+              />
+              <span>~</span>
+              <input
+                v-model="exportEnd"
+                type="datetime-local"
+                class="input-bordered input input-xs"
+              />
+            </template>
+            <template v-if="exportTimeMode === 'point'">
+              <input
+                v-model="exportPoint"
+                type="datetime-local"
+                class="input-bordered input input-xs"
+              />
+              <span>前后</span>
+              <input
+                v-model.number="exportWindow"
+                type="number"
+                min="1"
+                max="720"
+                class="input-bordered input w-16 input-xs"
+              />
+              <span>分钟</span>
+            </template>
+          </div>
+        </div>
+
+        <div
+          class="mb-3 rounded-xl border border-base-content/10 bg-base-100/30 p-2"
+        >
+          <div class="mb-2 flex flex-wrap items-center gap-2">
+            <span class="font-medium">导出内容</span>
+            <button class="btn btn-ghost btn-xs" @click="setExportAll">
+              全选
+            </button>
+            <button class="btn btn-ghost btn-xs" @click="clearExportFields">
+              清空
+            </button>
+          </div>
+          <div class="grid grid-cols-1 gap-1 sm:grid-cols-2">
+            <label
+              v-for="opt in exportFieldOptions"
+              :key="opt.value"
+              class="flex cursor-pointer items-center gap-2 rounded-lg border border-base-content/10 px-2 py-1"
+            >
+              <input
+                type="checkbox"
+                class="checkbox checkbox-xs"
+                :checked="exportFields.includes(opt.value)"
+                @change="toggleExportField(opt.value)"
+              />
+              <span>{{ opt.label }}</span>
+            </label>
+          </div>
+          <div class="mt-1 text-[10px] text-base-content/40">
+            勾选“全部信息”会导出所有字段 + 时间线；时间线在 JSON
+            中为结构数组，在 CSV 中为时间线 JSON 列。
+          </div>
+        </div>
+
+        <div
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-base-content/10 bg-base-100/30 p-2"
+        >
+          <span class="font-medium">导出格式</span>
+          <label class="flex items-center gap-1">
+            <input
+              v-model="exportFormat"
+              type="radio"
+              value="csv"
+              class="radio radio-xs"
+            />
+            CSV（一行一个节点，适合 Excel）
+          </label>
+          <label class="flex items-center gap-1">
+            <input
+              v-model="exportFormat"
+              type="radio"
+              value="json"
+              class="radio radio-xs"
+            />
+            JSON（可包含完整时间线）
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <button class="btn btn-ghost btn-sm" @click="exportOpen = false">
+            取消
+          </button>
+          <button
+            class="btn btn-primary btn-sm"
+            :disabled="exporting"
+            @click="exportNow"
+          >
+            {{ exporting ? '导出中…' : '确认导出' }}
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>

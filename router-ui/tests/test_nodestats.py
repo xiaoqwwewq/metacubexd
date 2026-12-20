@@ -227,5 +227,76 @@ class NodeStatsTest(unittest.TestCase):
         stats._conn.close()
 
 
+    def test_filters_time_window_and_export(self):
+        tmp, engine, stats = self._setup()
+        universe = stats.reconcile()
+        now = int(time.time())
+        stats.record_samples(
+            [
+                ("cf-n1", "", "cf", "u", now + 1, 200, 1, "kernel"),
+                ("cf-n1", "", "cf", "u", now + 2, 300, 1, "kernel"),
+                ("cf-n2", "", "cf", "u", now + 1, 900, 1, "kernel"),
+                ("cf-n2", "", "cf", "u", now + 2, 0, 0, "kernel"),
+            ]
+        )
+        stats.record_snapshots(
+            now + 2,
+            [
+                {"node": "cf-n1", "score": 95, "latency": 90, "stability": 80, "success": 100, "samples": 2, "recent_pass": True, "base_score": 90, "color_string": "G G", "score_plan": "classic"},
+                {"node": "cf-n2", "score": 40, "latency": 30, "stability": 20, "success": 50, "samples": 2, "recent_pass": False, "base_score": 35, "color_string": "Y R", "score_plan": "classic"},
+            ],
+        )
+        ov = stats.overview(
+            range_sec=86400,
+            filters=[{"field": "avg_delay", "op": "lt", "value": 500}],
+        )
+        self.assertEqual([r["name"] for r in ov["ranking"]], ["cf-n1"])
+        ov2 = stats.overview(
+            range_sec=86400,
+            filters=[
+                {"field": "score", "op": "gte", "value": 90},
+                {"field": "success_pct", "op": "lt", "value": 60},
+            ],
+            logic="or",
+        )
+        self.assertEqual(len(ov2["ranking"]), 2)
+        # custom time range around samples
+        ov3 = stats.overview(start_ts=now, end_ts=now + 10)
+        self.assertEqual(len(ov3["ranking"]), 2)
+        self.assertEqual(ov3["window"]["time_mode"], "range")
+        # point window
+        ov4 = stats.overview(point_ts=now + 2, point_window_sec=5)
+        self.assertEqual(ov4["window"]["time_mode"], "point")
+        self.assertEqual(len(ov4["ranking"]), 2)
+        # CSV export
+        fname, ctype, data = stats.export(
+            {
+                "range": 86400,
+                "filters": [{"field": "score", "op": "gte", "value": 50}],
+                "fields": ["name", "info", "latency", "score", "color"],
+                "format": "csv",
+            }
+        )
+        self.assertTrue(fname.endswith(".csv"))
+        text = data.decode("utf-8-sig")
+        self.assertIn("节点名称", text)
+        self.assertIn("当前评分", text)
+        self.assertIn("cf-n1", text)
+        self.assertNotIn("cf-n2", text)
+        # JSON export with timeline
+        fname, ctype, data = stats.export(
+            {
+                "range": 86400,
+                "fields": ["name", "score", "timeline"],
+                "format": "json",
+            }
+        )
+        self.assertTrue(fname.endswith(".json"))
+        payload = json.loads(data.decode("utf-8"))
+        self.assertEqual(payload["count"], 2)
+        self.assertIn("timeline", payload["nodes"][0])
+        stats._conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

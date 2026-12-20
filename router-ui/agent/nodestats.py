@@ -1,4 +1,6 @@
+import csv
 import hashlib
+import io as _io
 import json
 import os
 import sqlite3
@@ -156,6 +158,15 @@ def _node_fingerprint(provider, node):
         default=str,
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _fmt_ts(ts):
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts)))
+    except Exception:
+        return str(ts)
 
 
 class NodeStats:
@@ -784,34 +795,40 @@ class NodeStats:
         return deleted
 
     # ---------------- queries ----------------
-    def _raw_stats(self, since):
+    def _raw_stats(self, since, until=None):
         out = {}
-        rows = self._conn.execute(
-            """SELECT uid, COUNT(*) AS n, SUM(ok) AS ok_count,
+        sql = """SELECT uid, COUNT(*) AS n, SUM(ok) AS ok_count,
                       AVG(CASE WHEN ok=1 AND delay>0 THEN delay END) AS avg_delay,
                       AVG(CASE WHEN ok=1 AND delay>0 THEN delay*delay END) AS avg_delay2,
                       SUM(CASE WHEN color='G' THEN 1 ELSE 0 END) AS green,
                       SUM(CASE WHEN color='Y' THEN 1 ELSE 0 END) AS yellow,
                       SUM(CASE WHEN color='R' THEN 1 ELSE 0 END) AS red,
                       MAX(ts) AS last_ts
-               FROM samples WHERE ts>=? GROUP BY uid""",
-            (since,),
-        )
+               FROM samples WHERE ts>=?"""
+        args = [since]
+        if until is not None:
+            sql += " AND ts<=?"
+            args.append(int(until))
+        sql += " GROUP BY uid"
+        rows = self._conn.execute(sql, tuple(args))
         for r in rows:
             out[r["uid"]] = dict(r)
         return out
 
-    def _hourly_stats(self, since_hour):
+    def _hourly_stats(self, since_hour, until_hour=None):
         out = {}
-        rows = self._conn.execute(
-            """SELECT uid,
+        sql = """SELECT uid,
                       SUM(count) AS n, SUM(ok_count) AS ok_count,
                       SUM(avg_delay * ok_count) AS delay_sum,
                       SUM(green) AS green, SUM(yellow) AS yellow, SUM(red) AS red,
                       MAX(hour+3600) AS last_ts
-               FROM hourly WHERE hour>=? GROUP BY uid""",
-            (since_hour,),
-        )
+               FROM hourly WHERE hour>=?"""
+        args = [since_hour]
+        if until_hour is not None:
+            sql += " AND hour<=?"
+            args.append(int(until_hour))
+        sql += " GROUP BY uid"
+        rows = self._conn.execute(sql, tuple(args))
         for r in rows:
             d = dict(r)
             ok = d.get("ok_count") or 0
@@ -822,28 +839,39 @@ class NodeStats:
             out[r["uid"]] = d
         return out
 
-    def _snapshot_stats(self, since):
+    def _snapshot_stats(self, since, until=None):
         out = {}
-        rows = self._conn.execute(
-            """SELECT uid, AVG(score) AS avg_score,
+        sql = """SELECT uid, AVG(score) AS avg_score,
                       AVG(latency_score) AS avg_latency_score,
                       AVG(stability_score) AS avg_stability_score,
                       AVG(success_score) AS avg_success_score,
                       COUNT(*) AS snap_count
-               FROM snapshots WHERE ts>=? GROUP BY uid""",
-            (since,),
-        )
+               FROM snapshots WHERE ts>=?"""
+        args = [since]
+        if until is not None:
+            sql += " AND ts<=?"
+            args.append(int(until))
+        sql += " GROUP BY uid"
+        rows = self._conn.execute(sql, tuple(args))
         for r in rows:
             out[r["uid"]] = dict(r)
         return out
 
-    def _latest_snapshots(self):
+    def _latest_snapshots(self, asof=None):
         out = {}
-        rows = self._conn.execute(
-            """SELECT s.* FROM snapshots s
-               JOIN (SELECT uid, MAX(ts) AS mts FROM snapshots GROUP BY uid) t
-               ON s.uid=t.uid AND s.ts=t.mts"""
-        )
+        if asof is None:
+            rows = self._conn.execute(
+                """SELECT s.* FROM snapshots s
+                   JOIN (SELECT uid, MAX(ts) AS mts FROM snapshots GROUP BY uid) t
+                   ON s.uid=t.uid AND s.ts=t.mts"""
+            )
+        else:
+            rows = self._conn.execute(
+                """SELECT s.* FROM snapshots s
+                   JOIN (SELECT uid, MAX(ts) AS mts FROM snapshots WHERE ts<=? GROUP BY uid) t
+                   ON s.uid=t.uid AND s.ts=t.mts""",
+                (int(asof),),
+            )
         for r in rows:
             out[r["uid"]] = dict(r)
         return out
@@ -854,6 +882,87 @@ class NodeStats:
             for row in self._conn.execute("SELECT * FROM identities")
         }
 
+    FILTER_FIELDS = {
+        "score",
+        "avg_score",
+        "avg_delay",
+        "success_pct",
+        "stability_score",
+        "latency_score",
+        "success_score",
+        "green_pct",
+        "yellow_pct",
+        "red_pct",
+        "samples",
+        "last_ts",
+        "first_seen",
+        "name",
+        "provider",
+    }
+
+    def _match_filters(self, row, filters, logic="and"):
+        results = []
+        for cond in filters or []:
+            if not isinstance(cond, dict):
+                continue
+            field = str(cond.get("field") or "").strip()
+            if field not in self.FILTER_FIELDS:
+                continue
+            op = str(cond.get("op") or "gte").strip()
+            raw = cond.get("value")
+            value2 = cond.get("value2")
+            if field in ("name", "provider"):
+                text = str(row.get(field) or "").lower()
+                target = str(raw if raw is not None else "").lower()
+                if op in ("eq", "="):
+                    ok = text == target
+                elif op in ("neq", "!="):
+                    ok = text != target
+                else:
+                    ok = target in text
+                results.append(ok)
+                continue
+            current = row.get(field)
+            if current is None:
+                results.append(False)
+                continue
+            if raw is None or str(raw).strip() == "":
+                continue
+            try:
+                cur = float(current)
+                a = float(raw)
+            except Exception:
+                results.append(False)
+                continue
+            if op == "between":
+                if value2 is None or str(value2).strip() == "":
+                    continue
+                try:
+                    b = float(value2)
+                except Exception:
+                    results.append(False)
+                    continue
+                low, high = (a, b) if a <= b else (b, a)
+                ok = low <= cur <= high
+            elif op in ("gte", ">="):
+                ok = cur >= a
+            elif op in ("gt", ">"):
+                ok = cur > a
+            elif op in ("lte", "<="):
+                ok = cur <= a
+            elif op in ("lt", "<"):
+                ok = cur < a
+            elif op in ("eq", "="):
+                ok = cur == a
+            elif op in ("neq", "!="):
+                ok = cur != a
+            else:
+                ok = cur >= a
+            results.append(ok)
+        if not results:
+            return True
+        return any(results) if str(logic or "and").lower() == "or" else all(results)
+
     def overview(
         self,
         provider="",
@@ -862,6 +971,12 @@ class NodeStats:
         sort="score",
         q="",
         limit=500,
+        filters=None,
+        logic="and",
+        start_ts=None,
+        end_ts=None,
+        point_ts=None,
+        point_window_sec=10,
     ):
         if not self.enabled():
             return {
@@ -880,17 +995,48 @@ class NodeStats:
             now = int(time.time())
             range_sec = int(range_sec or 0)
             raw_days = int(self.cfg().get("raw_days") or 7)
-            use_hourly = range_sec == 0 or range_sec > raw_days * 86400
-            latest = self._latest_snapshots()
-            if use_hourly:
-                since_ts = now - range_sec if range_sec > 0 else 0
-                since_ts = (since_ts // 3600) * 3600
-                stats = self._hourly_stats(since_ts)
-                snap_stats = self._snapshot_stats(now - int(self.cfg().get("snapshot_days") or 30) * 86400)
+            snap_days = int(self.cfg().get("snapshot_days") or 30)
+            time_mode = "preset"
+            query_until = None
+            if point_ts is not None and str(point_ts) != "":
+                point_val = int(point_ts)
+                win_sec = max(1, int(point_window_sec or 10)) * 60
+                win_start = point_val - win_sec
+                win_end = point_val + win_sec
+                time_mode = "point"
+                query_until = win_end
+            elif start_ts is not None and end_ts is not None and str(start_ts) != "" and str(end_ts) != "":
+                win_start = int(start_ts)
+                win_end = int(end_ts)
+                if win_end < win_start:
+                    win_start, win_end = win_end, win_start
+                time_mode = "range"
+                query_until = win_end
             else:
-                since_ts = now - range_sec
-                stats = self._raw_stats(since_ts)
-                snap_stats = self._snapshot_stats(since_ts)
+                win_end = now
+                win_start = 0 if range_sec <= 0 else now - range_sec
+            use_hourly = (
+                win_start == 0
+                or (win_end - win_start) > raw_days * 86400
+            )
+            latest = self._latest_snapshots(query_until)
+            if use_hourly:
+                since_ts = (max(0, win_start) // 3600) * 3600
+                until_hour = (
+                    (query_until // 3600) * 3600
+                    if query_until is not None
+                    else None
+                )
+                stats = self._hourly_stats(since_ts, until_hour)
+                snap_since = (
+                    max(win_start, win_end - snap_days * 86400)
+                    if time_mode == "preset"
+                    else win_start
+                )
+                snap_stats = self._snapshot_stats(snap_since, query_until)
+            else:
+                stats = self._raw_stats(win_start, query_until)
+                snap_stats = self._snapshot_stats(win_start, query_until)
             current_nodes = self._current_nodes()
             # enabled groups list
             enabled_groups = self._enabled_groups()
@@ -971,9 +1117,26 @@ class NodeStats:
                         "last_ts": st.get("last_ts") or last.get("ts") or ident.get("last_seen"),
                         "recent_pass": bool(last.get("recent_pass")) if last else None,
                         "color": last.get("color") or "",
+                        "color_adj": last.get("color_adj"),
+                        "color_quality": last.get("color_quality"),
+                        "only_fallback": bool(last.get("only_fallback"))
+                        if last
+                        else None,
+                        "score_plan": last.get("score_plan") or "",
+                        "scoring_hash": last.get("scoring_hash") or "",
+                        "median_ms": last.get("median_ms"),
+                        "cv": last.get("cv"),
+                        "success_pct_last": last.get("success_pct"),
+                        "config_fp": ident.get("config_fp") or item.get("config_fp") or "",
                         "node_info": json.loads(ident.get("node_info") or "{}"),
                     }
                 )
+            if filters:
+                rows = [
+                    row
+                    for row in rows
+                    if self._match_filters(row, filters, logic)
+                ]
             reverse = True
             if sort == "delay":
                 rows.sort(
@@ -1022,25 +1185,18 @@ class NodeStats:
                 )
             for idx, row in enumerate(rows):
                 row["rank"] = idx + 1
-            # nav from filtered rows (ignore search/limit)
-            nav_rows = []
-            for uid, item in universe.items():
-                if provider and item["provider"] != provider:
-                    continue
-                if group and group not in (item.get("groups") or []):
-                    continue
-                ident = identities.get(uid) or {}
-                last = latest.get(uid) or {}
-                nav_rows.append(
-                    {
-                        "uid": uid,
-                        "name": ident.get("name") or item["name"],
-                        "provider": ident.get("provider", item["provider"]),
-                        "groups": item.get("groups") or [],
-                        "score": last.get("score"),
-                        "current": item["name"] in current_nodes,
-                    }
-                )
+            # nav from filtered/query rows (so filters also narrow the left directory)
+            nav_rows = [
+                {
+                    "uid": row["uid"],
+                    "name": row["name"],
+                    "provider": row["provider"],
+                    "groups": row.get("groups") or [],
+                    "score": row["score"],
+                    "current": row.get("current"),
+                }
+                for row in rows
+            ]
             nav_by_provider = {}
             for item in nav_rows:
                 p = item["provider"] or "手动/其它"
@@ -1055,6 +1211,12 @@ class NodeStats:
                 "ts": now,
                 "range_sec": range_sec,
                 "mode": "hourly" if use_hourly else "raw",
+                "window": {
+                    "start_ts": win_start,
+                    "end_ts": win_end,
+                    "time_mode": time_mode,
+                    "asof": query_until if query_until is not None else now,
+                },
                 "info": self.info(),
                 "providers": [
                     {"name": k, "node_count": v}
@@ -1066,7 +1228,193 @@ class NodeStats:
                 "total": len(rows),
             }
 
-    def node_detail(self, uid, range_sec=86400):
+    def _export_series(self, uid, start, end, use_hourly):
+        if use_hourly:
+            since_hour = (max(0, int(start)) // 3600) * 3600
+            until_hour = (int(end) // 3600) * 3600
+            rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM hourly WHERE uid=? AND hour>=? AND hour<=? ORDER BY hour ASC",
+                    (uid, since_hour, until_hour),
+                )
+            ]
+            return {"mode": "hourly", "hourly": rows}
+        samples = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                (uid, int(start), int(end)),
+            )
+        ]
+        snapshots = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM snapshots WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                (uid, int(start), int(end)),
+            )
+        ]
+        return {"mode": "raw", "samples": samples, "snapshots": snapshots}
+
+    def export(self, payload):
+        if not self.enabled():
+            return None, None, None
+        payload = payload or {}
+        fields = payload.get("fields") or ["name", "score"]
+        if isinstance(fields, str):
+            fields = [x.strip() for x in fields.split(",") if x.strip()]
+        if "all" in fields:
+            fields = ["name", "info", "latency", "score", "color", "timeline"]
+        filters = payload.get("filters") or []
+        logic = payload.get("logic") or "and"
+        fmt = str(payload.get("format") or "csv").lower()
+        view = self.overview(
+            provider=payload.get("provider") or "",
+            group=payload.get("group") or "",
+            range_sec=int(payload.get("range") or 0),
+            sort=payload.get("sort") or "score",
+            q=payload.get("q") or "",
+            limit=100000,
+            filters=filters,
+            logic=logic,
+            start_ts=payload.get("start_ts"),
+            end_ts=payload.get("end_ts"),
+            point_ts=payload.get("point_ts"),
+            point_window_sec=payload.get("point_window_sec") or 10,
+        )
+        rows = view.get("ranking") or []
+        window = view.get("window") or {}
+        start = int(window.get("start_ts") or 0)
+        end = int(window.get("end_ts") or int(time.time()))
+        use_hourly = view.get("mode") == "hourly"
+        need_timeline = "timeline" in fields
+        timelines = {}
+        if need_timeline:
+            for row in rows:
+                timelines[row["uid"]] = self._export_series(
+                    row["uid"], start, end, use_hourly
+                )
+
+        def build_node(row):
+            uid = row["uid"]
+            item = {"uid": uid}
+            if "name" in fields:
+                item["name"] = row.get("name")
+            if "info" in fields:
+                info = row.get("node_info") or {}
+                item["provider"] = row.get("provider")
+                item["groups"] = row.get("groups") or []
+                item["config_fp"] = row.get("config_fp")
+                item["first_seen"] = row.get("first_seen")
+                item["last_ts"] = row.get("last_ts")
+                item["node_info"] = info
+            if "latency" in fields:
+                item["samples"] = row.get("samples")
+                item["avg_delay"] = row.get("avg_delay")
+                item["success_pct"] = row.get("success_pct")
+            if "score" in fields:
+                item["score"] = row.get("score")
+                item["avg_score"] = row.get("avg_score")
+                item["latency_score"] = row.get("latency_score")
+                item["stability_score"] = row.get("stability_score")
+                item["success_score"] = row.get("success_score")
+                item["score_plan"] = row.get("score_plan")
+                item["recent_pass"] = row.get("recent_pass")
+                item["color"] = row.get("color")
+                item["scoring_hash"] = row.get("scoring_hash")
+            if "color" in fields:
+                item["green_pct"] = row.get("green_pct")
+                item["yellow_pct"] = row.get("yellow_pct")
+                item["red_pct"] = row.get("red_pct")
+            if need_timeline:
+                item["timeline"] = timelines.get(uid)
+            return item
+
+        if fmt == "json":
+            out = {
+                "exported_at": int(time.time()),
+                "window": window,
+                "filters": filters,
+                "logic": logic,
+                "count": len(rows),
+                "nodes": [build_node(r) for r in rows],
+            }
+            body = json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
+            filename = "node-stats-%s.json" % time.strftime("%Y%m%d-%H%M%S")
+            return filename, "application/json; charset=utf-8", body
+
+        columns = []
+        if "name" in fields:
+            columns.append(("节点名称", lambda r: r.get("name")))
+        if "info" in fields:
+            def info_val(r):
+                info = r.get("node_info") or {}
+                return " ".join(
+                    "%s=%s" % (k, info.get(k))
+                    for k in ("type", "server", "port", "network", "tls", "sni")
+                    if info.get(k) not in (None, "")
+                )
+            columns.extend(
+                [
+                    ("提供商", lambda r: r.get("provider")),
+                    ("所属启用策略组", lambda r: "、".join(r.get("groups") or [])),
+                    ("配置指纹", lambda r: r.get("config_fp")),
+                    ("节点参数", info_val),
+                    ("首次记录", lambda r: _fmt_ts(r.get("first_seen"))),
+                    ("最近记录", lambda r: _fmt_ts(r.get("last_ts"))),
+                ]
+            )
+        if "latency" in fields:
+            columns.extend(
+                [
+                    ("样本数", lambda r: r.get("samples")),
+                    ("平均延迟(ms)", lambda r: r.get("avg_delay")),
+                    ("成功率(%)", lambda r: r.get("success_pct")),
+                ]
+            )
+        if "score" in fields:
+            columns.extend(
+                [
+                    ("当前评分", lambda r: r.get("score")),
+                    ("平均分", lambda r: r.get("avg_score")),
+                    ("延迟分", lambda r: r.get("latency_score")),
+                    ("稳定性分", lambda r: r.get("stability_score")),
+                    ("成功率分", lambda r: r.get("success_score")),
+                    ("评分方案", lambda r: r.get("score_plan")),
+                    ("健康门槛", lambda r: "通过" if r.get("recent_pass") else "未达标"
+                     if r.get("recent_pass") is False else ""),
+                    ("最近颜色", lambda r: r.get("color")),
+                ]
+            )
+        if "color" in fields:
+            columns.extend(
+                [
+                    ("绿色占比(%)", lambda r: r.get("green_pct")),
+                    ("黄色占比(%)", lambda r: r.get("yellow_pct")),
+                    ("红色占比(%)", lambda r: r.get("red_pct")),
+                ]
+            )
+        if need_timeline:
+            columns.append(
+                (
+                    "时间线明细(JSON)",
+                    lambda r: json.dumps(
+                        timelines.get(r["uid"]) or {}, ensure_ascii=False
+                    ),
+                )
+            )
+        if not columns:
+            columns.append(("节点名称", lambda r: r.get("name")))
+        buf = _io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([c[0] for c in columns])
+        for row in rows:
+            writer.writerow([c[1](row) for c in columns])
+        body = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        filename = "node-stats-%s.csv" % time.strftime("%Y%m%d-%H%M%S")
+        return filename, "text/csv; charset=utf-8", body
+
+    def node_detail(self, uid, range_sec=86400, start_ts=None, end_ts=None):
         if not self.enabled():
             return {"error": "节点长期统计未开启"}
         self._ensure_db()
@@ -1084,20 +1432,33 @@ class NodeStats:
             now = int(time.time())
             range_sec = int(range_sec or 0)
             raw_days = int(self.cfg().get("raw_days") or 7)
-            use_hourly = range_sec == 0 or range_sec > raw_days * 86400
+            if (
+                start_ts is not None
+                and end_ts is not None
+                and str(start_ts) != ""
+                and str(end_ts) != ""
+            ):
+                q_start = max(0, int(start_ts))
+                q_end = int(end_ts)
+                if q_end < q_start:
+                    q_start, q_end = q_end, q_start
+            else:
+                q_start = now - range_sec if range_sec > 0 else 0
+                q_end = now + 300
+            use_hourly = q_start == 0 or (q_end - q_start) > raw_days * 86400
             latest = self._conn.execute(
-                "SELECT * FROM snapshots WHERE uid=? ORDER BY ts DESC LIMIT 1", (uid,)
+                "SELECT * FROM snapshots WHERE uid=? AND ts<=? ORDER BY ts DESC LIMIT 1",
+                (uid, q_end),
             ).fetchone()
             latest = dict(latest) if latest else {}
             if use_hourly:
-                since = (
-                    ((now - range_sec) // 3600) * 3600 if range_sec > 0 else 0
-                )
+                since = ((max(0, q_start)) // 3600) * 3600
+                until_hour = (q_end // 3600) * 3600
                 hourly_rows = [
                     dict(r)
                     for r in self._conn.execute(
-                        "SELECT * FROM hourly WHERE uid=? AND hour>=? ORDER BY hour ASC",
-                        (uid, since),
+                        "SELECT * FROM hourly WHERE uid=? AND hour>=? AND hour<=? ORDER BY hour ASC",
+                        (uid, since, until_hour),
                     )
                 ]
                 samples = []
@@ -1133,19 +1494,18 @@ class NodeStats:
                     sum(stability) / len(stability) if stability else None
                 )
             else:
-                since = now - range_sec
                 samples = [
                     dict(r)
                     for r in self._conn.execute(
-                        "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? AND ts>=? ORDER BY ts ASC",
-                        (uid, since),
+                        "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                        (uid, q_start, q_end),
                     )
                 ]
                 snapshots = [
                     dict(r)
                     for r in self._conn.execute(
-                        "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM snapshots WHERE uid=? AND ts>=? ORDER BY ts ASC",
-                        (uid, since),
+                        "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM snapshots WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                        (uid, q_start, q_end),
                     )
                 ]
                 count = len(samples)
@@ -1285,5 +1645,9 @@ class NodeStats:
                 "recent": recent,
                 "scoring_versions": versions,
                 "range_sec": range_sec,
+                "window": {
+                    "start_ts": q_start,
+                    "end_ts": q_end,
+                },
                 "info": self.info(),
             }

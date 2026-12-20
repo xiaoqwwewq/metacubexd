@@ -615,9 +615,16 @@ def make_handler(engine, static_dir):
                     if not uid:
                         return self._json({"error": "uid required"}, 400)
                     rng = int((query.get("range") or ["86400"])[0] or 0)
+                    start_ts = (query.get("start_ts") or [None])[0]
+                    end_ts = (query.get("end_ts") or [None])[0]
                     with engine.lock:
                         return self._json(
-                            engine.node_stats.node_detail(uid, range_sec=rng)
+                            engine.node_stats.node_detail(
+                                uid,
+                                range_sec=rng,
+                                start_ts=start_ts,
+                                end_ts=end_ts,
+                            )
                         )
                 if path == "/api/config-center/overview":
                     with engine.lock:
@@ -1109,6 +1116,32 @@ def make_handler(engine, static_dir):
                 if path == "/api/telegram/test":
                     ok, err = engine.notifier.test()
                     return self._json({"ok": ok, "error": err}, 200 if ok else 400)
+                if path == "/api/node-stats/query":
+                    with engine.lock:
+                        return self._json(
+                            engine.node_stats.overview(
+                                provider=body.get("provider") or "",
+                                group=body.get("group") or "",
+                                range_sec=int(body.get("range") or 0),
+                                sort=body.get("sort") or "score",
+                                q=body.get("q") or "",
+                                limit=int(body.get("limit") or 500),
+                                filters=body.get("filters") or [],
+                                logic=body.get("logic") or "and",
+                                start_ts=body.get("start_ts"),
+                                end_ts=body.get("end_ts"),
+                                point_ts=body.get("point_ts"),
+                                point_window_sec=body.get("point_window_sec") or 10,
+                            )
+                        )
+                if path == "/api/node-stats/export":
+                    res = engine.node_stats.export(body)
+                    if not res or not res[0]:
+                        return self._json(
+                            {"error": "节点长期统计未开启或没有可导出数据"}, 400
+                        )
+                    filename, ctype, data = res
+                    return self._bytes(data, ctype, filename)
                 if path == "/api/config-center/import":
                     src = body.get("path")
                     if not src:
