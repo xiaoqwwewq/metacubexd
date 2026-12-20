@@ -126,9 +126,10 @@ function onMetric(event: Event) {
   const patch: Partial<ConditionNodeData> = { metric, type: 'metric' }
   const def = props.metrics.find((item) => item.key === metric)
   if (def?.compare && !props.node.compare_scope) {
+    const useProvider = metric.startsWith('cf_')
     patch.compare_scope = {
-      type: 'group',
-      name: props.groups[0] || '',
+      type: useProvider ? 'provider' : 'group',
+      name: useProvider ? props.providers[0] || '' : props.groups[0] || '',
     }
   }
   update(patch)

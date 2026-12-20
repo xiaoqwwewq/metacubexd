@@ -3240,6 +3240,15 @@ class Engine:
                         "%s: %s 未配置额度，该条件不会成立"
                         % (name, key)
                     )
+            if metric in (
+                "best_score_delta",
+                "avg_score_delta",
+                "cf_used_pct_delta",
+                "cf_requests_delta",
+            ) and not node.get("compare_scope"):
+                warnings.append(
+                    "%s: %s 需要选择对比数据源，否则条件不会成立" % (name, metric)
+                )
             try:
                 value = float(node.get("value"))
                 if metric in ("group_avg_score", "avg_score", "current_score") and not (
@@ -3312,6 +3321,26 @@ class Engine:
             return self.connection_scope_metrics(scope_type, scope_name).get(
                 "avg_5m", 0
             )
+        if metric in ("cf_used_pct_delta", "cf_requests_delta"):
+            left = self.cf_scope_summary(scope_type, scope_name)
+            other = compare_scope or {}
+            other_type = (other.get("type") or scope_type) or "provider"
+            other_name = other.get("name") or ""
+            right = self.cf_scope_summary(other_type, other_name)
+            if (
+                not left
+                or not right
+                or not left.get("fresh")
+                or not right.get("fresh")
+            ):
+                return None
+            if metric == "cf_used_pct_delta":
+                if left.get("used_pct") is None or right.get("used_pct") is None:
+                    return None
+                return round(float(left["used_pct"]) - float(right["used_pct"]), 1)
+            if left.get("requests") is None or right.get("requests") is None:
+                return None
+            return int(left["requests"]) - int(right["requests"])
         if metric.startswith("cf_"):
             summary = self.cf_scope_summary(scope_type, scope_name)
             if not summary:

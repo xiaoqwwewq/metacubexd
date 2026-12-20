@@ -632,6 +632,40 @@ class CloudflareAndLoadTest(unittest.TestCase):
         engine.db.close()
 
 
+class CfDeltaMetricTest(unittest.TestCase):
+    def test_cf_used_pct_and_requests_delta(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        table = {
+            "cf456": {"fresh": 1, "used_pct": 24.4, "requests": 24400},
+            "cf789": {"fresh": 1, "used_pct": 14.3, "requests": 14300},
+        }
+        engine.cf_scope_summary = lambda t, n: table.get(n)
+        pct = engine.metric_value_v2(
+            "cf_used_pct_delta",
+            {"type": "provider", "name": "cf456"},
+            compare_scope={"type": "provider", "name": "cf789"},
+        )
+        self.assertEqual(pct, 10.1)
+        req = engine.metric_value_v2(
+            "cf_requests_delta",
+            {"type": "provider", "name": "cf456"},
+            compare_scope={"type": "provider", "name": "cf789"},
+        )
+        self.assertEqual(req, 10100)
+        table["cf789"] = {"fresh": 0, "used_pct": None, "requests": None}
+        self.assertIsNone(
+            engine.metric_value_v2(
+                "cf_used_pct_delta",
+                {"type": "provider", "name": "cf456"},
+                compare_scope={"type": "provider", "name": "cf789"},
+            )
+        )
+        engine.db.close()
+
+
 class ProviderManualMigrationTest(unittest.TestCase):
     def test_provider_manual_migrated_to_traffic_quotas(self):
         tmp = tempfile.mkdtemp()
