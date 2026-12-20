@@ -6,10 +6,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from .config import DEFAULT_CONFIG, deep_merge
+from .configcenter import (
+    ARRAY_TEMPLATES,
+    FIELD_DOCS,
+    MASK,
+    SECTION_SPECS,
+    ConfigCenter,
+)
 from .rules import METRICS, OPERATORS, validate_rule
 
 
 def make_handler(engine, static_dir):
+    center = ConfigCenter(engine)
     class Handler(BaseHTTPRequestHandler):
         server_version = "router-ui/0.1"
 
@@ -561,6 +569,73 @@ def make_handler(engine, static_dir):
                 if path == "/api/notify-log":
                     limit = int((query.get("limit") or ["200"])[0])
                     return self._json(engine.db.list_notify_log(limit))
+                if path == "/api/config-center/schema":
+                    return self._json(
+                        {
+                            "fields": FIELD_DOCS,
+                            "sections": SECTION_SPECS,
+                            "array_templates": ARRAY_TEMPLATES,
+                            "mask": MASK,
+                        }
+                    )
+                if path == "/api/config-center/overview":
+                    with engine.lock:
+                        disc = center.discover()
+                        profiles = center.list_profiles()
+                    disc["profiles"] = profiles
+                    disc["schema"] = {
+                        "fields": FIELD_DOCS,
+                        "sections": SECTION_SPECS,
+                        "array_templates": ARRAY_TEMPLATES,
+                        "mask": MASK,
+                    }
+                    return self._json(disc)
+                if path == "/api/config-center/file":
+                    p = (query.get("path") or [""])[0]
+                    if not p:
+                        return self._json({"error": "path required"}, 400)
+                    res = center.read_file(p)
+                    kv = (center.kernel_info() or {}).get("version") or ""
+                    res["audit"] = center.audit_data(res["data"], kv)
+                    return self._json(res)
+                if path == "/api/config-center/profile":
+                    pid = (query.get("id") or [""])[0]
+                    if not pid:
+                        return self._json({"error": "id required"}, 400)
+                    ver = (query.get("version") or [None])[0]
+                    res = center.get_version(pid, int(ver) if ver else None)
+                    kv = (center.kernel_info() or {}).get("version") or ""
+                    res["audit"] = center.audit_data(res["data"], kv)
+                    return self._json(res)
+                if path == "/api/config-center/diff":
+                    pid = (query.get("id") or [""])[0]
+                    if not pid:
+                        return self._json({"error": "id required"}, 400)
+                    ver = (query.get("version") or [None])[0]
+                    against = (query.get("against") or ["active"])[0]
+                    av = (query.get("against_version") or [None])[0]
+                    return self._json(
+                        center.diff_profile(
+                            pid,
+                            int(ver) if ver else None,
+                            against=against,
+                            against_version=int(av) if av else None,
+                        )
+                    )
+                if path == "/api/config-center/export":
+                    pid = (query.get("id") or [""])[0]
+                    if not pid:
+                        return self._json({"error": "id required"}, 400)
+                    ver = (query.get("version") or [None])[0]
+                    secrets = (query.get("secrets") or ["0"])[0] in ("1", "true", "yes")
+                    text = center.export_yaml(
+                        pid, int(ver) if ver else None, include_secrets=secrets
+                    )
+                    name = "mihomo-%s%s.yaml" % (
+                        pid,
+                        "-v%s" % ver if ver else "",
+                    )
+                    return self._bytes(text.encode("utf-8"), "text/yaml; charset=utf-8", name)
                 if path == "/api/providers":
                     return self._json(self._providers())
                 if path in ("/", "/index.html"):
@@ -993,6 +1068,104 @@ def make_handler(engine, static_dir):
                 if path == "/api/telegram/test":
                     ok, err = engine.notifier.test()
                     return self._json({"ok": ok, "error": err}, 200 if ok else 400)
+                if path == "/api/config-center/import":
+                    src = body.get("path")
+                    if not src:
+                        return self._json({"error": "path required"}, 400)
+                    prof = center.import_file(src, name=body.get("name"))
+                    return self._json({"ok": True, "profile": prof})
+                if path == "/api/config-center/create":
+                    prof = center.create_profile(
+                        body.get("name") or "新配置方案",
+                        data=body.get("data") if isinstance(body.get("data"), dict) else None,
+                    )
+                    return self._json({"ok": True, "profile": prof})
+                if path == "/api/config-center/save":
+                    pid = body.get("profile_id")
+                    data = body.get("data")
+                    if not pid or not isinstance(data, dict):
+                        return self._json({"error": "profile_id 和 data 必填"}, 400)
+                    res = center.save_version(pid, data, note=body.get("note") or "")
+                    return self._json({"ok": True, **res})
+                if path == "/api/config-center/workdraft":
+                    pid = body.get("profile_id")
+                    if not pid or not isinstance(body.get("data"), dict):
+                        return self._json({"error": "profile_id 和 data 必填"}, 400)
+                    res = center.save_workdraft(pid, body.get("version"), body["data"])
+                    return self._json(res)
+                if path == "/api/config-center/workdraft/discard":
+                    pid = body.get("profile_id")
+                    if not pid:
+                        return self._json({"error": "profile_id 必填"}, 400)
+                    return self._json(center.discard_workdraft(pid))
+                if path == "/api/config-center/delete":
+                    pid = body.get("profile_id")
+                    if not pid:
+                        return self._json({"error": "profile_id 必填"}, 400)
+                    return self._json(center.delete_profile(pid))
+                if path == "/api/config-center/cleanup":
+                    return self._json(center.cleanup_unedited())
+                if path == "/api/config-center/restore":
+                    pid = body.get("profile_id")
+                    ver = body.get("version")
+                    if not pid or ver is None:
+                        return self._json({"error": "profile_id 和 version 必填"}, 400)
+                    res = center.restore_version(
+                        pid, int(ver), note=body.get("note") or ""
+                    )
+                    return self._json({"ok": True, **res})
+                if path == "/api/config-center/validate":
+                    pid = body.get("profile_id")
+                    ver = body.get("version")
+                    data = body.get("data")
+                    target = body.get("target_path")
+                    run_kernel = bool(body.get("run_kernel", True))
+                    if isinstance(data, dict):
+                        base_raw = None
+                        if pid:
+                            try:
+                                _m, _v, base_raw = center._load_version_raw(
+                                    pid, int(ver) if ver is not None else None
+                                )
+                            except Exception:
+                                base_raw = None
+                        res = center.validate_data(
+                            data,
+                            base_data=base_raw,
+                            target_path=target,
+                            run_kernel=run_kernel,
+                            profile_id=pid,
+                            version=ver,
+                        )
+                        return self._json(res)
+                    if pid:
+                        _m, vmeta, raw = center._load_version_raw(
+                            pid, int(ver) if ver is not None else None
+                        )
+                        res = center.validate_data(
+                            raw,
+                            base_data=None,
+                            target_path=target,
+                            run_kernel=run_kernel,
+                            profile_id=pid,
+                            version=vmeta.get("version"),
+                        )
+                        return self._json(res)
+                    return self._json({"error": "需要 profile_id 或 data"}, 400)
+                if path in ("/api/config-center/apply", "/api/config-center/apply-restart"):
+                    pid = body.get("profile_id")
+                    ver = body.get("version")
+                    if not pid:
+                        return self._json({"error": "profile_id 必填"}, 400)
+                    res = center.apply(
+                        pid,
+                        int(ver) if ver is not None else None,
+                        target_path=body.get("target_path"),
+                        force=bool(body.get("force")),
+                        restart=path.endswith("apply-restart"),
+                        note=body.get("note") or "",
+                    )
+                    return self._json(res)
                 if path == "/api/tick":
                     engine.tick()
                     return self._json({"ok": True, "last_tick": engine.last_tick})

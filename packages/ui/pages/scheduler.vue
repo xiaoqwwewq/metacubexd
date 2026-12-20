@@ -14,6 +14,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 import ChartBox from '~/components/scheduler/ChartBox.vue'
 import ConditionNode from '~/components/scheduler/ConditionNode.vue'
+import ConfigCenter from '~/components/scheduler/ConfigCenter.vue'
 import ConfigDiagnostics from '~/components/scheduler/ConfigDiagnostics.vue'
 import LatencyHeatmap from '~/components/scheduler/LatencyHeatmap.vue'
 import OverviewPanel from '~/components/scheduler/OverviewPanel.vue'
@@ -179,6 +180,7 @@ function applyUiPrefs() {
     'traffic',
     'settings',
     'logs',
+    'config',
   ]
   if (validTabs.includes(prefs.active_tab)) {
     activeTab.value = prefs.active_tab
@@ -222,6 +224,7 @@ const activeTab = ref<
   | 'traffic'
   | 'settings'
   | 'logs'
+  | 'config'
 >('status')
 const tabs = [
   { key: 'status', label: '状态' },
@@ -235,6 +238,7 @@ const tabs = [
   { key: 'traffic', label: '流量额度' },
   { key: 'settings', label: '设置' },
   { key: 'logs', label: '日志' },
+  { key: 'config', label: '配置' },
 ] as const
 let timer: ReturnType<typeof setInterval> | null = null
 
@@ -4036,6 +4040,11 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </div>
+    </template>
+
+    <!-- Config center -->
+    <template v-if="activeTab === 'config'">
+      <ConfigCenter />
     </template>
 
     <!-- Logs tab -->
