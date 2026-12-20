@@ -792,206 +792,21 @@ onBeforeUnmount(() => {
       >
         保存全部规则
       </button>
+      <button
+        v-if="navCollapsed"
+        class="btn btn-ghost btn-xs"
+        @click="navCollapsed = false"
+      >
+        展开规则导航
+      </button>
       <span class="text-xs text-base-content/50">
         运行时按“紧急 → 优先级 1–9（数字小优先）→
         列表顺序”排序；同级可多个，同级按列表从上到下。
       </span>
     </div>
 
-    <!-- Rule directory -->
-    <template v-if="viewMode === 'directory'">
-      <div class="rounded-2xl border border-base-content/10 bg-base-200 p-4">
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <span class="font-medium">规则目录</span>
-          <span class="text-base-content/50">
-            {{ rules.length }} 条 · 可执行 {{ dirCounts.ready || 0 }} · 不满足
-            {{ dirCounts.false || 0 }} · 等待 {{ dirCounts.waiting || 0 }} ·
-            禁用
-            {{ dirCounts.disabled || 0 }}
-          </span>
-          <input
-            v-model="dirSearch"
-            class="input-bordered input ml-auto w-48 input-xs"
-            placeholder="搜索标题 / 名称"
-          />
-          <label class="flex items-center gap-1">
-            体检自动刷新
-            <input
-              v-model.number="previewIntervalSec"
-              type="number"
-              min="0"
-              max="300"
-              class="input-bordered input w-16 input-xs"
-              @change="saveRefreshInterval"
-            />
-            秒
-          </label>
-          <button
-            class="btn btn-ghost btn-xs"
-            :disabled="refreshingPreviews"
-            @click="refreshPreviews"
-          >
-            {{ refreshingPreviews ? '刷新中…' : '刷新体检' }}
-          </button>
-        </div>
-        <div class="mt-2 flex flex-wrap gap-1">
-          <button
-            v-for="filter in dirFilters"
-            :key="filter.key"
-            class="btn btn-xs"
-            :class="dirFilter === filter.key ? 'btn-primary' : 'btn-ghost'"
-            @click="dirFilter = filter.key"
-          >
-            {{ filter.label }} {{ dirCounts[filter.key] || 0 }}
-          </button>
-        </div>
-        <div class="mt-1 text-[11px] text-base-content/40">
-          0 秒 =
-          关闭自动刷新；间隔保存在路由器配置里，重启后仍生效。体检只计算当前值，不会执行动作。
-        </div>
-      </div>
-
-      <div
-        v-if="!rules.length"
-        class="rounded-2xl border border-dashed border-base-content/15 p-8 text-center text-sm text-base-content/50"
-      >
-        还没有规则。点击“新增规则”，用下拉框点选条件与动作。
-      </div>
-      <div
-        v-else-if="!filteredDirectory.length"
-        class="rounded-2xl border border-dashed border-base-content/15 p-6 text-center text-sm text-base-content/50"
-      >
-        没有符合当前筛选的规则。
-      </div>
-
-      <div
-        v-for="item in filteredDirectory"
-        :key="item.rule.id"
-        class="cursor-pointer rounded-2xl border border-base-content/10 bg-base-200 p-4 transition hover:border-primary/40"
-        @click="openRule(item.rule)"
-      >
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="badge badge-sm badge-neutral"
-            >#{{ item.index + 1 }}</span
-          >
-          <span class="badge badge-xs badge-info">
-            P{{ item.rule.priority || 5 }}
-          </span>
-          <span v-if="item.rule.emergency" class="badge badge-xs badge-error">
-            紧急
-          </span>
-          <span class="badge badge-ghost badge-xs">
-            {{ item.rule.rule_type === 'global' ? '全局' : '按组' }}
-          </span>
-          <span
-            class="min-w-0 flex-1 truncate text-sm font-semibold"
-            :title="ruleTitle(item.rule)"
-          >
-            {{ ruleTitle(item.rule) }}
-          </span>
-          <span class="badge badge-sm" :class="statusOf(item.rule).cls">
-            {{ statusOf(item.rule).label }}
-          </span>
-        </div>
-        <div
-          class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-base-content/50"
-        >
-          <span v-if="item.rule.name">名称：{{ item.rule.name }}</span>
-          <span>
-            目标：{{
-              (item.rule.actions || [])
-                .filter((action) => action.type === 'switch_group')
-                .map((action) => action.group)
-                .filter(Boolean)
-                .join('、') || '无切换'
-            }}
-          </span>
-          <span>
-            最近命中：
-            {{
-              previews[item.rule.id]?.last_fire
-                ? fmtTs(previews[item.rule.id]!.last_fire)
-                : '--'
-            }}
-          </span>
-        </div>
-
-        <div
-          v-if="previews[item.rule.id]"
-          class="mt-2 rounded-xl bg-base-100/40 p-2"
-        >
-          <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px]">
-            <span class="text-base-content/60">
-              {{ reasonLabel(previews[item.rule.id]!.reason) }}
-            </span>
-            <span
-              v-if="
-                previews[item.rule.id]!.condition_ready &&
-                previews[item.rule.id]!.blocked_by?.length
-              "
-              class="text-warning"
-            >
-              条件满足，但本轮目标组已被前面的规则处理：{{
-                previews[item.rule.id]!.blocked_by!.join('、')
-              }}
-            </span>
-          </div>
-          <div
-            v-for="(line, li) in flattenCondition(
-              previews[item.rule.id]!.condition,
-            )"
-            :key="li"
-            class="mb-0.5 flex items-center gap-1 text-[11px]"
-          >
-            <span
-              class="badge badge-xs"
-              :class="line.pass ? 'badge-success' : 'badge-ghost'"
-            >
-              {{ line.pass ? '通过' : '不通过' }}
-            </span>
-            <span class="truncate" :title="line.text">{{ line.text }}</span>
-          </div>
-          <div class="mt-1 text-[11px] text-base-content/60">
-            将执行：
-            <template
-              v-for="(action, ai) in previews[item.rule.id]!.actions || []"
-              :key="ai"
-            >
-              <span v-if="ai > 0"> → </span>
-              <span>{{ previewActionText(action) }}</span>
-            </template>
-          </div>
-          <div
-            v-if="previews[item.rule.id]!.errors?.length"
-            class="mt-1 text-[11px] text-error"
-          >
-            {{ previews[item.rule.id]!.errors!.join('；') }}
-          </div>
-          <div
-            v-if="previews[item.rule.id]!.warnings?.length"
-            class="mt-1 text-[11px] text-warning"
-          >
-            警告：{{ previews[item.rule.id]!.warnings!.join('；') }}
-          </div>
-        </div>
-        <div v-else class="mt-2 text-[11px] text-base-content/40">
-          正在体检…
-        </div>
-
-        <div class="mt-2 flex items-center justify-end text-xs">
-          <button
-            class="btn btn-ghost btn-xs"
-            @click.stop="openRule(item.rule)"
-          >
-            编辑
-          </button>
-        </div>
-      </div>
-    </template>
-
-    <!-- Edit view: left rule name navigation + right editor -->
+    <!-- Rule workspace: persistent left rule navigation + right content -->
     <div
-      v-if="viewMode === 'edit'"
       class="grid min-w-0 grid-cols-1 items-start gap-3"
       :class="navCollapsed ? '' : 'lg:grid-cols-[15rem_minmax(0,1fr)]'"
     >
@@ -1067,353 +882,155 @@ onBeforeUnmount(() => {
       </aside>
 
       <div class="flex min-w-0 flex-col gap-3">
-        <!-- Edit breadcrumb -->
-        <div
-          class="flex flex-wrap items-center gap-2 rounded-2xl border border-base-content/10 bg-base-200 p-3 text-xs"
-        >
-          <button class="btn btn-ghost btn-sm" @click="backToDirectory">
-            ← 返回规则目录
-          </button>
-          <button
-            v-if="navCollapsed"
-            class="btn btn-ghost btn-xs"
-            @click="navCollapsed = false"
-          >
-            展开规则导航
-          </button>
-          <span class="text-base-content/50">正在编辑</span>
-          <span class="min-w-0 flex-1 truncate font-medium">
-            {{
-              currentEditingRule
-                ? ruleNavName(
-                    currentEditingRule,
-                    rules.findIndex((r) => r.id === currentEditingRule!.id),
-                  )
-                : ''
-            }}
-          </span>
-          <span
-            v-if="currentEditingRule && dirtyIds.has(currentEditingRule.id)"
-            class="badge badge-xs badge-warning"
-          >
-            未保存
-          </span>
-          <span v-if="currentEditingRule" class="badge badge-xs badge-info">
-            P{{ currentEditingRule.priority || 5 }}
-          </span>
-          <span
-            v-if="currentEditingRule"
-            class="badge badge-xs"
-            :class="statusOf(currentEditingRule).cls"
-          >
-            {{ statusOf(currentEditingRule).label }}
-          </span>
-        </div>
-
-        <template v-for="(rule, index) in rules" :key="rule.id">
+        <!-- Rule directory -->
+        <template v-if="viewMode === 'directory'">
           <div
-            v-if="editingId === rule.id"
             class="rounded-2xl border border-base-content/10 bg-base-200 p-4"
           >
-            <!-- Header -->
-            <div class="mb-3 flex flex-wrap items-center gap-2">
-              <span class="badge badge-sm badge-neutral">#{{ index + 1 }}</span>
-              <span class="badge badge-xs badge-info" title="优先级，1 最高">
-                P{{ rule.priority || 5 }}
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <span class="font-medium">规则目录</span>
+              <span class="text-base-content/50">
+                {{ rules.length }} 条 · 可执行 {{ dirCounts.ready || 0 }} ·
+                不满足 {{ dirCounts.false || 0 }} · 等待
+                {{ dirCounts.waiting || 0 }} · 禁用
+                {{ dirCounts.disabled || 0 }}
               </span>
               <input
-                v-model="rule.name"
-                class="input-bordered input w-48 input-sm"
-                placeholder="规则名称"
+                v-model="dirSearch"
+                class="input-bordered input ml-auto w-48 input-xs"
+                placeholder="搜索标题 / 名称"
               />
-              <label class="flex cursor-pointer items-center gap-1 text-xs">
-                <input
-                  v-model="rule.enabled"
-                  type="checkbox"
-                  class="toggle toggle-sm"
-                />
-                启用
-              </label>
-              <label class="flex items-center gap-1 text-xs">
-                优先级
-                <select
-                  v-model.number="rule.priority"
-                  class="select-bordered select select-xs"
-                >
-                  <option v-for="level in 9" :key="level" :value="level">
-                    {{ level
-                    }}{{
-                      level === 1 ? '（最高）' : level === 9 ? '（最低）' : ''
-                    }}
-                  </option>
-                </select>
-              </label>
-              <label class="flex items-center gap-1 text-xs">
-                类型
-                <select
-                  v-model="rule.rule_type"
-                  class="select-bordered select select-xs"
-                >
-                  <option value="group">按组规则</option>
-                  <option value="global">全局规则</option>
-                </select>
-              </label>
-              <label class="flex cursor-pointer items-center gap-1 text-xs">
-                <input
-                  v-model="rule.emergency"
-                  type="checkbox"
-                  class="checkbox checkbox-xs"
-                />
-                紧急（可突破每轮 2 组上限与冻结）
-              </label>
-              <span class="ml-auto flex items-center gap-1">
-                <button class="btn btn-ghost btn-xs" @click="saveRules">
-                  保存此规则
-                </button>
-                <button
-                  class="btn btn-ghost btn-xs"
-                  :disabled="index === 0"
-                  @click="moveRule(index, -1)"
-                >
-                  <IconArrowUp class="h-4 w-4" />
-                </button>
-                <button
-                  class="btn btn-ghost btn-xs"
-                  :disabled="index === rules.length - 1"
-                  @click="moveRule(index, 1)"
-                >
-                  <IconArrowDown class="h-4 w-4" />
-                </button>
-                <button
-                  class="btn btn-ghost text-error btn-xs"
-                  @click="removeRule(index)"
-                >
-                  <IconTrash class="h-4 w-4" />
-                </button>
-              </span>
-            </div>
-
-            <!-- Canvas -->
-            <div class="mb-3">
-              <div
-                class="mb-1 flex flex-wrap items-center gap-2 text-xs text-base-content/50"
-              >
-                <button
-                  class="btn btn-ghost btn-xs"
-                  @click="toggleCanvas(rule)"
-                >
-                  {{ canvasOpen[rule.id] ? '收起画布' : '展开画布' }}
-                </button>
-                <span>
-                  画布默认隐藏；展开后可拖动节点、拖圆点连线（连线结构决定条件与动作）。
-                </span>
-              </div>
-              <RuleGraph
-                v-if="canvasOpen[rule.id]"
-                :rule="rule"
-                :metrics="metrics"
-                @layout="(layout) => (rule.layout = layout)"
-                @update:condition="(value) => (rule.condition = value)"
-                @update:actions="(value) => (rule.actions = value)"
-              />
-            </div>
-
-            <!-- Flow -->
-            <div
-              class="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_auto_1.4fr_auto_1fr]"
-            >
-              <div class="rounded-xl bg-base-100/40 p-2 text-xs">
-                <div class="mb-1 text-base-content/50">数据源</div>
-                <template v-if="rule.rule_type !== 'global'">
-                  <div>
-                    默认组（只给没有单独选择数据源的条件兜底；已选数据源的条件以自己选的为准）
-                  </div>
-                  <select
-                    v-model="rule.group"
-                    class="select-bordered select mt-1 select-sm"
-                  >
-                    <option v-for="g in targetGroups" :key="g" :value="g">
-                      {{ groupLabel(g) }}
-                    </option>
-                  </select>
-                </template>
-                <template v-else>
-                  <div class="text-base-content/60">
-                    全局规则不绑定组；下面每个条件都要自己选择数据源（策略组 /
-                    机场 / 集合）。
-                  </div>
-                </template>
-              </div>
-              <div
-                class="hidden items-center justify-center text-base-content/30 lg:flex"
-              >
-                →
-              </div>
-              <div class="rounded-xl bg-base-100/40 p-2">
-                <div class="mb-1 text-xs text-base-content/50">条件</div>
-                <ConditionNode
-                  :node="rule.condition"
-                  :metrics="metrics"
-                  :operators="operators"
-                  :groups="groups"
-                  :providers="providers"
-                  :sets="sets"
-                  :rules="rules.map((r) => ({ id: r.id, name: r.name }))"
-                  :default-group="
-                    rule.rule_type === 'global' ? '' : rule.group || ''
-                  "
-                  :depth="1"
-                  @update:node="(value) => (rule.condition = value)"
-                />
-              </div>
-              <div
-                class="hidden items-center justify-center text-base-content/30 lg:flex"
-              >
-                →
-              </div>
-              <div class="rounded-xl bg-base-100/40 p-2 text-xs">
-                <div
-                  class="mb-1 flex items-center justify-between text-base-content/50"
-                >
-                  <span>动作（按顺序执行）</span>
-                  <button class="btn btn-ghost btn-xs" @click="addAction(rule)">
-                    <IconPlus class="h-4 w-4" />动作
-                  </button>
-                </div>
-                <div class="flex flex-col gap-2">
-                  <div
-                    v-for="(action, ai) in rule.actions"
-                    :key="ai"
-                    class="flex flex-wrap items-center gap-1 rounded-lg border border-base-content/10 p-1"
-                  >
-                    <select
-                      v-model="action.type"
-                      class="select-bordered select select-xs"
-                    >
-                      <option value="switch_group">切换策略组</option>
-                      <option value="notify">发通知</option>
-                      <option value="pause">暂停调度</option>
-                      <option value="resume">恢复调度</option>
-                      <option value="alert">只告警</option>
-                    </select>
-                    <template v-if="action.type === 'switch_group'">
-                      <select
-                        v-model="action.group"
-                        class="select-bordered select select-xs"
-                      >
-                        <option v-for="g in targetGroups" :key="g" :value="g">
-                          {{ groupLabel(g) }}
-                        </option>
-                      </select>
-                      <span
-                        v-if="
-                          action.group && groupEnabled[action.group] === false
-                        "
-                        class="text-warning"
-                      >
-                        未启用（保存会被拒绝）
-                      </span>
-                      <select
-                        v-model="action.to"
-                        class="select-bordered select select-xs"
-                      >
-                        <option
-                          v-for="t in actionTargets"
-                          :key="t.value"
-                          :value="t.value"
-                        >
-                          {{ t.label }}
-                        </option>
-                      </select>
-                    </template>
-                    <input
-                      v-if="action.type === 'notify'"
-                      v-model="action.message"
-                      class="input-bordered input flex-1 input-xs"
-                      placeholder="通知内容"
-                    />
-                    <button
-                      class="btn btn-ghost btn-xs"
-                      @click="removeAction(rule, ai)"
-                    >
-                      <IconTrash class="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Advanced -->
-            <div class="mt-3 flex flex-wrap items-center gap-3 text-xs">
               <label class="flex items-center gap-1">
-                持续满足
+                体检自动刷新
                 <input
-                  v-model.number="rule.for_minutes"
+                  v-model.number="previewIntervalSec"
                   type="number"
                   min="0"
+                  max="300"
                   class="input-bordered input w-16 input-xs"
-                />
-                分钟
-              </label>
-              <label class="flex items-center gap-1">
-                冷却
-                <input
-                  v-model.number="rule.cooldown_sec"
-                  type="number"
-                  min="0"
-                  class="input-bordered input w-20 input-xs"
+                  @change="saveRefreshInterval"
                 />
                 秒
               </label>
               <button
-                class="btn items-center gap-1 btn-sm"
-                :disabled="previewing === rule.id"
-                @click="previewRule(rule)"
+                class="btn btn-ghost btn-xs"
+                :disabled="refreshingPreviews"
+                @click="refreshPreviews"
               >
-                <IconPlayerPlay class="h-4 w-4" />预览 / 体检
+                {{ refreshingPreviews ? '刷新中…' : '刷新体检' }}
               </button>
             </div>
+            <div class="mt-2 flex flex-wrap gap-1">
+              <button
+                v-for="filter in dirFilters"
+                :key="filter.key"
+                class="btn btn-xs"
+                :class="dirFilter === filter.key ? 'btn-primary' : 'btn-ghost'"
+                @click="dirFilter = filter.key"
+              >
+                {{ filter.label }} {{ dirCounts[filter.key] || 0 }}
+              </button>
+            </div>
+            <div class="mt-1 text-[11px] text-base-content/40">
+              0 秒 =
+              关闭自动刷新；间隔保存在路由器配置里，重启后仍生效。体检只计算当前值，不会执行动作。
+            </div>
+          </div>
 
-            <!-- Preview result -->
+          <div
+            v-if="!rules.length"
+            class="rounded-2xl border border-dashed border-base-content/15 p-8 text-center text-sm text-base-content/50"
+          >
+            还没有规则。点击“新增规则”，用下拉框点选条件与动作。
+          </div>
+          <div
+            v-else-if="!filteredDirectory.length"
+            class="rounded-2xl border border-dashed border-base-content/15 p-6 text-center text-sm text-base-content/50"
+          >
+            没有符合当前筛选的规则。
+          </div>
+
+          <div
+            v-for="item in filteredDirectory"
+            :key="item.rule.id"
+            class="cursor-pointer rounded-2xl border border-base-content/10 bg-base-200 p-4 transition hover:border-primary/40"
+            @click="openRule(item.rule)"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="badge badge-sm badge-neutral"
+                >#{{ item.index + 1 }}</span
+              >
+              <span class="badge badge-xs badge-info">
+                P{{ item.rule.priority || 5 }}
+              </span>
+              <span
+                v-if="item.rule.emergency"
+                class="badge badge-xs badge-error"
+              >
+                紧急
+              </span>
+              <span class="badge badge-ghost badge-xs">
+                {{ item.rule.rule_type === 'global' ? '全局' : '按组' }}
+              </span>
+              <span
+                class="min-w-0 flex-1 truncate text-sm font-semibold"
+                :title="ruleTitle(item.rule)"
+              >
+                {{ ruleTitle(item.rule) }}
+              </span>
+              <span class="badge badge-sm" :class="statusOf(item.rule).cls">
+                {{ statusOf(item.rule).label }}
+              </span>
+            </div>
             <div
-              v-if="previews[rule.id]"
-              class="mt-3 rounded-xl border p-3 text-xs"
-              :class="
-                previews[rule.id]!.ready
-                  ? 'border-success/40 bg-success/10'
-                  : 'border-base-content/10 bg-base-100/40'
-              "
+              class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-base-content/50"
             >
-              <div class="mb-1 flex flex-wrap items-center gap-2">
-                <span
-                  class="badge badge-sm"
-                  :class="
-                    previews[rule.id]!.ready ? 'badge-success' : 'badge-ghost'
-                  "
-                >
-                  {{ previews[rule.id]!.ready ? '可执行' : '不执行' }}
-                </span>
+              <span v-if="item.rule.name">名称：{{ item.rule.name }}</span>
+              <span>
+                目标：{{
+                  (item.rule.actions || [])
+                    .filter((action) => action.type === 'switch_group')
+                    .map((action) => action.group)
+                    .filter(Boolean)
+                    .join('、') || '无切换'
+                }}
+              </span>
+              <span>
+                最近命中：
+                {{
+                  previews[item.rule.id]?.last_fire
+                    ? fmtTs(previews[item.rule.id]!.last_fire)
+                    : '--'
+                }}
+              </span>
+            </div>
+
+            <div
+              v-if="previews[item.rule.id]"
+              class="mt-2 rounded-xl bg-base-100/40 p-2"
+            >
+              <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px]">
                 <span class="text-base-content/60">
-                  {{ reasonLabel(previews[rule.id]!.reason) }}
+                  {{ reasonLabel(previews[item.rule.id]!.reason) }}
                 </span>
                 <span
                   v-if="
-                    previews[rule.id]!.condition_ready &&
-                    previews[rule.id]!.blocked_by?.length
+                    previews[item.rule.id]!.condition_ready &&
+                    previews[item.rule.id]!.blocked_by?.length
                   "
                   class="text-warning"
                 >
                   条件满足，但本轮目标组已被前面的规则处理：{{
-                    previews[rule.id]!.blocked_by!.join('、')
+                    previews[item.rule.id]!.blocked_by!.join('、')
                   }}
                 </span>
               </div>
               <div
                 v-for="(line, li) in flattenCondition(
-                  previews[rule.id]!.condition,
+                  previews[item.rule.id]!.condition,
                 )"
                 :key="li"
-                class="mb-0.5 flex items-center gap-1"
+                class="mb-0.5 flex items-center gap-1 text-[11px]"
               >
                 <span
                   class="badge badge-xs"
@@ -1421,12 +1038,12 @@ onBeforeUnmount(() => {
                 >
                   {{ line.pass ? '通过' : '不通过' }}
                 </span>
-                <span>{{ line.text }}</span>
+                <span class="truncate" :title="line.text">{{ line.text }}</span>
               </div>
-              <div class="mt-1 text-base-content/60">
+              <div class="mt-1 text-[11px] text-base-content/60">
                 将执行：
                 <template
-                  v-for="(action, ai) in previews[rule.id]!.actions || []"
+                  v-for="(action, ai) in previews[item.rule.id]!.actions || []"
                   :key="ai"
                 >
                   <span v-if="ai > 0"> → </span>
@@ -1434,20 +1051,422 @@ onBeforeUnmount(() => {
                 </template>
               </div>
               <div
-                v-if="previews[rule.id]!.errors?.length"
-                class="mt-1 flex flex-wrap items-center gap-1 text-error"
+                v-if="previews[item.rule.id]!.errors?.length"
+                class="mt-1 text-[11px] text-error"
               >
-                <IconAlertTriangle class="h-4 w-4" />
-                {{ previews[rule.id]!.errors!.join('；') }}
+                {{ previews[item.rule.id]!.errors!.join('；') }}
               </div>
               <div
-                v-if="previews[rule.id]!.warnings?.length"
-                class="mt-1 text-warning"
+                v-if="previews[item.rule.id]!.warnings?.length"
+                class="mt-1 text-[11px] text-warning"
               >
-                警告：{{ previews[rule.id]!.warnings!.join('；') }}
+                警告：{{ previews[item.rule.id]!.warnings!.join('；') }}
               </div>
             </div>
+            <div v-else class="mt-2 text-[11px] text-base-content/40">
+              正在体检…
+            </div>
+
+            <div class="mt-2 flex items-center justify-end text-xs">
+              <button
+                class="btn btn-ghost btn-xs"
+                @click.stop="openRule(item.rule)"
+              >
+                编辑
+              </button>
+            </div>
           </div>
+        </template>
+
+        <!-- Edit view -->
+        <template v-if="viewMode === 'edit'">
+          <!-- Edit breadcrumb -->
+          <div
+            class="flex flex-wrap items-center gap-2 rounded-2xl border border-base-content/10 bg-base-200 p-3 text-xs"
+          >
+            <button class="btn btn-ghost btn-sm" @click="backToDirectory">
+              ← 返回规则目录
+            </button>
+            <button
+              v-if="navCollapsed"
+              class="btn btn-ghost btn-xs"
+              @click="navCollapsed = false"
+            >
+              展开规则导航
+            </button>
+            <span class="text-base-content/50">正在编辑</span>
+            <span class="min-w-0 flex-1 truncate font-medium">
+              {{
+                currentEditingRule
+                  ? ruleNavName(
+                      currentEditingRule,
+                      rules.findIndex((r) => r.id === currentEditingRule!.id),
+                    )
+                  : ''
+              }}
+            </span>
+            <span
+              v-if="currentEditingRule && dirtyIds.has(currentEditingRule.id)"
+              class="badge badge-xs badge-warning"
+            >
+              未保存
+            </span>
+            <span v-if="currentEditingRule" class="badge badge-xs badge-info">
+              P{{ currentEditingRule.priority || 5 }}
+            </span>
+            <span
+              v-if="currentEditingRule"
+              class="badge badge-xs"
+              :class="statusOf(currentEditingRule).cls"
+            >
+              {{ statusOf(currentEditingRule).label }}
+            </span>
+          </div>
+
+          <template v-for="(rule, index) in rules" :key="rule.id">
+            <div
+              v-if="editingId === rule.id"
+              class="rounded-2xl border border-base-content/10 bg-base-200 p-4"
+            >
+              <!-- Header -->
+              <div class="mb-3 flex flex-wrap items-center gap-2">
+                <span class="badge badge-sm badge-neutral"
+                  >#{{ index + 1 }}</span
+                >
+                <span class="badge badge-xs badge-info" title="优先级，1 最高">
+                  P{{ rule.priority || 5 }}
+                </span>
+                <input
+                  v-model="rule.name"
+                  class="input-bordered input w-48 input-sm"
+                  placeholder="规则名称"
+                />
+                <label class="flex cursor-pointer items-center gap-1 text-xs">
+                  <input
+                    v-model="rule.enabled"
+                    type="checkbox"
+                    class="toggle toggle-sm"
+                  />
+                  启用
+                </label>
+                <label class="flex items-center gap-1 text-xs">
+                  优先级
+                  <select
+                    v-model.number="rule.priority"
+                    class="select-bordered select select-xs"
+                  >
+                    <option v-for="level in 9" :key="level" :value="level">
+                      {{ level
+                      }}{{
+                        level === 1 ? '（最高）' : level === 9 ? '（最低）' : ''
+                      }}
+                    </option>
+                  </select>
+                </label>
+                <label class="flex items-center gap-1 text-xs">
+                  类型
+                  <select
+                    v-model="rule.rule_type"
+                    class="select-bordered select select-xs"
+                  >
+                    <option value="group">按组规则</option>
+                    <option value="global">全局规则</option>
+                  </select>
+                </label>
+                <label class="flex cursor-pointer items-center gap-1 text-xs">
+                  <input
+                    v-model="rule.emergency"
+                    type="checkbox"
+                    class="checkbox checkbox-xs"
+                  />
+                  紧急（可突破每轮 2 组上限与冻结）
+                </label>
+                <span class="ml-auto flex items-center gap-1">
+                  <button class="btn btn-ghost btn-xs" @click="saveRules">
+                    保存此规则
+                  </button>
+                  <button
+                    class="btn btn-ghost btn-xs"
+                    :disabled="index === 0"
+                    @click="moveRule(index, -1)"
+                  >
+                    <IconArrowUp class="h-4 w-4" />
+                  </button>
+                  <button
+                    class="btn btn-ghost btn-xs"
+                    :disabled="index === rules.length - 1"
+                    @click="moveRule(index, 1)"
+                  >
+                    <IconArrowDown class="h-4 w-4" />
+                  </button>
+                  <button
+                    class="btn btn-ghost text-error btn-xs"
+                    @click="removeRule(index)"
+                  >
+                    <IconTrash class="h-4 w-4" />
+                  </button>
+                </span>
+              </div>
+
+              <!-- Canvas -->
+              <div class="mb-3">
+                <div
+                  class="mb-1 flex flex-wrap items-center gap-2 text-xs text-base-content/50"
+                >
+                  <button
+                    class="btn btn-ghost btn-xs"
+                    @click="toggleCanvas(rule)"
+                  >
+                    {{ canvasOpen[rule.id] ? '收起画布' : '展开画布' }}
+                  </button>
+                  <span>
+                    画布默认隐藏；展开后可拖动节点、拖圆点连线（连线结构决定条件与动作）。
+                  </span>
+                </div>
+                <RuleGraph
+                  v-if="canvasOpen[rule.id]"
+                  :rule="rule"
+                  :metrics="metrics"
+                  @layout="(layout) => (rule.layout = layout)"
+                  @update:condition="(value) => (rule.condition = value)"
+                  @update:actions="(value) => (rule.actions = value)"
+                />
+              </div>
+
+              <!-- Flow -->
+              <div
+                class="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_auto_1.4fr_auto_1fr]"
+              >
+                <div class="rounded-xl bg-base-100/40 p-2 text-xs">
+                  <div class="mb-1 text-base-content/50">数据源</div>
+                  <template v-if="rule.rule_type !== 'global'">
+                    <div>
+                      默认组（只给没有单独选择数据源的条件兜底；已选数据源的条件以自己选的为准）
+                    </div>
+                    <select
+                      v-model="rule.group"
+                      class="select-bordered select mt-1 select-sm"
+                    >
+                      <option v-for="g in targetGroups" :key="g" :value="g">
+                        {{ groupLabel(g) }}
+                      </option>
+                    </select>
+                  </template>
+                  <template v-else>
+                    <div class="text-base-content/60">
+                      全局规则不绑定组；下面每个条件都要自己选择数据源（策略组 /
+                      机场 / 集合）。
+                    </div>
+                  </template>
+                </div>
+                <div
+                  class="hidden items-center justify-center text-base-content/30 lg:flex"
+                >
+                  →
+                </div>
+                <div class="rounded-xl bg-base-100/40 p-2">
+                  <div class="mb-1 text-xs text-base-content/50">条件</div>
+                  <ConditionNode
+                    :node="rule.condition"
+                    :metrics="metrics"
+                    :operators="operators"
+                    :groups="groups"
+                    :providers="providers"
+                    :sets="sets"
+                    :rules="rules.map((r) => ({ id: r.id, name: r.name }))"
+                    :default-group="
+                      rule.rule_type === 'global' ? '' : rule.group || ''
+                    "
+                    :depth="1"
+                    @update:node="(value) => (rule.condition = value)"
+                  />
+                </div>
+                <div
+                  class="hidden items-center justify-center text-base-content/30 lg:flex"
+                >
+                  →
+                </div>
+                <div class="rounded-xl bg-base-100/40 p-2 text-xs">
+                  <div
+                    class="mb-1 flex items-center justify-between text-base-content/50"
+                  >
+                    <span>动作（按顺序执行）</span>
+                    <button
+                      class="btn btn-ghost btn-xs"
+                      @click="addAction(rule)"
+                    >
+                      <IconPlus class="h-4 w-4" />动作
+                    </button>
+                  </div>
+                  <div class="flex flex-col gap-2">
+                    <div
+                      v-for="(action, ai) in rule.actions"
+                      :key="ai"
+                      class="flex flex-wrap items-center gap-1 rounded-lg border border-base-content/10 p-1"
+                    >
+                      <select
+                        v-model="action.type"
+                        class="select-bordered select select-xs"
+                      >
+                        <option value="switch_group">切换策略组</option>
+                        <option value="notify">发通知</option>
+                        <option value="pause">暂停调度</option>
+                        <option value="resume">恢复调度</option>
+                        <option value="alert">只告警</option>
+                      </select>
+                      <template v-if="action.type === 'switch_group'">
+                        <select
+                          v-model="action.group"
+                          class="select-bordered select select-xs"
+                        >
+                          <option v-for="g in targetGroups" :key="g" :value="g">
+                            {{ groupLabel(g) }}
+                          </option>
+                        </select>
+                        <span
+                          v-if="
+                            action.group && groupEnabled[action.group] === false
+                          "
+                          class="text-warning"
+                        >
+                          未启用（保存会被拒绝）
+                        </span>
+                        <select
+                          v-model="action.to"
+                          class="select-bordered select select-xs"
+                        >
+                          <option
+                            v-for="t in actionTargets"
+                            :key="t.value"
+                            :value="t.value"
+                          >
+                            {{ t.label }}
+                          </option>
+                        </select>
+                      </template>
+                      <input
+                        v-if="action.type === 'notify'"
+                        v-model="action.message"
+                        class="input-bordered input flex-1 input-xs"
+                        placeholder="通知内容"
+                      />
+                      <button
+                        class="btn btn-ghost btn-xs"
+                        @click="removeAction(rule, ai)"
+                      >
+                        <IconTrash class="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Advanced -->
+              <div class="mt-3 flex flex-wrap items-center gap-3 text-xs">
+                <label class="flex items-center gap-1">
+                  持续满足
+                  <input
+                    v-model.number="rule.for_minutes"
+                    type="number"
+                    min="0"
+                    class="input-bordered input w-16 input-xs"
+                  />
+                  分钟
+                </label>
+                <label class="flex items-center gap-1">
+                  冷却
+                  <input
+                    v-model.number="rule.cooldown_sec"
+                    type="number"
+                    min="0"
+                    class="input-bordered input w-20 input-xs"
+                  />
+                  秒
+                </label>
+                <button
+                  class="btn items-center gap-1 btn-sm"
+                  :disabled="previewing === rule.id"
+                  @click="previewRule(rule)"
+                >
+                  <IconPlayerPlay class="h-4 w-4" />预览 / 体检
+                </button>
+              </div>
+
+              <!-- Preview result -->
+              <div
+                v-if="previews[rule.id]"
+                class="mt-3 rounded-xl border p-3 text-xs"
+                :class="
+                  previews[rule.id]!.ready
+                    ? 'border-success/40 bg-success/10'
+                    : 'border-base-content/10 bg-base-100/40'
+                "
+              >
+                <div class="mb-1 flex flex-wrap items-center gap-2">
+                  <span
+                    class="badge badge-sm"
+                    :class="
+                      previews[rule.id]!.ready ? 'badge-success' : 'badge-ghost'
+                    "
+                  >
+                    {{ previews[rule.id]!.ready ? '可执行' : '不执行' }}
+                  </span>
+                  <span class="text-base-content/60">
+                    {{ reasonLabel(previews[rule.id]!.reason) }}
+                  </span>
+                  <span
+                    v-if="
+                      previews[rule.id]!.condition_ready &&
+                      previews[rule.id]!.blocked_by?.length
+                    "
+                    class="text-warning"
+                  >
+                    条件满足，但本轮目标组已被前面的规则处理：{{
+                      previews[rule.id]!.blocked_by!.join('、')
+                    }}
+                  </span>
+                </div>
+                <div
+                  v-for="(line, li) in flattenCondition(
+                    previews[rule.id]!.condition,
+                  )"
+                  :key="li"
+                  class="mb-0.5 flex items-center gap-1"
+                >
+                  <span
+                    class="badge badge-xs"
+                    :class="line.pass ? 'badge-success' : 'badge-ghost'"
+                  >
+                    {{ line.pass ? '通过' : '不通过' }}
+                  </span>
+                  <span>{{ line.text }}</span>
+                </div>
+                <div class="mt-1 text-base-content/60">
+                  将执行：
+                  <template
+                    v-for="(action, ai) in previews[rule.id]!.actions || []"
+                    :key="ai"
+                  >
+                    <span v-if="ai > 0"> → </span>
+                    <span>{{ previewActionText(action) }}</span>
+                  </template>
+                </div>
+                <div
+                  v-if="previews[rule.id]!.errors?.length"
+                  class="mt-1 flex flex-wrap items-center gap-1 text-error"
+                >
+                  <IconAlertTriangle class="h-4 w-4" />
+                  {{ previews[rule.id]!.errors!.join('；') }}
+                </div>
+                <div
+                  v-if="previews[rule.id]!.warnings?.length"
+                  class="mt-1 text-warning"
+                >
+                  警告：{{ previews[rule.id]!.warnings!.join('；') }}
+                </div>
+              </div>
+            </div>
+          </template>
         </template>
       </div>
     </div>
