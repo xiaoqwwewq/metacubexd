@@ -1,0 +1,1994 @@
+{
+  "rules": [
+    {
+      "id": "r-cf-456-789",
+      "name": "CF456额度80切789",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf789节点"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-789-456",
+      "name": "CF789额度80切456",
+      "enabled": true,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "priority": 1,
+      "for_minutes": 0,
+      "cooldown_sec": 0,
+      "emergency": false,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf456节点"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-all-bianyi",
+      "name": "CF额度全满切bianyi",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ bianyi节点"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "bianyi1"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "bianyi2"
+                },
+                "op": "lt",
+                "value": "1"
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ bianyi节点"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-all-roxi",
+      "name": "CF额度全满切roxi",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ bianyi节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi1"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi2"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ roxi节点"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "roxi1"
+                },
+                "op": "lt",
+                "value": "3"
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "roxi2"
+                },
+                "op": "lt",
+                "value": "3"
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ roxi节点"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-all-69",
+      "name": "CF额度全满切69云",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ bianyi节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi1"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi2"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ roxi节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "roxi1"
+                    },
+                    "op": "gte",
+                    "value": "3"
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "roxi2"
+                    },
+                    "op": "gte",
+                    "value": "3"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ 69云节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ 69云节点"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-balance-456-789",
+      "name": "CF456用量领先切789",
+      "enabled": true,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "priority": 1,
+      "for_minutes": 5,
+      "cooldown_sec": 300,
+      "emergency": false,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "cf789"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf789节点"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-balance-789-456",
+      "name": "CF789用量领先切456",
+      "enabled": true,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "priority": 1,
+      "for_minutes": 5,
+      "cooldown_sec": 300,
+      "emergency": false,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "cf456"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf456节点"
+        }
+      ]
+    },
+    {
+      "id": "r-1797521921637-fy0y",
+      "name": "节点选择cf选择789",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "best_score_delta",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "2",
+            "compare_scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "lt",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "cf456"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "lt",
+            "value": "80"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf789节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797521567984-zzdd",
+      "name": "节点选择cf选择456",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "best_score_delta",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "2",
+            "compare_scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "lt",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "cf789"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf456"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "cf789"
+            },
+            "op": "lt",
+            "value": "80"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf456节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797521964852-mlo1",
+      "name": "cf不能使用切便宜机场",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "✈ bianyi节点"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "set",
+                  "name": "bianyi1"
+                }
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "set",
+                  "name": "bianyi2"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ bianyi节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797522252063-fact",
+      "name": "cf便宜切换roxi",
+      "enabled": true,
+      "emergency": false,
+      "priority": 3,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ bianyi节点"
+                }
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi1"
+                    }
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi2"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "✈ roxi节点"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "3",
+                "scope": {
+                  "type": "set",
+                  "name": "roxi1"
+                }
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "3",
+                "scope": {
+                  "type": "set",
+                  "name": "roxi2"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ roxi节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797522622687-6aj4",
+      "name": "切换最后的69云",
+      "enabled": true,
+      "emergency": false,
+      "priority": 4,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ bianyi节点"
+                }
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi1"
+                    }
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "bianyi2"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ roxi节点"
+                }
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "3",
+                    "scope": {
+                      "type": "set",
+                      "name": "roxi1"
+                    }
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "3",
+                    "scope": {
+                      "type": "set",
+                      "name": "roxi2"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "✈ 69云节点"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ 69云节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797522930805-swwx",
+      "name": "cf456最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "score_delta",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "3"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ cf456节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 300
+    },
+    {
+      "id": "r-1797523001531-5lvl",
+      "name": "cf789最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "score_delta",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "3"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ cf789节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 300
+    },
+    {
+      "id": "r-1797523098813-uglt",
+      "name": "bianyi1切换最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 3,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "bianyi1"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "set",
+              "name": "bianyi1"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ bianyi节点",
+          "to": "set:bianyi1"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523260805-n632",
+      "name": "bianyi2切换最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 3,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "bianyi2"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "set",
+              "name": "bianyi2"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "set",
+              "name": "bianyi1"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ bianyi节点",
+          "to": "set:bianyi2"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523435765-o431",
+      "name": "roxi1最佳流量限制",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "roxi1"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "3",
+            "scope": {
+              "type": "set",
+              "name": "roxi1"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ roxi节点",
+          "to": "set:roxi1"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523547001-agr5",
+      "name": "roxi2最佳流量限制",
+      "enabled": true,
+      "emergency": false,
+      "priority": 5,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "roxi2"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "3",
+            "scope": {
+              "type": "set",
+              "name": "roxi2"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "gte",
+            "value": "3",
+            "scope": {
+              "type": "set",
+              "name": "roxi1"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ roxi节点",
+          "to": "set:roxi2"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523612159-vyox",
+      "name": "69美国日本",
+      "enabled": true,
+      "emergency": false,
+      "priority": 5,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ 69云节点"
+            },
+            "op": "gt",
+            "value": "0"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ 69云节点",
+          "to": "set:69"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-cf456",
+      "name": "紧急:cf456当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ cf456节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ cf456节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ cf456节点"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ cf456节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-cf789",
+      "name": "紧急:cf789当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ cf789节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ cf789节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ cf789节点"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ cf789节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-bianyi",
+      "name": "紧急:bianyi当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ bianyi节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ bianyi节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ bianyi节点"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ bianyi节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ bianyi节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-roxi",
+      "name": "紧急:roxi当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ roxi节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ roxi节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ roxi节点"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ roxi节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ roxi节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-69云",
+      "name": "紧急:69云当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ 69云节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ 69云节点"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "✈ 69云节点"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ 69云节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ 69云节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-parent-to-789",
+      "name": "紧急:当前组不可用切cf789",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_usable",
+            "scope": {
+              "type": "group",
+              "name": "🚀 节点选择"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "lt",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf789节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-parent-to-456",
+      "name": "紧急:当前组不可用切cf456",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "🚀 节点选择",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_usable",
+            "scope": {
+              "type": "group",
+              "name": "🚀 节点选择"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "lt",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "🚀 节点选择",
+          "to": "group:✈ cf456节点"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    }
+  ]
+}

@@ -1,0 +1,373 @@
+{
+  "mode": "switch",
+  "manage_all_groups": false,
+  "scoring": {
+    "weights": {
+      "latency": 15,
+      "stability": 0,
+      "successRate": 85
+    },
+    "qualified_score": 40,
+    "min_samples": 4,
+    "window_minutes": 45,
+    "score_mode": "window",
+    "recent_n": 4,
+    "score_plan": "overlay",
+    "color": {
+      "green_max_ms": 500,
+      "yellow_max_ms": 1000,
+      "window_minutes": 20,
+      "observe_n": 4,
+      "green_reward": 1,
+      "green_reward_cap": 6,
+      "green_reward_max_streak": 4,
+      "latest_yellow_penalty": 8,
+      "latest_red_penalty": 12,
+      "other_yellow_penalty": 2,
+      "other_red_penalty": 0,
+      "penalty_cap": 24,
+      "gap_minutes": 15,
+      "gap_adaptive": true,
+      "gap_penalty": 4,
+      "gap_penalty_cap": 12,
+      "red_streak_penalty": 4,
+      "fallback_red_streak": 4,
+      "red_debounce": true,
+      "intensity": 0.25,
+      "recency_decay": true,
+      "recency_decay_floor": 0.5,
+      "green_recovery_delay": 1
+    },
+    "health_gate": {
+      "enabled": true,
+      "last_n": 4,
+      "max_fail": 2,
+      "min_success_pct": 60,
+      "min_latency_score": 0,
+      "min_stability_score": 0
+    }
+  },
+  "sampling": {
+    "test_url": "http://www.gstatic.com/generate_204",
+    "poll_seconds": 90,
+    "connections_poll_seconds": 15,
+    "min_test_interval_sec": 60,
+    "active_concurrency": 4,
+    "active_max_nodes": 10,
+    "stale_minutes": 15,
+    "hot_stale_minutes": 3,
+    "snapshot_interval_sec": 300,
+    "active": {
+      "enabled": true,
+      "stale_minutes": 10,
+      "max_nodes": 20,
+      "concurrency": 4,
+      "idle_window": "02:00-06:00",
+      "idle_max_nodes": 40,
+      "idle_concurrency": 6,
+      "timeout_ms": 5000,
+      "min_interval_sec": 60,
+      "test_url": ""
+    },
+    "hot_probe": {
+      "enabled": true,
+      "interval_sec": 60,
+      "timeout_ms": 3000,
+      "concurrency": 2,
+      "candidate_count": 3
+    }
+  },
+  "freeze": {
+    "enabled": true,
+    "hours": 2
+  },
+  "anti_flap": {
+    "cooldown_sec": 300,
+    "max_switches_per_hour": 10,
+    "margin": 8,
+    "confirm_rounds": 2,
+    "rule_margin": 3,
+    "emergency_enabled": true,
+    "emergency_cooldown_sec": 60,
+    "emergency_max_switches_per_hour": 15
+  },
+  "fallback": {
+    "allow_direct": false
+  },
+  "resource": {
+    "max_loadavg": 4,
+    "min_mem_available_mb": 150
+  },
+  "database": {
+    "path": "",
+    "max_mb": 300,
+    "samples_days": 4,
+    "decisions_days": 10,
+    "snapshots_days": 10,
+    "cf_days": 10,
+    "connection_days": 10
+  },
+  "node_stats": {
+    "enabled": true,
+    "path": "",
+    "max_mb": 800,
+    "raw_days": 10,
+    "snapshot_days": 30,
+    "hourly_days": 90
+  },
+  "cloudflare": {
+    "enabled": true,
+    "poll_seconds": 300,
+    "stale_minutes": 15,
+    "daily_limit": 100000,
+    "timeout_sec": 10,
+    "retry_times": 3,
+    "retry_backoff_sec": [1, 2, 4],
+    "accounts": [
+      {
+        "name": "{{CF_A_PROVIDER}}",
+        "providers": ["{{CF_A_PROVIDER}}"],
+        "daily_limit": 100000,
+        "enabled": true
+      },
+      {
+        "name": "{{CF_B_PROVIDER}}",
+        "providers": ["{{CF_B_PROVIDER}}"],
+        "daily_limit": 100000,
+        "enabled": true
+      }
+    ]
+  },
+  "connections": {
+    "load_penalty": {
+      "enabled": true,
+      "providers": ["{{CF_A_PROVIDER}}", "{{CF_B_PROVIDER}}"],
+      "start_connections": 100,
+      "max_penalty": 10
+    }
+  },
+  "rule_engine": "v2",
+  "rule_priority_mode": "per_target",
+  "max_targets_per_round": 6,
+  "ui": {
+    "rule_preview_refresh_sec": 15,
+    "log_dedupe_minutes": 5
+  },
+  "sets": [
+    {
+      "id": "{{BIANYI_SET_1}}",
+      "name": "{{BIANYI_SET_1}}",
+      "include_providers": ["{{BIANYI_PROVIDER}}"],
+      "include_keywords": ["{{BIANYI_PROVIDER}}-b1"],
+      "exclude_keywords": [],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": [],
+      "score_min": 40
+    },
+    {
+      "id": "{{BIANYI_SET_2}}",
+      "name": "{{BIANYI_SET_2}}",
+      "include_providers": ["{{BIANYI_PROVIDER}}"],
+      "include_keywords": ["{{BIANYI_PROVIDER}}-b2"],
+      "exclude_keywords": [],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": [],
+      "score_min": 40
+    },
+    {
+      "id": "{{BIANYI_SET_1}}-m",
+      "name": "{{BIANYI_SET_1}}美国",
+      "include_providers": ["{{BIANYI_PROVIDER}}"],
+      "include_keywords": ["{{BIANYI_PROVIDER}}-b1-美国"],
+      "exclude_keywords": [],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": [],
+      "score_min": 40
+    },
+    {
+      "id": "{{BIANYI_SET_2}}-m",
+      "name": "{{BIANYI_SET_2}}美国",
+      "include_providers": ["{{BIANYI_PROVIDER}}"],
+      "include_keywords": ["{{BIANYI_PROVIDER}}-b2-美国"],
+      "exclude_keywords": [],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": [],
+      "score_min": 40
+    },
+    {
+      "id": "{{ROXI_SET_2}}",
+      "name": "{{ROXI_PROVIDER}}-{{ROXI_SET_2}}",
+      "include_providers": ["{{ROXI_PROVIDER}}"],
+      "include_keywords": ["{{ROXI_PROVIDER}}-{{ROXI_SET_2}}"],
+      "exclude_keywords": [],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": []
+    },
+    {
+      "id": "{{ROXI_SET_1}}",
+      "name": "{{ROXI_PROVIDER}}-{{ROXI_SET_1}}",
+      "include_providers": ["{{ROXI_PROVIDER}}"],
+      "include_keywords": ["{{ROXI_PROVIDER}}-{{ROXI_SET_1}}"],
+      "exclude_keywords": [],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": []
+    },
+    {
+      "id": "{{BACKUP_69_SET}}",
+      "name": "69美国,us,日本, 台湾, 英国, 加拿大, 新加坡, 德国",
+      "include_providers": ["{{BACKUP_69_PROVIDER}}"],
+      "include_keywords": [
+        "美国",
+        "us",
+        "日本",
+        "台湾",
+        "英国",
+        "加拿大",
+        "新加坡",
+        "德国"
+      ],
+      "exclude_keywords": ["香港"],
+      "regions": [],
+      "manual_only": false,
+      "manual_include": [],
+      "manual_exclude": ["香港"],
+      "score_min": 35
+    }
+  ],
+  "traffic_quotas": {
+    "global": {},
+    "provider:{{BACKUP_69_PROVIDER}}": {
+      "monthly_limit_gb": 300
+    },
+    "provider:{{BIANYI_PROVIDER}}": {},
+    "provider:{{CF_A_PROVIDER}}": {},
+    "provider:{{CF_B_PROVIDER}}": {},
+    "provider:{{ROXI_PROVIDER}}": {},
+    "set:{{BIANYI_SET_1}}": {
+      "daily_limit_gb": 1.5,
+      "monthly_limit_gb": 50
+    },
+    "set:{{BIANYI_SET_2}}": {
+      "daily_limit_gb": 1.5,
+      "monthly_limit_gb": 50
+    },
+    "set:{{BIANYI_SET_1}}-m": {},
+    "set:{{BIANYI_SET_2}}-m": {},
+    "set:{{ROXI_SET_2}}": {
+      "daily_limit_gb": 5,
+      "monthly_limit_gb": 100,
+      "reset_day": ""
+    },
+    "set:{{ROXI_SET_1}}": {
+      "daily_limit_gb": 5,
+      "monthly_limit_gb": 100,
+      "reset_day": ""
+    },
+    "set:{{BACKUP_69_SET}}": {}
+  },
+  "telegram": {
+    "enabled": false,
+    "proxy": "http://127.0.0.1:7890",
+    "max_per_hour": 10,
+    "events": {
+      "switch": true,
+      "fallback": true,
+      "freeze": true,
+      "error": true,
+      "rule": false,
+      "failure": false,
+      "provider_update": false
+    }
+  },
+  "builtin_exclude": ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"],
+  "dry_run": {
+    "hours": 0,
+    "until": null
+  },
+  "groups": {
+    "{{BACKUP_69_GROUP}}": {
+      "enabled": true,
+      "freeze_enabled": true,
+      "candidates": [],
+      "fallback_group": "",
+      "rule_only": true,
+      "color_thresholds": {
+        "green_max_ms": null,
+        "yellow_max_ms": null
+      }
+    },
+    "{{BIANYI_GROUP}}": {
+      "enabled": true,
+      "freeze_enabled": true,
+      "candidates": [],
+      "fallback_group": "",
+      "rule_only": true,
+      "color_thresholds": {
+        "green_max_ms": null,
+        "yellow_max_ms": null
+      }
+    },
+    "{{CF_A_GROUP}}": {
+      "enabled": true,
+      "freeze_enabled": true,
+      "candidates": [],
+      "fallback_group": "",
+      "rule_only": true,
+      "color_thresholds": {
+        "green_max_ms": null,
+        "yellow_max_ms": null
+      }
+    },
+    "{{CF_B_GROUP}}": {
+      "enabled": true,
+      "freeze_enabled": true,
+      "candidates": [],
+      "fallback_group": "",
+      "rule_only": true,
+      "color_thresholds": {
+        "green_max_ms": null,
+        "yellow_max_ms": null
+      }
+    },
+    "{{ROXI_GROUP}}": {
+      "enabled": true,
+      "freeze_enabled": true,
+      "candidates": [],
+      "fallback_group": "",
+      "rule_only": true,
+      "color_thresholds": {
+        "green_max_ms": null,
+        "yellow_max_ms": null
+      }
+    },
+    "{{PARENT_GROUP}}": {
+      "enabled": true,
+      "freeze_enabled": true,
+      "candidates": [
+        "{{CF_A_GROUP}}",
+        "{{CF_B_GROUP}}",
+        "{{BACKUP_69_GROUP}}",
+        "{{BIANYI_GROUP}}",
+        "{{ROXI_GROUP}}"
+      ],
+      "fallback_group": "🔄 所有自动",
+      "rule_only": true,
+      "color_thresholds": {
+        "green_max_ms": null,
+        "yellow_max_ms": null
+      }
+    }
+  }
+}

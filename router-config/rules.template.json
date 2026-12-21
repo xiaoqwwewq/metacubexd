@@ -1,0 +1,1994 @@
+{
+  "rules": [
+    {
+      "id": "r-cf-456-789",
+      "name": "CF456额度80切789",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_B_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-789-456",
+      "name": "CF789额度80切456",
+      "enabled": true,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "priority": 1,
+      "for_minutes": 0,
+      "cooldown_sec": 0,
+      "emergency": false,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_A_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-all-{{BIANYI_PROVIDER}}",
+      "name": "CF额度全满切{{BIANYI_PROVIDER}}",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{BIANYI_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "{{BIANYI_SET_1}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "{{BIANYI_SET_2}}"
+                },
+                "op": "lt",
+                "value": "1"
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{BIANYI_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-all-{{ROXI_PROVIDER}}",
+      "name": "CF额度全满切{{ROXI_PROVIDER}}",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BIANYI_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_1}}"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_2}}"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{ROXI_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "{{ROXI_SET_1}}"
+                },
+                "op": "lt",
+                "value": "3"
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "scope": {
+                  "type": "set",
+                  "name": "{{ROXI_SET_2}}"
+                },
+                "op": "lt",
+                "value": "3"
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{ROXI_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-all-69",
+      "name": "CF额度全满切{{BACKUP_69_PROVIDER}}",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "for_minutes": 0,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BIANYI_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_1}}"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_2}}"
+                    },
+                    "op": "gte",
+                    "value": "1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "scope": {
+                  "type": "group",
+                  "name": "{{ROXI_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{ROXI_SET_1}}"
+                    },
+                    "op": "gte",
+                    "value": "3"
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{ROXI_SET_2}}"
+                    },
+                    "op": "gte",
+                    "value": "3"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{BACKUP_69_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{BACKUP_69_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-balance-456-789",
+      "name": "CF456用量领先切789",
+      "enabled": true,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "priority": 1,
+      "for_minutes": 5,
+      "cooldown_sec": 300,
+      "emergency": false,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_B_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-cf-balance-789-456",
+      "name": "CF789用量领先切456",
+      "enabled": true,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "priority": 1,
+      "for_minutes": 5,
+      "cooldown_sec": 300,
+      "emergency": false,
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_A_GROUP}}"
+        }
+      ]
+    },
+    {
+      "id": "r-1797521921637-fy0y",
+      "name": "节点选择cf选择789",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "best_score_delta",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "2",
+            "compare_scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_B_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797521567984-zzdd",
+      "name": "节点选择cf选择456",
+      "enabled": true,
+      "emergency": false,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "best_score_delta",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "2",
+            "compare_scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct_delta",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "5",
+            "compare_scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_data_fresh",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_A_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          },
+          {
+            "type": "metric",
+            "metric": "cf_used_pct",
+            "scope": {
+              "type": "provider",
+              "name": "{{CF_B_PROVIDER}}"
+            },
+            "op": "lt",
+            "value": "80"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_A_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797521964852-mlo1",
+      "name": "cf不能使用切便宜机场",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "{{BIANYI_GROUP}}"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "set",
+                  "name": "{{BIANYI_SET_1}}"
+                }
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "set",
+                  "name": "{{BIANYI_SET_2}}"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{BIANYI_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797522252063-fact",
+      "name": "cf便宜切换{{ROXI_PROVIDER}}",
+      "enabled": true,
+      "emergency": false,
+      "priority": 3,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BIANYI_GROUP}}"
+                }
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_1}}"
+                    }
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_2}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "{{ROXI_GROUP}}"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "3",
+                "scope": {
+                  "type": "set",
+                  "name": "{{ROXI_SET_1}}"
+                }
+              },
+              {
+                "type": "metric",
+                "metric": "traffic_used_gb",
+                "op": "lt",
+                "value": "3",
+                "scope": {
+                  "type": "set",
+                  "name": "{{ROXI_SET_2}}"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{ROXI_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797522622687-6aj4",
+      "name": "切换最后的{{BACKUP_69_PROVIDER}}",
+      "enabled": true,
+      "emergency": false,
+      "priority": 4,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            }
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BIANYI_GROUP}}"
+                }
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_1}}"
+                    }
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "1",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{BIANYI_SET_2}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "group_qualified_count",
+                "op": "lt",
+                "value": "1",
+                "scope": {
+                  "type": "group",
+                  "name": "{{ROXI_GROUP}}"
+                }
+              },
+              {
+                "type": "and",
+                "logic": "all",
+                "items": [
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "3",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{ROXI_SET_1}}"
+                    }
+                  },
+                  {
+                    "type": "metric",
+                    "metric": "traffic_used_gb",
+                    "op": "gte",
+                    "value": "3",
+                    "scope": {
+                      "type": "set",
+                      "name": "{{ROXI_SET_2}}"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "group",
+              "name": "{{BACKUP_69_GROUP}}"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{BACKUP_69_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797522930805-swwx",
+      "name": "{{CF_A_PROVIDER}}最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "score_delta",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "3"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{CF_A_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 300
+    },
+    {
+      "id": "r-1797523001531-5lvl",
+      "name": "{{CF_B_PROVIDER}}最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "best_score",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "35"
+          },
+          {
+            "type": "metric",
+            "metric": "score_delta",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "3"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{CF_B_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 300
+    },
+    {
+      "id": "r-1797523098813-uglt",
+      "name": "{{BIANYI_SET_1}}切换最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 3,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "{{BIANYI_SET_1}}"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "set",
+              "name": "{{BIANYI_SET_1}}"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{BIANYI_GROUP}}",
+          "to": "set:{{BIANYI_SET_1}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523260805-n632",
+      "name": "{{BIANYI_SET_2}}切换最优",
+      "enabled": true,
+      "emergency": false,
+      "priority": 3,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "{{BIANYI_SET_2}}"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "1",
+            "scope": {
+              "type": "set",
+              "name": "{{BIANYI_SET_2}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "gte",
+            "value": "1",
+            "scope": {
+              "type": "set",
+              "name": "{{BIANYI_SET_1}}"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{BIANYI_GROUP}}",
+          "to": "set:{{BIANYI_SET_2}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523435765-o431",
+      "name": "{{ROXI_SET_1}}最佳流量限制",
+      "enabled": true,
+      "emergency": false,
+      "priority": 2,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "{{ROXI_SET_1}}"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "3",
+            "scope": {
+              "type": "set",
+              "name": "{{ROXI_SET_1}}"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{ROXI_GROUP}}",
+          "to": "set:{{ROXI_SET_1}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523547001-agr5",
+      "name": "{{ROXI_SET_2}}最佳流量限制",
+      "enabled": true,
+      "emergency": false,
+      "priority": 5,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "set",
+              "name": "{{ROXI_SET_2}}"
+            },
+            "op": "gt",
+            "value": "0"
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "lt",
+            "value": "3",
+            "scope": {
+              "type": "set",
+              "name": "{{ROXI_SET_2}}"
+            }
+          },
+          {
+            "type": "metric",
+            "metric": "traffic_used_gb",
+            "op": "gte",
+            "value": "3",
+            "scope": {
+              "type": "set",
+              "name": "{{ROXI_SET_1}}"
+            }
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{ROXI_GROUP}}",
+          "to": "set:{{ROXI_SET_2}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-1797523612159-vyox",
+      "name": "69美国日本",
+      "enabled": true,
+      "emergency": false,
+      "priority": 5,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "group_qualified_count",
+            "scope": {
+              "type": "group",
+              "name": "{{BACKUP_69_GROUP}}"
+            },
+            "op": "gt",
+            "value": "0"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{BACKUP_69_GROUP}}",
+          "to": "set:{{BACKUP_69_SET}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{CF_A_PROVIDER}}",
+      "name": "紧急:{{CF_A_PROVIDER}}当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{CF_A_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "{{CF_A_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "{{CF_A_GROUP}}"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{CF_A_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{CF_B_PROVIDER}}",
+      "name": "紧急:{{CF_B_PROVIDER}}当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{CF_B_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "{{CF_B_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "{{CF_B_GROUP}}"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{CF_B_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{BIANYI_PROVIDER}}",
+      "name": "紧急:{{BIANYI_PROVIDER}}当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{BIANYI_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BIANYI_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BIANYI_GROUP}}"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{BIANYI_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{BIANYI_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{ROXI_PROVIDER}}",
+      "name": "紧急:{{ROXI_PROVIDER}}当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{ROXI_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "{{ROXI_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "{{ROXI_GROUP}}"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{ROXI_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{ROXI_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{BACKUP_69_PROVIDER}}",
+      "name": "紧急:{{BACKUP_69_PROVIDER}}当前节点故障",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{BACKUP_69_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "or",
+            "logic": "any",
+            "items": [
+              {
+                "type": "metric",
+                "metric": "current_usable",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BACKUP_69_GROUP}}"
+                },
+                "op": "lt",
+                "value": "1"
+              },
+              {
+                "type": "metric",
+                "metric": "current_fail_streak",
+                "scope": {
+                  "type": "group",
+                  "name": "{{BACKUP_69_GROUP}}"
+                },
+                "op": "gte",
+                "value": "2"
+              }
+            ]
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{BACKUP_69_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{BACKUP_69_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-parent-to-789",
+      "name": "紧急:当前组不可用切{{CF_B_PROVIDER}}",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_usable",
+            "scope": {
+              "type": "group",
+              "name": "{{PARENT_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_B_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-parent-to-456",
+      "name": "紧急:当前组不可用切{{CF_A_PROVIDER}}",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{PARENT_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_usable",
+            "scope": {
+              "type": "group",
+              "name": "{{PARENT_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_usable_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{PARENT_GROUP}}",
+          "to": "group:{{CF_A_GROUP}}"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    }
+  ]
+}
