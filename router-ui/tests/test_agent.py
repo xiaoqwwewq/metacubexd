@@ -276,6 +276,45 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(db.latest_sample_ts("node-b", "http://x/204"), 100)
         db.close()
 
+    def test_prune_counts_wal_and_enforces_cap(self):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "a.db")
+        db = DB(path)
+        now = int(time.time())
+        rows = [
+            ("node-%d" % (i % 20), "fp", "p", "http://x/204", now - i, 100, 1, "kernel")
+            for i in range(6000)
+        ]
+        db.insert_samples(rows)
+        before = db.file_size_mb()
+        self.assertGreater(before, 0.3)
+        stats = db.prune(
+            samples_days=30,
+            decisions_days=30,
+            max_mb=0.3,
+            snapshots_days=30,
+            cf_days=30,
+            connection_days=30,
+        )
+        self.assertNotIn("error", stats)
+        self.assertTrue(stats["vacuumed"])
+        self.assertGreater(stats["size_cap_deleted"], 0)
+        self.assertLess(stats["size_mb"], before)
+        self.assertLessEqual(stats["size_mb"], 0.3)
+        db.insert_samples(
+            [("node-w", "fp", "p", "http://x/204", now + i, 100, 1, "kernel") for i in range(2000)]
+        )
+        db.prune(
+            samples_days=30,
+            decisions_days=30,
+            max_mb=50,
+            snapshots_days=30,
+            cf_days=30,
+            connection_days=30,
+        )
+        self.assertLess(os.path.getsize(path + "-wal"), 1024 * 1024)
+        db.close()
+
     def test_manual_freeze_only_selectors(self):
         tmp = tempfile.mkdtemp()
         cfg_path = os.path.join(tmp, "config.json")

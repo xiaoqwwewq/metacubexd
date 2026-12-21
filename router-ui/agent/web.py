@@ -910,7 +910,16 @@ def make_handler(engine, static_dir):
                         decisions_days=dbc.get("decisions_days", 30),
                         max_mb=dbc.get("max_mb", 100),
                         snapshots_days=dbc.get("snapshots_days", 3),
+                        cf_days=dbc.get("cf_days", 30),
+                        connection_days=dbc.get("connection_days", 3),
                     )
+                    if body.get("vacuum"):
+                        try:
+                            stats["vacuum"] = engine.db.vacuum()
+                            stats["vacuumed"] = True
+                            stats["size_mb"] = stats["vacuum"]["size_mb"]
+                        except Exception as exc:
+                            stats["vacuum_error"] = str(exc)
                     engine.db.add_decision(
                         "manual", "-", "", "", "db_prune", stats
                     )

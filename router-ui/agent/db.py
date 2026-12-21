@@ -813,23 +813,47 @@ class DB:
             )
             deleted["connection_minute"] = cur.rowcount or 0
             self.conn.commit()
+        self.checkpoint("TRUNCATE")
         vacuumed = False
         size_cap_deleted = 0
+        prune_errors = []
         try:
-            size = os.path.getsize(self.path)
-            if size > max_mb * 1024 * 1024:
+            cap = int(float(max_mb) * 1024 * 1024)
+            trim_order = (
+                ("samples", "ts"),
+                ("node_score_snapshots", "ts"),
+                ("metrics", "ts"),
+                ("selections", "ts"),
+                ("decisions", "ts"),
+                ("cf_history", "ts"),
+                ("connection_minute", "ts_minute"),
+                ("notify_log", "ts"),
+            )
+            while cap > 0 and self.total_size_bytes() > cap:
+                deleted_any = 0
                 with self.lock:
-                    cur = self.conn.execute(
-                        "DELETE FROM samples WHERE rowid IN"
-                        " (SELECT rowid FROM samples ORDER BY ts ASC LIMIT"
-                        "  (SELECT COUNT(*)/2 FROM samples))"
-                    )
-                    size_cap_deleted = cur.rowcount or 0
-                    self.conn.commit()
-                    self.conn.execute("VACUUM")
-                    vacuumed = True
-        except Exception:
-            pass
+                    for table, col in trim_order:
+                        if self.total_size_bytes() <= cap:
+                            break
+                        cur = self.conn.execute(
+                            "DELETE FROM %s WHERE rowid IN"
+                            " (SELECT rowid FROM %s ORDER BY %s ASC LIMIT"
+                            "  MAX(1, (SELECT COUNT(*)/2 FROM %s)))"
+                            % (table, table, col, table)
+                        )
+                        n = cur.rowcount or 0
+                        if not n:
+                            continue
+                        deleted_any += n
+                        self.conn.commit()
+                        self.conn.execute("VACUUM")
+                        vacuumed = True
+                        self.checkpoint("TRUNCATE")
+                size_cap_deleted += deleted_any
+                if not deleted_any:
+                    break
+        except Exception as exc:
+            prune_errors.append(str(exc))
         stats = {
             "ts": now,
             "deleted": deleted,
@@ -841,20 +865,33 @@ class DB:
             "decisions_days": decisions_days,
             "snapshots_days": snapshots_days,
         }
+        if prune_errors:
+            stats["error"] = "; ".join(prune_errors)
         try:
             self.set_meta("last_prune", json.dumps(stats, ensure_ascii=False))
         except Exception:
             pass
         return stats
 
-    def file_size_mb(self):
+    def total_size_bytes(self):
         total = 0
         for suffix in ("", "-wal", "-shm"):
             try:
                 total += os.path.getsize(self.path + suffix)
             except OSError:
                 pass
-        return total / (1024.0 * 1024.0)
+        return total
+
+    def checkpoint(self, mode="TRUNCATE"):
+        with self.lock:
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(%s)" % mode).fetchall()
+                return True
+            except Exception:
+                return False
+
+    def file_size_mb(self):
+        return self.total_size_bytes() / (1024.0 * 1024.0)
 
     def table_stats(self):
         out = {}
@@ -880,6 +917,13 @@ class DB:
         except Exception:
             pass
         return out
+
+    def vacuum(self):
+        with self.lock:
+            self.checkpoint("TRUNCATE")
+            self.conn.execute("VACUUM")
+            self.checkpoint("TRUNCATE")
+        return {"size_mb": round(self.file_size_mb(), 2)}
 
     def backup(self, dest_dir=None):
         """Make a consistent sqlite backup copy; returns path and size."""
