@@ -7,6 +7,7 @@ import os
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 from .cloudflare import fetch_account_usage, utc_day_window
 from .config import Config, deep_merge
@@ -144,6 +145,9 @@ class Engine:
         self.last_node_snapshots = 0
         self.last_active_probe = 0
         self.active_probe_note = ""
+        self.last_hot_probe = 0
+        self.hot_probe_note = ""
+        self.hot_probe_stats = {}
         self.need_probe = False
         self.rule_log_seen = {}
         self.kernel_traffic_prev = None
@@ -716,6 +720,215 @@ class Engine:
                     pool.add(leaf)
         return sorted(pool)
 
+    def _enabled_selector_groups(self):
+        out = []
+        for gname, group in self.groups().items():
+            if gname == "GLOBAL" or not self.group_enabled(gname):
+                continue
+            if group.get("type") != "Selector":
+                continue
+            out.append(gname)
+        return out
+
+    def _current_leaf_of_group(self, group_name, depth=0):
+        if depth > 6:
+            return None
+        group = self.proxies.get(group_name) or {}
+        now = group.get("now")
+        if not now or is_builtin(now):
+            return None
+        if now in self.groups():
+            return self._current_leaf_of_group(now, depth + 1)
+        return now
+
+    def _direct_parent_group(self, leaf):
+        groups = self.groups()
+        for gname, group in groups.items():
+            if gname == "GLOBAL" or not self.group_enabled(gname):
+                continue
+            if leaf in (group.get("all") or []):
+                return gname
+        return None
+
+    def _collect_store_samples(self):
+        providers = self.client.get_providers()
+        rows = collect_samples(
+            self.proxies, providers, self.cfg.data["sampling"]["test_url"]
+        )
+        filled = []
+        for node, fp, provider, url, ts, delay, ok, source in rows:
+            filled.append(
+                (
+                    node,
+                    fp or self.fp_map.get(node, ""),
+                    provider,
+                    url,
+                    ts,
+                    delay,
+                    ok,
+                    source,
+                )
+            )
+        inserted = self.db.insert_samples(filled)
+        with self.lock:
+            self.providers = providers
+            self.node_provider_map = self._node_provider_map()
+        try:
+            self.node_stats.reconcile()
+            self.node_stats.record_samples(filled)
+        except Exception:
+            pass
+        return inserted
+
+    def _invalidate_score_caches(self):
+        with self.lock:
+            self.score_cache = {}
+            self.group_cache = {}
+            self.qualified_cache = {}
+            self.set_cache = {}
+            self.group_summary_cache = None
+
+    def hot_probe(self):
+        cfg = (self.cfg.data.get("sampling") or {}).get("hot_probe") or {}
+        if not cfg.get("enabled", True):
+            self.hot_probe_note = "当前节点热探测未开启"
+            return {"ok": False, "note": self.hot_probe_note, "tested": 0}
+        now = int(time.time())
+        interval = max(30, int(cfg.get("interval_sec") or 60))
+        timeout_ms = max(1000, int(cfg.get("timeout_ms") or 3000))
+        concurrency = max(1, min(8, int(cfg.get("concurrency") or 2)))
+        candidate_count = max(0, min(10, int(cfg.get("candidate_count") or 3)))
+        url = self.cfg.data["sampling"]["test_url"]
+        tasks = {}
+        for gname in self._enabled_selector_groups():
+            leaf = self._current_leaf_of_group(gname)
+            if not leaf:
+                continue
+            if leaf not in tasks:
+                parent = self._direct_parent_group(leaf) or gname
+                tasks[leaf] = parent
+        due = []
+        for leaf, gname in tasks.items():
+            latest = self.db.latest_sample_ts(leaf, url)
+            age = now - latest if latest else 10 ** 9
+            if age < interval:
+                continue
+            due.append((leaf, gname, age))
+        if not due:
+            self.last_hot_probe = now
+            self.hot_probe_note = "当前节点样本都很新"
+            self.hot_probe_stats = {
+                "ts": now,
+                "tested": [],
+                "failed": [],
+                "verified_groups": [],
+                "count": 0,
+            }
+            return {"ok": True, "note": self.hot_probe_note, "tested": 0}
+
+        def worker(item):
+            leaf, gname, age = item
+            delay = self.client.delay(gname, url, timeout_ms)
+            return leaf, gname, delay, age
+
+        results = []
+        try:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                for res in pool.map(worker, due):
+                    results.append(res)
+        except Exception as exc:
+            self.hot_probe_note = "热探测异常：%s" % exc
+            return {"ok": False, "note": self.hot_probe_note, "tested": 0}
+        rows = []
+        tested = []
+        failed = []
+        for leaf, gname, delay, age in results:
+            ok = 1 if delay and int(delay) > 0 else 0
+            ts = int(time.time())
+            provider = self._provider_of_node(leaf)
+            fp = (self.fp_map or {}).get(leaf, "")
+            rows.append(
+                (
+                    leaf,
+                    fp,
+                    provider,
+                    url,
+                    ts,
+                    int(delay or 0),
+                    ok,
+                    "hot_probe",
+                )
+            )
+            tested.append(
+                {
+                    "node": leaf,
+                    "group": gname,
+                    "delay": int(delay or 0),
+                    "ok": ok,
+                    "age_sec": age,
+                }
+            )
+            if not ok:
+                failed.append((leaf, gname))
+        if rows:
+            self.db.insert_samples(rows)
+            try:
+                self.node_stats.record_samples(rows)
+            except Exception:
+                pass
+        verified_groups = []
+        if failed and candidate_count > 0:
+            for leaf, gname in failed:
+                parent = self._direct_parent_group(leaf) or gname
+                if parent in verified_groups:
+                    continue
+                verified_groups.append(parent)
+                try:
+                    self.client.group_delay(parent, url, timeout_ms)
+                except Exception:
+                    pass
+            if verified_groups:
+                try:
+                    self._collect_store_samples()
+                except Exception:
+                    pass
+        self._invalidate_score_caches()
+        self.last_hot_probe = now
+        failed_nodes = [leaf for leaf, _g in failed]
+        self.hot_probe_note = (
+            "热探测 %d 个当前节点，失败 %d 个"
+            % (len(tested), len(failed_nodes))
+        )
+        if verified_groups:
+            self.hot_probe_note += "；已补测组 " + "、".join(verified_groups)
+        self.hot_probe_stats = {
+            "ts": now,
+            "tested": tested,
+            "failed": failed_nodes,
+            "verified_groups": verified_groups,
+            "count": len(tested),
+        }
+        if failed_nodes:
+            self.db.add_decision(
+                "probe",
+                "-",
+                "",
+                "",
+                "hot_probe_failed",
+                {
+                    "failed": failed_nodes,
+                    "tested": tested,
+                    "verified_groups": verified_groups,
+                },
+            )
+        return {
+            "ok": True,
+            "note": self.hot_probe_note,
+            "tested": len(tested),
+            "failed": failed_nodes,
+            "verified_groups": verified_groups,
+        }
+
     def active_probe(self, force=False):
         cfg = (self.cfg.data.get("sampling") or {}).get("active") or {}
         if not force and not cfg.get("enabled"):
@@ -871,6 +1084,10 @@ class Engine:
                 and not self.resource_paused
                 and not self.paused
             ):
+                try:
+                    self.hot_probe()
+                except Exception as exc:
+                    self.last_error = "hot_probe: %s" % exc
                 self.evaluate_all()
                 if self.cfg.data.get("rule_engine", "v2") == "v2":
                     hit = self.evaluate_rules_v2()
@@ -2941,6 +3158,7 @@ class Engine:
         detail,
         ignore_freeze=False,
         ignore_anti_flap=False,
+        emergency=False,
         status_out=None,
     ):
         def finish(ok, status):
@@ -2988,13 +3206,30 @@ class Engine:
         switches = [
             t for t in state.get("switches", []) if now_ts - int(t) < 3600
         ]
+        emergency_switches = [
+            t
+            for t in state.get("emergency_switches", [])
+            if now_ts - int(t) < 3600
+        ]
+        emergency_override = bool(emergency and anti.get("emergency_enabled", True))
         if not ignore_anti_flap:
-            if state.get("last_switch_at") and now_ts - int(
-                state["last_switch_at"]
-            ) < int(anti["cooldown_sec"]):
-                return finish(False, "cooldown")
-            if len(switches) >= int(anti["max_switches_per_hour"]):
-                return finish(False, "rate_limit")
+            if emergency_override:
+                e_cool = anti.get("emergency_cooldown_sec")
+                e_cool = 60 if e_cool is None else int(e_cool)
+                if state.get("last_emergency_at") and now_ts - int(
+                    state["last_emergency_at"]
+                ) < e_cool:
+                    return finish(False, "emergency_cooldown")
+                e_max = int(anti.get("emergency_max_switches_per_hour") or 15)
+                if len(emergency_switches) >= e_max:
+                    return finish(False, "emergency_rate_limit")
+            else:
+                if state.get("last_switch_at") and now_ts - int(
+                    state["last_switch_at"]
+                ) < int(anti["cooldown_sec"]):
+                    return finish(False, "cooldown")
+                if len(switches) >= int(anti["max_switches_per_hour"]):
+                    return finish(False, "rate_limit")
         try:
             self.client.select(group_name, target)
         except Exception as exc:
@@ -3007,16 +3242,24 @@ class Engine:
         switches.append(now_ts)
         state["last_switch_at"] = now_ts
         state["switches"] = switches[-20:]
+        if emergency_override:
+            emergency_switches.append(now_ts)
+            state["last_emergency_at"] = now_ts
+            state["emergency_switches"] = emergency_switches[-20:]
         state["confirm_count"] = 0
         self.db.save_group_state(state)
         self.now_map[group_name] = target
+        detail = dict(detail or {})
+        if emergency_override:
+            detail["emergency_override"] = True
         self.db.add_decision(
             "switch", group_name, current, target, reason, detail
         )
+        title = "紧急切换" if emergency_override else "规则切换"
         self.notifier.send(
             "switch",
-            "规则切换：%s\n%s → %s\n原因 %s"
-            % (group_name, current, target, reason),
+            "%s：%s\n%s → %s\n原因 %s"
+            % (title, group_name, current, target, reason),
         )
         return finish(True, "switched")
 
@@ -3279,6 +3522,57 @@ class Engine:
         minutes = int(window_minutes or cfg["window_minutes"])
         return self.db.samples_since(node, url, int(time.time()) - minutes * 60)
 
+    def _current_leaf_path(self, group_name, depth=0):
+        if depth > 6:
+            return None
+        group = self.proxies.get(group_name) or {}
+        now = group.get("now")
+        if not now or is_builtin(now):
+            return None
+        if now in self.groups():
+            return self._current_leaf_path(now, depth + 1)
+        return now
+
+    def current_health_metric(self, scope_type, scope_name, metric):
+        if scope_type != "group" or scope_name not in self.groups():
+            return None
+        group = self.proxies.get(scope_name) or {}
+        current = group.get("now")
+        if not current:
+            return None
+        if metric == "current_usable":
+            if current in self.groups():
+                resolved = self.resolve(current)
+                return (
+                    1
+                    if resolved and resolved.get("score") is not None
+                    else 0
+                )
+            return 1 if self.node_score(current).get("eligible") else 0
+        leaf = self._current_leaf_path(scope_name)
+        if not leaf:
+            return None
+        url = self.cfg.data["sampling"]["test_url"]
+        if metric == "current_latest_ok":
+            rows = self.db.latest_samples(leaf, url, 1)
+            if not rows:
+                return None
+            return 1 if rows[-1].get("ok") else 0
+        if metric == "current_latest_age_sec":
+            ts = self.db.latest_sample_ts(leaf, url)
+            if not ts:
+                return None
+            return max(0, int(time.time()) - int(ts))
+        if metric == "current_fail_streak":
+            rows = self.db.latest_samples(leaf, url, 20)
+            streak = 0
+            for row in reversed(rows):
+                if row.get("ok"):
+                    break
+                streak += 1
+            return streak
+        return None
+
     def metric_value_v2(
         self,
         metric,
@@ -3289,6 +3583,13 @@ class Engine:
     ):
         scope_type = (scope or {}).get("type") or "group"
         scope_name = (scope or {}).get("name") or ""
+        if metric in (
+            "current_usable",
+            "current_fail_streak",
+            "current_latest_ok",
+            "current_latest_age_sec",
+        ):
+            return self.current_health_metric(scope_type, scope_name, metric)
         nodes = self.scope_nodes(scope_type, scope_name)
         infos = [self.node_score(node) for node in nodes]
         eff_scores = []
@@ -3626,6 +3927,20 @@ class Engine:
     def resolve_action_target(self, group, to):
         return self.resolve_action_target_detail(group, to).get("target")
 
+    def _rule_margin(self):
+        anti = self.cfg.data.get("anti_flap") or {}
+        try:
+            return max(0.0, float(anti.get("rule_margin", 3)))
+        except (TypeError, ValueError):
+            return 3.0
+
+    def _node_rank_key(self, node, score):
+        info = self.node_score(node) or {}
+        med = info.get("median_ms")
+        med = float(med) if med is not None else 1e9
+        ts = int(info.get("last_ts") or 0)
+        return (-float(score), med, -ts, str(node))
+
     def resolve_action_target_detail(self, group, to):
         mode = to or "best_leaf"
         out = {"target": None, "mode": mode, "note": ""}
@@ -3663,9 +3978,33 @@ class Engine:
                     % (set_id, group)
                 )
                 return out
-            best_leaf = max(in_set, key=lambda n: leaf_map[n][1])
+            ranked = sorted(
+                in_set, key=lambda n: self._node_rank_key(n, leaf_map[n][1])
+            )
+            best_leaf = ranked[0]
+            current = (self.proxies.get(group) or {}).get("now")
+            margin = self._rule_margin()
+            if (
+                margin > 0
+                and current in leaf_map
+                and current in in_set
+                and best_leaf != current
+                and float(leaf_map[best_leaf][1])
+                - float(leaf_map[current][1])
+                < margin
+            ):
+                out["target"] = leaf_map[current][0]
+                out["leaf"] = current
+                out["score"] = leaf_map[current][1]
+                out["keep_current"] = True
+                out["note"] = (
+                    "当前节点已在集合 %s 内且领先不足 %.1f 分，保持当前"
+                    % (set_id, margin)
+                )
+                return out
             out["target"] = leaf_map[best_leaf][0]
             out["leaf"] = best_leaf
+            out["score"] = leaf_map[best_leaf][1]
             return out
         groups = self.groups()
         if text == "best_child":
@@ -3700,20 +4039,35 @@ class Engine:
                     % group
                 )
                 return out
+            eligible_items = []
+            for node in direct_leaves:
+                info = self.node_score(node)
+                score, penalty, active = self.effective_node_score(node)
+                if info.get("eligible") and score is not None:
+                    eligible_items.append((node, score, penalty, active))
+            eligible_items.sort(
+                key=lambda item: self._node_rank_key(item[0], item[1])
+            )
             best = None
             best_score = -1
             best_penalty = 0
             best_active = 0
-            for node in direct_leaves:
-                info = self.node_score(node)
-                score, penalty, active = self.effective_node_score(node)
+            if eligible_items:
+                best, best_score, best_penalty, best_active = eligible_items[0]
+            margin = self._rule_margin()
+            current = (self.proxies.get(group) or {}).get("now")
+            if margin > 0 and best and current in direct_leaves and current != best:
+                cinfo = self.node_score(current)
+                cscore, cpen, cact = self.effective_node_score(current)
                 if (
-                    info.get("eligible")
-                    and score is not None
-                    and score > best_score
+                    cinfo.get("eligible")
+                    and cscore is not None
+                    and float(best_score) - float(cscore) < margin
                 ):
-                    best, best_score = node, score
-                    best_penalty, best_active = penalty, active
+                    best, best_score = current, cscore
+                    best_penalty, best_active = cpen, cact
+                    out["keep_current"] = True
+                    out["note"] = "当前节点已可用且领先不足 %.1f 分，保持当前" % margin
             out["target"] = best
             out["load_penalty"] = best_penalty
             out["load_connections"] = best_active
@@ -3822,6 +4176,7 @@ class Engine:
                                         "path": detail.get("path"),
                                     },
                                     ignore_freeze=emergency,
+                                    emergency=emergency,
                                     status_out=status_box,
                                 )
                                 status = status_box.get("result") or (
@@ -3888,6 +4243,7 @@ class Engine:
                             "rule:%s" % name,
                             switch_detail,
                             ignore_freeze=emergency,
+                            emergency=emergency,
                             status_out=status_box,
                         )
                         status = status_box.get("result") or (
@@ -3934,6 +4290,8 @@ class Engine:
             "frozen": "冻结中",
             "cooldown": "防抖冷却中",
             "rate_limit": "超过每小时切换上限",
+            "emergency_cooldown": "紧急切换冷却中",
+            "emergency_rate_limit": "超过紧急切换每小时上限",
             "paused": "调度暂停",
             "not_selector": "目标不是 Selector 组",
             "error": "切换失败",
@@ -4664,6 +5022,14 @@ class Engine:
                 "last_ts": self.last_active_probe,
                 "note": self.active_probe_note,
             },
+            "hot_probe": {
+                "enabled": bool(
+                    (cfg["sampling"].get("hot_probe") or {}).get("enabled", True)
+                ),
+                "last_ts": self.last_hot_probe,
+                "note": self.hot_probe_note,
+                "stats": self.hot_probe_stats,
+            },
             "dry_run": {
                 "active": bool(
                     (cfg.get("dry_run") or {}).get("until")
@@ -5379,6 +5745,14 @@ class Engine:
                 ),
                 "last_ts": self.last_active_probe,
                 "note": self.active_probe_note,
+            },
+            "hot_probe": {
+                "enabled": bool(
+                    (cfg["sampling"].get("hot_probe") or {}).get("enabled", True)
+                ),
+                "last_ts": self.last_hot_probe,
+                "note": self.hot_probe_note,
+                "stats": self.hot_probe_stats,
             },
             "counts": {
                 "groups": len(self.groups()),

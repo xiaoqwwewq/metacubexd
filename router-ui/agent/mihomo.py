@@ -61,15 +61,16 @@ class Mihomo:
     def get_connections(self):
         return self._request("GET", "/connections")
 
-    def delay(self, node, url, timeout_ms=5000):
+    def delay(self, group_or_proxy, url, timeout_ms=5000):
+        """Test a proxy or a selector group's current member (single node)."""
         query = urllib.parse.urlencode({"url": url, "timeout": int(timeout_ms)})
         path = "/proxies/%s/delay?%s" % (
-            urllib.parse.quote(node, safe=""),
+            urllib.parse.quote(group_or_proxy, safe=""),
             query,
         )
         try:
             data = self._request(
-                "GET", path, timeout=max(10, timeout_ms / 1000.0 + 10)
+                "GET", path, timeout=max(5, timeout_ms / 1000.0 + 3)
             )
             return int(data.get("delay", 0) or 0)
         except Exception:

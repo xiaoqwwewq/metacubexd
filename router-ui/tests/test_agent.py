@@ -705,6 +705,199 @@ class CfDeltaMetricTest(unittest.TestCase):
         engine.db.close()
 
 
+class HotProbeAndEmergencyTest(unittest.TestCase):
+    def _hot_engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        cfg.save(
+            {
+                "data_dir": tmp,
+                "manage_all_groups": True,
+                "mode": "switch",
+                "dry_run": {"hours": 0, "until": 1},
+                "sampling": {
+                    "hot_probe": {
+                        "enabled": True,
+                        "interval_sec": 30,
+                        "timeout_ms": 3000,
+                        "concurrency": 2,
+                        "candidate_count": 3,
+                    }
+                },
+                "anti_flap": {
+                    "cooldown_sec": 300,
+                    "max_switches_per_hour": 10,
+                    "rule_margin": 3,
+                    "emergency_enabled": True,
+                    "emergency_cooldown_sec": 60,
+                    "emergency_max_switches_per_hour": 15,
+                },
+            }
+        )
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "G": {"name": "G", "type": "Selector", "all": ["a", "b"], "now": "a"},
+            "a": {"name": "a", "type": "Vless"},
+            "b": {"name": "b", "type": "Vless"},
+        }
+        engine.node_provider_map = {}
+        engine.fp_map = {}
+
+        class FakeClient:
+            def __init__(self, owner):
+                self.owner = owner
+                self.calls = []
+                self.group_calls = []
+                self.select_calls = []
+                self.delay_value = 120
+
+            def delay(self, name, url, timeout_ms=5000):
+                self.calls.append((name, timeout_ms))
+                return self.delay_value
+
+            def group_delay(self, group, url, timeout_ms=5000):
+                self.group_calls.append((group, timeout_ms))
+                return {"a": 0}
+
+            def get_providers(self):
+                return {}
+
+            def select(self, group, target):
+                self.select_calls.append((group, target))
+                self.owner.proxies[group]["now"] = target
+
+        engine.client = FakeClient(engine)
+        return engine
+
+    def test_hot_probe_samples_current_and_verifies_on_failure(self):
+        engine = self._hot_engine()
+        url = engine.cfg.data["sampling"]["test_url"]
+        res = engine.hot_probe()
+        self.assertEqual(res["tested"], 1)
+        self.assertEqual(res["failed"], [])
+        latest = engine.db.latest_samples("a", url, 1)[-1]
+        self.assertEqual(latest["source"], "hot_probe")
+        self.assertEqual(latest["delay"], 120)
+        self.assertEqual(latest["ok"], 1)
+        self.assertEqual(engine.client.calls[0], ("G", 3000))
+        self.assertEqual(engine.client.group_calls, [])
+
+        engine.db.conn.execute("DELETE FROM samples")
+        engine.db.conn.commit()
+        engine.client.delay_value = 0
+        res = engine.hot_probe()
+        self.assertEqual(res["failed"], ["a"])
+        latest = engine.db.latest_samples("a", url, 1)[-1]
+        self.assertEqual(latest["ok"], 0)
+        self.assertEqual(engine.client.group_calls[0][0], "G")
+        decided = [x for x in engine.db.list_decisions(20) if x["reason"] == "hot_probe_failed"]
+        self.assertTrue(decided)
+        engine.db.close()
+
+    def test_current_health_metrics(self):
+        engine = self._hot_engine()
+        now = int(time.time())
+        url = engine.cfg.data["sampling"]["test_url"]
+        engine.db.insert_samples(
+            [
+                ("a", "", "", url, now - 90, 100, 1, "kernel"),
+                ("a", "", "", url, now - 60, 100, 1, "kernel"),
+                ("a", "", "", url, now - 30, 0, 0, "hot_probe"),
+                ("a", "", "", url, now - 10, 0, 0, "hot_probe"),
+            ]
+        )
+        g = {"type": "group", "name": "G"}
+        self.assertEqual(engine.metric_value_v2("current_fail_streak", g), 2)
+        self.assertEqual(engine.metric_value_v2("current_latest_ok", g), 0)
+        age = engine.metric_value_v2("current_latest_age_sec", g)
+        self.assertGreaterEqual(age, 10)
+        engine.node_score = lambda node, group=None: {"eligible": True}
+        self.assertEqual(engine.metric_value_v2("current_usable", g), 1)
+        engine.node_score = lambda node, group=None: {"eligible": False}
+        self.assertEqual(engine.metric_value_v2("current_usable", g), 0)
+        engine.proxies["P"] = {
+            "name": "P",
+            "type": "Selector",
+            "all": ["G"],
+            "now": "G",
+        }
+        engine.node_score = lambda node, group=None: {"eligible": True}
+        engine.resolve = lambda name, depth=0: {"score": 90}
+        self.assertEqual(
+            engine.metric_value_v2("current_usable", {"type": "group", "name": "P"}),
+            1,
+        )
+        engine.resolve = lambda name, depth=0: None
+        self.assertEqual(
+            engine.metric_value_v2("current_usable", {"type": "group", "name": "P"}),
+            0,
+        )
+        engine.db.close()
+
+    def test_emergency_bypasses_normal_cooldown_with_own_cooldown(self):
+        engine = self._hot_engine()
+        now = int(time.time())
+        state = engine.db.get_group_state("G")
+        state["last_switch_at"] = now - 10
+        state["switches"] = [now - 10]
+        engine.db.save_group_state(state)
+        box = {}
+        ok = engine.apply_switch(
+            "G", "b", "rule:normal", {}, status_out=box
+        )
+        self.assertFalse(ok)
+        self.assertEqual(box["result"], "cooldown")
+        box = {}
+        ok = engine.apply_switch(
+            "G", "b", "rule:emergency", {}, emergency=True, status_out=box
+        )
+        self.assertTrue(ok)
+        self.assertEqual(box["result"], "switched")
+        state = engine.db.get_group_state("G")
+        self.assertEqual(state["last_emergency_at"], state["last_switch_at"])
+        box = {}
+        ok = engine.apply_switch(
+            "G", "a", "rule:emergency2", {}, emergency=True, status_out=box
+        )
+        self.assertFalse(ok)
+        self.assertEqual(box["result"], "emergency_cooldown")
+        engine.db.close()
+
+    def test_best_leaf_and_set_hysteresis_keep_current(self):
+        engine = self._hot_engine()
+        engine.node_score = lambda node, group=None: {
+            "eligible": True,
+            "median_ms": 100,
+            "last_ts": 1,
+        }
+        scores = {"a": 96.0, "b": 97.0}
+        engine.effective_node_score = (
+            lambda node, group=None: (scores[node], 0.0, 0)
+        )
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "a")
+        self.assertTrue(detail.get("keep_current"))
+        scores["b"] = 100.0
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "b")
+        self.assertFalse(detail.get("keep_current"))
+
+        engine.get_set = lambda sid: {"id": sid}
+        engine.set_members = lambda set_def: {"a", "b"}
+        engine._action_pool_entries = lambda group: [
+            ("a", "a", 96.0),
+            ("b", "b", 97.0),
+        ]
+        detail = engine.resolve_action_target_detail("G", "set:x")
+        self.assertEqual(detail["target"], "a")
+        self.assertTrue(detail.get("keep_current"))
+        engine.cfg.data["anti_flap"]["rule_margin"] = 0
+        detail = engine.resolve_action_target_detail("G", "set:x")
+        self.assertEqual(detail["target"], "b")
+        engine.db.close()
+
+
 class ProviderManualMigrationTest(unittest.TestCase):
     def test_provider_manual_migrated_to_traffic_quotas(self):
         tmp = tempfile.mkdtemp()

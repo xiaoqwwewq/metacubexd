@@ -105,6 +105,12 @@ interface Status {
   dry_run?: { active: boolean; until?: number | null }
   freeze?: { enabled: boolean; hours: number }
   active_probe?: { enabled?: boolean; last_ts?: number; note?: string }
+  hot_probe?: {
+    enabled?: boolean
+    last_ts?: number
+    note?: string
+    stats?: Record<string, any>
+  }
   counts?: Record<string, number>
 }
 
@@ -759,6 +765,15 @@ function ensureForms() {
       test_url: '',
     }
   }
+  if (!settings.value.sampling.hot_probe) {
+    settings.value.sampling.hot_probe = {
+      enabled: true,
+      interval_sec: 60,
+      timeout_ms: 3000,
+      concurrency: 2,
+      candidate_count: 3,
+    }
+  }
   if (!settings.value.groups) settings.value.groups = {}
   for (const name of targetGroupNames.value) {
     if (!settings.value.groups[name]) settings.value.groups[name] = {}
@@ -1021,6 +1036,13 @@ async function saveSettings() {
         min_interval_sec: Number(s.sampling.active?.min_interval_sec ?? 60),
         test_url: s.sampling.active?.test_url || '',
       },
+      hot_probe: {
+        enabled: s.sampling.hot_probe?.enabled !== false,
+        interval_sec: Number(s.sampling.hot_probe?.interval_sec ?? 60),
+        timeout_ms: Number(s.sampling.hot_probe?.timeout_ms ?? 3000),
+        concurrency: Number(s.sampling.hot_probe?.concurrency ?? 2),
+        candidate_count: Number(s.sampling.hot_probe?.candidate_count ?? 3),
+      },
     },
     freeze: {
       enabled: !!s.freeze.enabled,
@@ -1032,6 +1054,12 @@ async function saveSettings() {
       max_switches_per_hour: Number(s.anti_flap.max_switches_per_hour),
       margin: Number(s.anti_flap.margin),
       confirm_rounds: Number(s.anti_flap.confirm_rounds),
+      rule_margin: Number(s.anti_flap.rule_margin ?? 3),
+      emergency_enabled: s.anti_flap.emergency_enabled !== false,
+      emergency_cooldown_sec: Number(s.anti_flap.emergency_cooldown_sec ?? 60),
+      emergency_max_switches_per_hour: Number(
+        s.anti_flap.emergency_max_switches_per_hour ?? 15,
+      ),
     },
     groups: s.groups || {},
     database: {
@@ -3368,6 +3396,89 @@ onBeforeUnmount(() => {
               最近一次补测：{{ fmtTime(status?.active_probe?.last_ts) }} ·
               {{ status?.active_probe?.note || '--' }}
             </div>
+            <div
+              class="mt-3 rounded-xl border border-base-content/10 bg-base-100/40 p-3"
+            >
+              <div class="mb-1 flex flex-wrap items-center gap-2">
+                <span class="font-medium text-base-content/80"
+                  >当前节点热探测（单节点快速体检）</span
+                >
+                <label class="flex cursor-pointer items-center gap-1">
+                  <input
+                    v-model="settings.sampling.hot_probe.enabled"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  启用
+                </label>
+              </div>
+              <p class="mb-2 text-[11px] text-base-content/50">
+                每个调度轮询只测“按组管理”里启用策略组的当前节点（通过 mihomo
+                单测接口，超时 3 秒、并发
+                2）；当前节点失败时再补测该组候选节点，让故障切换在 1–2
+                分钟内发现，而不是等整组 11 分钟补测。
+              </p>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label class="flex flex-col gap-1">
+                  热探测间隔（秒）
+                  <input
+                    v-model.number="settings.sampling.hot_probe.interval_sec"
+                    type="number"
+                    min="30"
+                    max="600"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    30–600；当前节点样本超过此时间就重测；受完整轮询间隔影响，建议
+                    60–90
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  单节点超时（毫秒）
+                  <input
+                    v-model.number="settings.sampling.hot_probe.timeout_ms"
+                    type="number"
+                    min="1000"
+                    max="15000"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    1000–15000；过小会误判超时，过大拖慢一轮；建议 3000
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  热探测并发
+                  <input
+                    v-model.number="settings.sampling.hot_probe.concurrency"
+                    type="number"
+                    min="1"
+                    max="8"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    1–8；同时测几个当前节点；建议 2，越大越吃路由器 CPU
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  失败后验证候选数
+                  <input
+                    v-model.number="settings.sampling.hot_probe.candidate_count"
+                    type="number"
+                    min="0"
+                    max="10"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    0–10；当前节点失败时是否触发一次该组候选补测；建议
+                    3（0=关闭）
+                  </span>
+                </label>
+              </div>
+              <div class="mt-2 text-[11px] text-base-content/40">
+                最近一次热探测：{{ fmtTime(status?.hot_probe?.last_ts) }} ·
+                {{ status?.hot_probe?.note || '--' }}
+              </div>
+            </div>
           </details>
         </section>
 
@@ -3477,8 +3588,8 @@ onBeforeUnmount(() => {
               <span class="when-open">▾ 收起详细设置</span>
             </summary>
             <p class="mb-3 text-base-content/50">
-              冷却和每小时上限同时约束“自动评分切换”和“规则切换”；领先分数与连续确认轮数只约束自动评分切换。
-              规则切换不比较领先分数，规则命中后按自己的条件执行（但仍受冷却/每小时上限约束）。
+              普通冷却和每小时上限约束“自动评分切换”和“普通规则切换”；领先分数与连续确认轮数只约束自动评分切换。
+              标记为“紧急”的规则使用下面的紧急开关/紧急冷却/紧急上限，可绕过普通冷却与冻结，用于当前节点真正故障时快速切走；普通规则动作选“最佳叶子/集合”时，当前节点在目标内且领先不足“规则组内领先门槛”会保持当前，避免同分乱切。
             </p>
             <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label class="flex flex-col gap-1">
@@ -3532,6 +3643,61 @@ onBeforeUnmount(() => {
                 />
                 <span class="text-[11px] text-base-content/40">
                   仅自动评分切换：推荐结果连续几轮一致才切；规则不需要等确认
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                规则组内领先门槛（分）
+                <input
+                  v-model.number="settings.anti_flap.rule_margin"
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  规则动作选“最佳叶子/集合”时，当前节点已在目标内且领先不足此分则保持当前；当前不在目标内（流量均摊）或当前不合格时不受限；0=关闭
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                紧急规则使用独立冷却
+                <span class="flex items-center gap-1">
+                  <input
+                    v-model="settings.anti_flap.emergency_enabled"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  <span class="text-[11px] text-base-content/50">
+                    开启后 emergency=true 的规则走下方紧急冷却，不受普通 300
+                    秒冷却限制
+                  </span>
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                紧急切换冷却（秒）
+                <input
+                  v-model.number="settings.anti_flap.emergency_cooldown_sec"
+                  type="number"
+                  min="0"
+                  max="3600"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  紧急规则切换后多少秒内不再紧急切；建议 60；0=不限制（不建议）
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                紧急每小时最多切（次/组）
+                <input
+                  v-model.number="
+                    settings.anti_flap.emergency_max_switches_per_hour
+                  "
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="input-bordered input w-24 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  防止候选节点也故障时反复切；建议 12–15
                 </span>
               </label>
             </div>

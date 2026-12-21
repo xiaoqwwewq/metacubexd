@@ -36,9 +36,11 @@ CREATE TABLE IF NOT EXISTS group_state (
   last_manual_switch_at INTEGER,
   frozen_until INTEGER,
   last_switch_at INTEGER,
+  last_emergency_at INTEGER,
   last_target TEXT,
   confirm_count INTEGER DEFAULT 0,
-  switches TEXT DEFAULT '[]'
+  switches TEXT DEFAULT '[]',
+  emergency_switches TEXT DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS notify_log (
@@ -195,6 +197,23 @@ class DB:
                     )
                 except Exception:
                     pass
+        try:
+            gcols = {
+                row[1]
+                for row in self.conn.execute(
+                    "PRAGMA table_info(group_state)"
+                ).fetchall()
+            }
+            if "last_emergency_at" not in gcols:
+                self.conn.execute(
+                    "ALTER TABLE group_state ADD COLUMN last_emergency_at INTEGER"
+                )
+            if "emergency_switches" not in gcols:
+                self.conn.execute(
+                    "ALTER TABLE group_state ADD COLUMN emergency_switches TEXT DEFAULT '[]'"
+                )
+        except Exception:
+            pass
 
     def close(self):
         with self.lock:
@@ -382,35 +401,47 @@ class DB:
                     "last_manual_switch_at": None,
                     "frozen_until": None,
                     "last_switch_at": None,
+                    "last_emergency_at": None,
                     "last_target": None,
                     "confirm_count": 0,
                     "switches": [],
+                    "emergency_switches": [],
                 }
             d = dict(row)
             try:
                 d["switches"] = json.loads(d.get("switches") or "[]")
             except Exception:
                 d["switches"] = []
+            try:
+                d["emergency_switches"] = json.loads(
+                    d.get("emergency_switches") or "[]"
+                )
+            except Exception:
+                d["emergency_switches"] = []
             return d
 
     def save_group_state(self, state):
         with self.lock:
             self.conn.execute(
                 "INSERT INTO group_state (name, last_manual_switch_at, frozen_until,"
-                " last_switch_at, last_target, confirm_count, switches)"
-                " VALUES (?,?,?,?,?,?,?)"
+                " last_switch_at, last_emergency_at, last_target, confirm_count,"
+                " switches, emergency_switches)"
+                " VALUES (?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(name) DO UPDATE SET last_manual_switch_at=excluded.last_manual_switch_at,"
                 " frozen_until=excluded.frozen_until, last_switch_at=excluded.last_switch_at,"
+                " last_emergency_at=excluded.last_emergency_at,"
                 " last_target=excluded.last_target, confirm_count=excluded.confirm_count,"
-                " switches=excluded.switches",
+                " switches=excluded.switches, emergency_switches=excluded.emergency_switches",
                 (
                     state["name"],
                     state.get("last_manual_switch_at"),
                     state.get("frozen_until"),
                     state.get("last_switch_at"),
+                    state.get("last_emergency_at"),
                     state.get("last_target"),
                     state.get("confirm_count", 0),
                     json.dumps(state.get("switches", [])),
+                    json.dumps(state.get("emergency_switches", [])),
                 ),
             )
             self.conn.commit()
@@ -425,6 +456,12 @@ class DB:
                     d["switches"] = json.loads(d.get("switches") or "[]")
                 except Exception:
                     d["switches"] = []
+                try:
+                    d["emergency_switches"] = json.loads(
+                        d.get("emergency_switches") or "[]"
+                    )
+                except Exception:
+                    d["emergency_switches"] = []
                 out.append(d)
             return out
 

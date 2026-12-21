@@ -172,6 +172,48 @@ def make_handler(engine, static_dir):
                         return "%s必须是数字" % label
                     if val < low or val > high:
                         return "%s必须在 %s–%s 之间" % (label, low, high)
+            hot = (patch.get("sampling") or {}).get("hot_probe")
+            if isinstance(hot, dict):
+                hot_checks = [
+                    ("interval_sec", "当前节点热探测间隔（秒）", 30, 600),
+                    ("timeout_ms", "单节点热探测超时（毫秒）", 1000, 15000),
+                    ("concurrency", "单节点热探测并发", 1, 8),
+                    ("candidate_count", "故障验证候选节点数", 0, 10),
+                ]
+                for key, label, low, high in hot_checks:
+                    if key not in hot:
+                        continue
+                    try:
+                        val = float(hot[key])
+                    except (TypeError, ValueError):
+                        return "%s必须是数字" % label
+                    if val < low or val > high:
+                        return "%s必须在 %s–%s 之间" % (label, low, high)
+            anti = patch.get("anti_flap")
+            if isinstance(anti, dict):
+                anti_checks = [
+                    ("cooldown_sec", "切换冷却（秒）", 0, 86400),
+                    ("max_switches_per_hour", "每小时最多切换（次）", 1, 100),
+                    ("margin", "自动切换领先分数", 0, 100),
+                    ("confirm_rounds", "连续确认轮数", 1, 10),
+                    ("rule_margin", "规则组内领先门槛（分）", 0, 100),
+                    ("emergency_cooldown_sec", "紧急切换冷却（秒）", 0, 3600),
+                    (
+                        "emergency_max_switches_per_hour",
+                        "紧急切换每小时上限（次）",
+                        1,
+                        100,
+                    ),
+                ]
+                for key, label, low, high in anti_checks:
+                    if key not in anti:
+                        continue
+                    try:
+                        val = float(anti[key])
+                    except (TypeError, ValueError):
+                        return "%s必须是数字" % label
+                    if val < low or val > high:
+                        return "%s必须在 %s–%s 之间" % (label, low, high)
             cloud = patch.get("cloudflare")
             if isinstance(cloud, dict):
                 cf_checks = [
