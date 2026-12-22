@@ -907,6 +907,12 @@ class Engine:
         self.agent_targets[probe_group] = node
         delay = int(self.client.delay(probe_group, url, timeout_ms) or 0)
         now = int(time.time())
+        try:
+            last_ts = self.db.latest_sample_ts(node, url)
+            if last_ts and now <= int(last_ts):
+                now = int(last_ts) + 1
+        except Exception:
+            pass
         ok = 1 if delay > 0 else 0
         provider = self._provider_of_node(node) or info.get("provider") or ""
         fp = (self.fp_map or {}).get(node, "")

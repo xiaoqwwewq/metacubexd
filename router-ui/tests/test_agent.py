@@ -1091,6 +1091,18 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertEqual(view["reasons"], ["尚无测速样本（未测）；该 IP 分组还没有轮询记录"])
         engine.db.close()
 
+    def test_egress_single_probe_unique_ts_fast_repeat(self):
+        engine = self._engine()
+        engine.cfg.data["scoring"]["min_samples"] = 4
+        url = engine.cfg.data["sampling"]["test_url"]
+        for _ in range(4):
+            engine._egress_probe_single("G", "A-1.1.1.1", url, 2000)
+        rows = engine.db.latest_samples("A-1.1.1.1", url, 10)
+        self.assertEqual(len(rows), 4)
+        info = engine.compute_node_score("A-1.1.1.1", group="G")
+        self.assertEqual(info["samples"], 4)
+        engine.db.close()
+
     def test_egress_rapid_qualify_fills_samples(self):
         engine = self._engine()
         engine.cfg.data["scoring"]["min_samples"] = 4
