@@ -277,6 +277,13 @@ function nodeStatus(node: EgressNode) {
   return { text: '可用', cls: 'bg-info/15 text-info' }
 }
 
+function delayTextClass(node: EgressNode) {
+  if (node.latest_color === 'green') return 'text-success'
+  if (node.latest_color === 'yellow') return 'text-warning'
+  if (node.latest_color === 'red') return 'text-error'
+  return 'text-base-content/50'
+}
+
 function cfTone(account?: CfAccount | null) {
   const pct = Number(account?.used_pct || 0)
   if (account?.status === 'auth_failed' || account?.stale) return 'error'
@@ -418,9 +425,7 @@ onBeforeUnmount(() => {
             >
             <span>
               代表轮询每
-              {{
-                Math.round((provider.rep_probe_interval_sec || 600) / 60)
-              }}
+              {{ Math.round((provider.rep_probe_interval_sec || 600) / 60) }}
               分钟
             </span>
             <span v-if="data">
@@ -592,143 +597,174 @@ onBeforeUnmount(() => {
 
           <div
             v-if="isExpanded(provider, group)"
-            class="border-t border-base-content/10"
+            class="border-t border-base-content/10 p-2 sm:p-3"
           >
-            <div
-              class="hidden items-center gap-2 px-3 py-1.5 text-[10px] tracking-wide text-base-content/40 uppercase sm:flex"
-            >
-              <span class="min-w-0 flex-1">节点（域名 - proxy IP）</span>
-              <span class="w-[92px] text-right">当前延迟</span>
-              <span class="w-[64px] text-right">评分</span>
-              <span class="w-[110px] text-center">最近历史</span>
-              <span class="w-[76px] text-right">操作</span>
-            </div>
-            <div
-              v-for="node in group.nodes"
-              :key="node.name"
-              class="flex flex-col gap-2 border-t border-base-content/5 px-3 py-2.5 sm:flex-row sm:items-center sm:gap-2"
-              :class="node.is_current ? 'bg-primary/5' : ''"
-            >
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span
-                    class="truncate text-sm font-medium"
-                    :class="node.is_current ? 'text-primary' : ''"
-                    :title="node.name"
-                  >
-                    {{ node.domain }}
-                  </span>
-                  <span
-                    class="rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
-                    :class="nodeStatus(node).cls"
-                  >
-                    {{ nodeStatus(node).text }}
-                  </span>
-                  <span
-                    v-if="node.load_penalty && node.load_penalty > 0"
-                    class="rounded-full bg-warning/15 px-1.5 py-0.5 text-[10px] text-warning"
-                    :title="`连接数 ${node.load_connections ?? 0}，负载扣分 ${node.load_penalty}`"
-                  >
-                    负载 -{{ node.load_penalty }}
-                  </span>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+              <div
+                v-for="node in group.nodes"
+                :key="node.name"
+                class="cf-node-card relative flex h-full flex-col gap-2 rounded-[0.625rem] border p-[0.625rem] select-none"
+                :class="[
+                  node.is_current
+                    ? 'cf-node-card--selected border-primary bg-primary/15 text-base-content'
+                    : 'border-transparent bg-neutral text-neutral-content',
+                  node.has_samples === false && !node.is_current
+                    ? 'opacity-85'
+                    : '',
+                  node.is_current ? 'cursor-default' : 'cursor-pointer',
+                ]"
+                role="button"
+                tabindex="0"
+                @click="!node.is_current && switchNode(provider, node)"
+                @keydown.enter.prevent="
+                  !node.is_current && switchNode(provider, node)
+                "
+              >
+                <span aria-hidden="true" class="cf-node-card__highlight" />
+
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <h3
+                      class="m-0 truncate text-sm leading-tight font-semibold"
+                      :title="node.name"
+                    >
+                      {{ node.domain }}
+                    </h3>
+                    <div
+                      class="mt-0.5 truncate font-mono text-[10px] opacity-50"
+                      :title="node.name"
+                    >
+                      {{ node.name }}
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1">
+                    <span
+                      v-if="node.load_penalty && node.load_penalty > 0"
+                      class="rounded-full bg-warning/20 px-1.5 py-0.5 text-[10px] whitespace-nowrap text-warning"
+                      :title="`连接数 ${node.load_connections ?? 0}，负载扣分 ${node.load_penalty}`"
+                    >
+                      -{{ node.load_penalty }}
+                    </span>
+                    <span
+                      class="rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
+                      :class="nodeStatus(node).cls"
+                    >
+                      {{ nodeStatus(node).text }}
+                    </span>
+                  </div>
                 </div>
-                <div
-                  class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-base-content/50"
-                >
-                  <span class="font-mono">{{ node.name }}</span>
-                  <span
-                    >成功 {{ node.recent_ok ?? 0 }}/{{
-                      node.recent_total ?? 0
-                    }}</span
-                  >
-                  <span
-                    v-if="node.has_samples !== false && node.age_sec != null"
-                    >样本 {{ fmtAge(node.age_sec) }}</span
-                  >
-                  <span v-else>尚无样本（未测）</span>
+
+                <div class="flex items-end justify-between gap-2">
+                  <div class="min-w-0">
+                    <div
+                      class="text-[10px] font-semibold tracking-wide uppercase opacity-55"
+                    >
+                      {{ node.provider || provider.provider }}
+                    </div>
+                    <div class="mt-1 flex items-center gap-1.5">
+                      <span
+                        class="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                        :class="colorBg(node.latest_color)"
+                      />
+                      <span
+                        class="font-mono text-sm font-bold"
+                        :class="scoreColor(node.score)"
+                      >
+                        {{ fmtScore(node.score) }}
+                      </span>
+                      <span class="text-[10px] opacity-50">评分</span>
+                      <span
+                        v-if="
+                          node.base_score != null &&
+                          node.base_score !== node.score
+                        "
+                        class="text-[10px] opacity-40"
+                        :title="`基础分 ${node.base_score} / 负载扣分 ${node.load_penalty || 0}`"
+                      >
+                        ({{ fmtScore(node.base_score) }})
+                      </span>
+                    </div>
+                    <div class="mt-1 text-[10px] opacity-55">
+                      成功 {{ node.recent_ok ?? 0 }}/{{
+                        node.recent_total ?? 0
+                      }}
+                      ·
+                      <template
+                        v-if="
+                          node.has_samples !== false && node.age_sec != null
+                        "
+                      >
+                        样本 {{ fmtAge(node.age_sec) }}
+                      </template>
+                      <template v-else>尚无样本（未测）</template>
+                    </div>
+                  </div>
+                  <div class="shrink-0 text-right">
+                    <div class="flex items-center justify-end gap-1.5">
+                      <span
+                        class="h-2 w-2 shrink-0 rounded-full"
+                        :class="colorBg(node.latest_color)"
+                      />
+                      <span
+                        class="font-mono text-base font-semibold"
+                        :class="delayTextClass(node)"
+                      >
+                        {{ fmtMs(node.median_ms) }}
+                      </span>
+                    </div>
+                    <div class="mt-0.5 text-[10px] opacity-45">当前延迟</div>
+                  </div>
                 </div>
+
                 <div
                   v-if="!node.eligible && nodeReasons(node)"
-                  class="mt-1 truncate text-[11px] text-warning/80"
+                  class="line-clamp-2 text-[10px] leading-snug text-warning"
                   :title="nodeReasons(node)"
                 >
                   {{ nodeReasons(node) }}
                 </div>
-              </div>
-
-              <div
-                class="flex flex-wrap items-center gap-3 sm:flex-nowrap sm:gap-2"
-              >
-                <div
-                  class="flex w-[92px] shrink-0 items-center gap-1.5 sm:justify-end"
-                >
-                  <span
-                    class="h-2 w-2 shrink-0 rounded-full"
-                    :class="colorBg(node.latest_color)"
-                  />
-                  <span
-                    class="font-mono text-sm"
-                    :class="{
-                      'text-success': node.latest_color === 'green',
-                      'text-warning': node.latest_color === 'yellow',
-                      'text-error': node.latest_color === 'red',
-                      'text-base-content/40': !node.latest_color,
-                    }"
-                  >
-                    {{ fmtMs(node.median_ms) }}
-                  </span>
-                </div>
-
-                <div class="w-[64px] shrink-0 text-right">
-                  <span
-                    class="font-mono text-sm font-semibold"
-                    :class="scoreColor(node.score)"
-                  >
-                    {{ fmtScore(node.score) }}
-                  </span>
-                  <span
-                    v-if="
-                      node.base_score != null && node.base_score !== node.score
-                    "
-                    class="ml-1 text-[10px] text-base-content/40"
-                    :title="`基础分 ${node.base_score} / 负载扣分 ${node.load_penalty || 0}`"
-                  >
-                    ({{ fmtScore(node.base_score) }})
-                  </span>
-                </div>
 
                 <div
-                  class="flex w-[110px] shrink-0 flex-col items-center gap-1"
+                  class="mt-auto flex items-center gap-2"
                   :title="node.color_string || ''"
                 >
-                  <div class="flex h-3.5 items-end gap-0.5">
+                  <div
+                    class="flex h-1.5 min-w-0 flex-1 gap-px overflow-hidden rounded-full"
+                  >
+                    <template v-if="(node.colors || []).length">
+                      <span
+                        v-for="(sample, idx) in (node.colors || []).slice(-8)"
+                        :key="idx"
+                        class="h-full flex-1 first:rounded-l-full last:rounded-r-full"
+                        :class="colorBg(sample.color)"
+                        :title="`${fmtTime(sample.ts)} · ${
+                          sample.ok ? `${sample.delay} ms` : '失败/超时'
+                        }`"
+                      />
+                    </template>
                     <span
-                      v-for="(sample, idx) in (node.colors || []).slice(-8)"
-                      :key="idx"
-                      class="w-1.5 rounded-sm"
-                      :class="[
-                        colorBg(sample.color),
-                        sample.color === 'red' ? 'h-3.5' : 'h-2.5',
-                      ]"
-                      :title="`${fmtTime(sample.ts)} · ${sample.ok ? `${sample.delay} ms` : '失败/超时'}`"
+                      v-else
+                      class="h-full w-full bg-current opacity-15"
+                      aria-hidden="true"
                     />
-                    <span
-                      v-if="!(node.colors || []).length"
-                      class="text-[10px] text-base-content/35"
-                    >
-                      无记录
-                    </span>
                   </div>
-                  <span class="text-[10px] leading-none text-base-content/45">
+                  <span class="shrink-0 font-mono text-[10px] opacity-45">
                     {{ node.color_string || '--' }}
                   </span>
                 </div>
 
-                <div class="w-[76px] shrink-0 text-right">
+                <div class="flex items-center justify-between gap-2">
+                  <span
+                    class="truncate font-mono text-[10px] opacity-40"
+                    :title="node.name"
+                  >
+                    {{ node.ip }}
+                  </span>
                   <button
-                    class="btn btn-ghost whitespace-nowrap btn-xs"
+                    class="btn whitespace-nowrap btn-xs"
+                    :class="node.is_current ? 'btn-ghost' : 'btn-primary'"
                     :disabled="node.is_current || !!switching"
-                    @click="switchNode(provider, node)"
+                    @click.stop="switchNode(provider, node)"
                   >
                     {{
                       node.is_current
@@ -747,3 +783,46 @@ onBeforeUnmount(() => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.cf-node-card {
+  transition:
+    transform var(--dur-base, 180ms) var(--ease-spring, ease-out),
+    box-shadow var(--dur-base, 180ms) var(--ease-soft, ease-out),
+    background-color var(--dur-base, 180ms) var(--ease-soft, ease-out);
+}
+.cf-node-card:hover {
+  transform: translateY(-2px) scale(1.01);
+  box-shadow: var(--lift-2, 0 8px 24px rgb(0 0 0 / 0.18));
+}
+.cf-node-card:active {
+  transform: translateY(0) scale(0.99);
+}
+.cf-node-card--selected {
+  transform: scale(1.01);
+}
+.cf-node-card--selected:hover {
+  transform: translateY(-2px) scale(1.02);
+}
+.cf-node-card__highlight {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, white 14%, transparent) 0%,
+    transparent 30%
+  );
+  mix-blend-mode: overlay;
+  opacity: 0.7;
+}
+.cf-node-card--selected .cf-node-card__highlight {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, white 22%, transparent) 0%,
+    transparent 35%
+  );
+}
+</style>
