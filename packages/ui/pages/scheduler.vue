@@ -215,6 +215,7 @@ function applyUiPrefs() {
 }
 const providers = ref<ProviderInfo[]>([])
 const settings = ref<any>(null)
+const egressMeta = ref<any>(null)
 const storage = ref<any>(null)
 const healthOverview = ref<any>(null)
 const dbStats = ref<any>(null)
@@ -594,6 +595,286 @@ async function loadSettings() {
   settings.value = await api('/api/settings')
 }
 
+async function loadEgressMeta() {
+  try {
+    egressMeta.value = await api('/api/egress/meta')
+  } catch {
+    // keep previous metadata if the endpoint is temporarily unavailable
+  }
+}
+
+const egressGroupEntries = computed(() =>
+  Object.entries((settings.value?.egress?.groups || {}) as Record<string, any>),
+)
+
+function ensureEgressGroups() {
+  if (!settings.value.egress) settings.value.egress = {}
+  if (
+    !settings.value.egress.groups ||
+    typeof settings.value.egress.groups !== 'object'
+  ) {
+    settings.value.egress.groups = {}
+  }
+  return settings.value.egress.groups as Record<string, any>
+}
+
+function egressMetaGroup(name: string) {
+  return (
+    (egressMeta.value?.groups || []).find((item: any) => item.name === name) ||
+    null
+  )
+}
+
+function egressInternalGroup(name: string) {
+  return (
+    (egressMeta.value?.internal_groups || []).find(
+      (item: any) => item.name === name,
+    ) || null
+  )
+}
+
+function cfAccountMatch(provider: string) {
+  const accounts = settings.value?.cloudflare?.accounts || []
+  return (
+    accounts.find(
+      (account: any) =>
+        String(account?.name || '') === provider ||
+        (account?.providers || []).map(String).includes(provider),
+    ) || null
+  )
+}
+
+function egressGroupOptions(current: string) {
+  const names = (egressMeta.value?.groups || [])
+    .filter((item: any) => item.can_egress || item.name === current)
+    .map((item: any) => item.name)
+  if (current && !names.includes(current)) names.unshift(current)
+  return names
+}
+
+function egressProviderOptions(current: string) {
+  const names = [...(egressMeta.value?.providers || [])]
+  if (current && !names.includes(current)) names.unshift(current)
+  return names
+}
+
+function egressInternalOptions(current: string) {
+  const names = (egressMeta.value?.internal_groups || []).map(
+    (item: any) => item.name,
+  )
+  if (current && !names.includes(current)) names.unshift(current)
+  return names
+}
+
+function guessEgressProvider(groupName: string) {
+  const meta = egressMetaGroup(groupName)
+  const provs: string[] = meta?.providers || []
+  if (provs.length === 1) return provs[0]
+  const lower = String(groupName || '').toLowerCase()
+  const byName = provs.find((provider) =>
+    lower.includes(String(provider).toLowerCase()),
+  )
+  if (byName) return byName
+  return provs[0] || egressMeta.value?.providers?.[0] || ''
+}
+
+function findHiddenEgressGroup(kind: 'rep' | 'probe', provider: string) {
+  const names = (egressMeta.value?.internal_groups || []).map(
+    (item: any) => item.name,
+  )
+  const key = String(provider || '').toLowerCase()
+  if (!key) return ''
+  const exact = `__${kind}_${key}`
+  const exactHit = names.find((name: string) => name.toLowerCase() === exact)
+  if (exactHit) return exactHit
+  return (
+    names.find(
+      (name: string) =>
+        name.toLowerCase().includes(`__${kind}`) &&
+        name.toLowerCase().includes(key),
+    ) || ''
+  )
+}
+
+function autoFillEgressMapping(groupName: string) {
+  const groups = ensureEgressGroups()
+  const mapping = groups[groupName]
+  if (!mapping) return
+  const meta = egressMetaGroup(groupName)
+  const provs: string[] = meta?.providers || []
+  if (
+    !mapping.provider ||
+    (provs.length > 0 && !provs.includes(mapping.provider))
+  ) {
+    mapping.provider = guessEgressProvider(groupName)
+  }
+  if (!mapping.rep_group || !egressInternalGroup(mapping.rep_group)) {
+    mapping.rep_group = findHiddenEgressGroup('rep', mapping.provider)
+  }
+  if (!mapping.probe_group || !egressInternalGroup(mapping.probe_group)) {
+    mapping.probe_group = findHiddenEgressGroup('probe', mapping.provider)
+  }
+}
+
+function addEgressGroup() {
+  const groups = ensureEgressGroups()
+  const used = new Set(Object.keys(groups))
+  const candidate = (egressMeta.value?.groups || []).find(
+    (item: any) => item.can_egress && !used.has(item.name),
+  )
+  if (!candidate) {
+    toast.info('没有可添加的 -IPv4 出口策略组')
+    return
+  }
+  groups[candidate.name] = {
+    provider: guessEgressProvider(candidate.name),
+    rep_group: '',
+    probe_group: '',
+  }
+  autoFillEgressMapping(candidate.name)
+}
+
+function removeEgressGroup(name: string) {
+  const groups = ensureEgressGroups()
+  if (
+    !confirm(
+      `移除出口组映射「${name}」？保存后该组不再使用同 IP 分组与代表轮询。`,
+    )
+  )
+    return
+  delete groups[name]
+  settings.value.egress.groups = { ...groups }
+}
+
+function renameEgressGroup(oldName: string, newName: string) {
+  if (!newName || oldName === newName) return
+  const groups = ensureEgressGroups()
+  if (groups[newName]) {
+    toast.warning('该策略组已经有出口映射')
+    return
+  }
+  const mapping = { ...groups[oldName] }
+  delete groups[oldName]
+  groups[newName] = mapping
+  settings.value.egress.groups = { ...groups }
+  autoFillEgressMapping(newName)
+}
+
+function onEgressGroupSelect(oldName: string, event: Event) {
+  renameEgressGroup(oldName, (event.target as HTMLSelectElement).value)
+}
+
+function onEgressProviderChange(groupName: string) {
+  const mapping = ensureEgressGroups()[groupName]
+  if (!mapping) return
+  const rep = findHiddenEgressGroup('rep', mapping.provider)
+  const probe = findHiddenEgressGroup('probe', mapping.provider)
+  if (rep) mapping.rep_group = rep
+  if (probe) mapping.probe_group = probe
+}
+
+function egressMappingStatus(groupName: string, mapping: any) {
+  const items: { tone: 'ok' | 'warn' | 'error' | 'info'; text: string }[] = []
+  if (!mapping?.provider) {
+    items.push({ tone: 'error', text: '未选择 provider' })
+  }
+  const meta = egressMetaGroup(groupName)
+  if (!meta) {
+    items.push({ tone: 'error', text: '当前 mihomo 中不存在该策略组' })
+  } else {
+    if (!meta.can_egress) {
+      items.push({
+        tone: 'error',
+        text: '该组没有 -IPv4 出口节点，无法启用同 IP 分组',
+      })
+    } else {
+      items.push({
+        tone: 'ok',
+        text: `检测到 ${meta.ipv4_node_count} 个 -IPv4 节点 / ${meta.ip_count} 个 IP`,
+      })
+    }
+    if (meta.type && meta.type !== 'Selector') {
+      items.push({
+        tone: 'warn',
+        text: `策略组类型是 ${meta.type}，自动切换只支持 Selector`,
+      })
+    }
+  }
+  if (mapping?.provider) {
+    const account = cfAccountMatch(mapping.provider)
+    if (account) {
+      items.push({
+        tone: 'ok',
+        text: `CF 账户已关联：${account.name}（可读用量/80% 暂停）`,
+      })
+    } else {
+      items.push({
+        tone: 'warn',
+        text: `CF 账户未关联：到资源页 CF 账户的 providers 加入 ${mapping.provider}，否则没有用量和 80% 暂停`,
+      })
+    }
+  }
+  if (mapping?.rep_group) {
+    const internal = egressInternalGroup(mapping.rep_group)
+    if (!internal || !internal.node_count) {
+      items.push({
+        tone: 'warn',
+        text: 'rep_group 为空或不存在，将自动使用动态代表模式',
+      })
+    } else {
+      items.push({
+        tone: 'ok',
+        text: `代表组正常（${internal.node_count} 节点）`,
+      })
+    }
+  } else {
+    items.push({
+      tone: 'info',
+      text: '未填代表组：自动按 IP 动态选代表',
+    })
+  }
+  if (mapping?.probe_group) {
+    const internal = egressInternalGroup(mapping.probe_group)
+    if (!internal || !internal.node_count) {
+      items.push({
+        tone: 'error',
+        text: 'probe_group 为空或不存在：故障/兄弟单测不可用',
+      })
+    } else {
+      items.push({
+        tone: 'ok',
+        text: `单测组正常（${internal.node_count} 节点）`,
+      })
+    }
+  } else {
+    items.push({
+      tone: 'error',
+      text: '缺少 probe_group：故障补测/兄弟补测无法执行',
+    })
+  }
+  return items
+}
+
+function egressStatusClass(tone: string) {
+  if (tone === 'ok') return 'bg-success/15 text-success'
+  if (tone === 'warn') return 'bg-warning/15 text-warning'
+  if (tone === 'error') return 'bg-error/15 text-error'
+  return 'bg-info/15 text-info'
+}
+
+async function saveEgressGroups() {
+  const groups: Record<string, any> = {}
+  for (const [name, value] of Object.entries(ensureEgressGroups())) {
+    groups[name] = {
+      provider: String((value as any)?.provider || '').trim(),
+      rep_group: String((value as any)?.rep_group || '').trim(),
+      probe_group: String((value as any)?.probe_group || '').trim(),
+    }
+  }
+  await savePatch({ egress: { groups } })
+  await loadEgressMeta()
+}
+
 async function loadStorage() {
   storage.value = await api('/api/storage')
 }
@@ -940,6 +1221,7 @@ async function loadAll() {
   try {
     await Promise.all([
       loadSettings(),
+      loadEgressMeta(),
       loadRules(),
       loadProviders(),
       loadStorage(),
@@ -1891,14 +2173,14 @@ watch(activeTab, (tab) => {
     loadCharts().catch((e) => toast.error(String(e?.message || e)))
   }
   if (tab === 'settings') {
-    loadSettings()
+    Promise.all([loadSettings(), loadEgressMeta()])
       .then(() => ensureForms())
       .catch((e) => toast.error(String(e?.message || e)))
   }
 })
 
 function onSettingsUpdated() {
-  loadSettings()
+  Promise.all([loadSettings(), loadEgressMeta()])
     .then(() => ensureForms())
     .catch(() => {})
 }
@@ -3650,6 +3932,163 @@ onBeforeUnmount(() => {
                     不再每轮拉取完整 provider 历史；建议 1800
                   </span>
                 </label>
+              </div>
+              <div
+                class="mt-3 rounded-xl border border-base-content/10 bg-base-100/40 p-3"
+              >
+                <div
+                  class="mb-1 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-medium text-base-content/80"
+                      >出口组映射</span
+                    >
+                    <span class="badge badge-ghost badge-xs">
+                      {{ egressGroupEntries.length }} 个
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      class="btn btn-ghost btn-xs"
+                      @click="loadEgressMeta"
+                    >
+                      刷新候选
+                    </button>
+                    <button
+                      class="btn btn-outline btn-xs"
+                      @click="addEgressGroup"
+                    >
+                      ＋ 添加出口组
+                    </button>
+                    <button
+                      class="btn btn-primary btn-xs"
+                      :disabled="saving"
+                      @click="saveEgressGroups"
+                    >
+                      保存映射
+                    </button>
+                  </div>
+                </div>
+                <p
+                  class="mb-2 text-[11px] leading-relaxed text-base-content/50"
+                >
+                  只有这里登记的组才启用“同 IP 分组、代表轮询、兄弟补测、同 IP
+                  优先”。资源页 CF 账户里的 providers 负责读取用量和 80%
+                  暂停；两边匹配时功能才完整。策略组/provider/隐藏组可从右侧下拉自动填充。
+                </p>
+                <div class="space-y-2">
+                  <div
+                    v-for="[groupName, mapping] in egressGroupEntries"
+                    :key="groupName"
+                    class="rounded-xl border border-base-content/10 bg-base-200/60 p-2"
+                  >
+                    <div
+                      class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4"
+                    >
+                      <label class="flex flex-col gap-1">
+                        策略组
+                        <select
+                          class="select-bordered select w-full select-xs"
+                          :value="groupName"
+                          @change="
+                            onEgressGroupSelect(String(groupName), $event)
+                          "
+                        >
+                          <option
+                            v-for="name in egressGroupOptions(
+                              String(groupName),
+                            )"
+                            :key="name"
+                            :value="name"
+                          >
+                            {{ name }}
+                          </option>
+                        </select>
+                      </label>
+                      <label class="flex flex-col gap-1">
+                        CF Provider
+                        <select
+                          v-model="mapping.provider"
+                          class="select-bordered select w-full select-xs"
+                          @change="onEgressProviderChange(String(groupName))"
+                        >
+                          <option value="">请选择</option>
+                          <option
+                            v-for="provider in egressProviderOptions(
+                              mapping.provider || '',
+                            )"
+                            :key="provider"
+                            :value="provider"
+                          >
+                            {{ provider }}
+                          </option>
+                        </select>
+                      </label>
+                      <label class="flex flex-col gap-1">
+                        代表组 rep_group（可空）
+                        <select
+                          v-model="mapping.rep_group"
+                          class="select-bordered select w-full select-xs"
+                        >
+                          <option value="">空 / 自动动态代表</option>
+                          <option
+                            v-for="name in egressInternalOptions(
+                              mapping.rep_group || '',
+                            )"
+                            :key="name"
+                            :value="name"
+                          >
+                            {{ name }}
+                          </option>
+                        </select>
+                      </label>
+                      <label class="flex flex-col gap-1">
+                        单测组 probe_group
+                        <select
+                          v-model="mapping.probe_group"
+                          class="select-bordered select w-full select-xs"
+                        >
+                          <option value="">未配置</option>
+                          <option
+                            v-for="name in egressInternalOptions(
+                              mapping.probe_group || '',
+                            )"
+                            :key="name"
+                            :value="name"
+                          >
+                            {{ name }}
+                          </option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span
+                        v-for="(status, index) in egressMappingStatus(
+                          String(groupName),
+                          mapping,
+                        )"
+                        :key="index"
+                        class="rounded-full px-2 py-0.5 text-[10px] leading-relaxed"
+                        :class="egressStatusClass(status.tone)"
+                      >
+                        {{ status.text }}
+                      </span>
+                      <button
+                        class="btn ml-auto btn-ghost text-error btn-xs"
+                        @click="removeEgressGroup(String(groupName))"
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    v-if="egressGroupEntries.length === 0"
+                    class="rounded-xl border border-dashed border-base-content/15 p-3 text-center text-[11px] text-base-content/45"
+                  >
+                    还没有出口组映射，点击“添加出口组”自动选择带 -IPv4
+                    的候选策略组。
+                  </div>
+                </div>
               </div>
               <div class="mt-2 text-[11px] text-base-content/40">
                 最近一次代表轮询：{{ fmtTime(status?.egress?.last_ts) }} ·

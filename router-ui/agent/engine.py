@@ -1290,6 +1290,82 @@ class Engine:
             return item
         return None
 
+    def egress_meta(self):
+        provider_of = self.node_provider_map or self._node_provider_map()
+        groups = []
+        internal = []
+        for name, proxy in (self.proxies or {}).items():
+            if not isinstance(proxy, dict) or not proxy.get("all"):
+                continue
+            if name.startswith("__"):
+                internal.append(
+                    {
+                        "name": name,
+                        "type": proxy.get("type") or "",
+                        "node_count": len(proxy.get("all") or []),
+                        "now": proxy.get("now") or "",
+                    }
+                )
+                continue
+            if name == "GLOBAL":
+                continue
+            group_names = self.groups()
+            direct = list(proxy.get("all") or [])
+            direct_groups = [n for n in direct if n in group_names]
+            direct_leaves = [
+                n for n in direct if n not in group_names and not is_builtin(n)
+            ]
+            ipv4 = [n for n in direct_leaves if self._proxy_ip_of(n)]
+            providers = sorted(
+                {
+                    str(provider_of.get(n) or "")
+                    for n in direct_leaves
+                    if provider_of.get(n)
+                }
+            )
+            groups.append(
+                {
+                    "name": name,
+                    "type": proxy.get("type") or "",
+                    "node_count": len(direct_leaves),
+                    "child_group_count": len(direct_groups),
+                    "ipv4_node_count": len(ipv4),
+                    "ip_count": len({self._proxy_ip_of(n) for n in ipv4}),
+                    "providers": providers,
+                    "can_egress": (
+                        len(direct_groups) == 0
+                        and len(ipv4) > 0
+                        and len(ipv4) == len(direct_leaves)
+                    ),
+                }
+            )
+        accounts = []
+        for index, account in enumerate(self._cf_accounts()):
+            accounts.append(
+                {
+                    "name": self._cf_account_key(account, index),
+                    "providers": [
+                        str(p) for p in (account.get("providers") or [])
+                    ],
+                    "enabled": account.get("enabled") is not False,
+                }
+            )
+        provider_names = sorted(
+            name
+            for name, provider in (self.providers or {}).items()
+            if provider.get("vehicleType") != "Compatible"
+        )
+        return {
+            "ok": True,
+            "groups": sorted(groups, key=lambda item: item["name"]),
+            "internal_groups": sorted(
+                internal, key=lambda item: item["name"]
+            ),
+            "providers": provider_names,
+            "cf_accounts": accounts,
+            "egress_groups": dict(self._egress_cfg().get("groups") or {}),
+        }
+
     def egress_overview(self):
         cfg = self._egress_cfg()
         now = int(time.time())

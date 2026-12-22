@@ -618,6 +618,9 @@ def make_handler(engine, static_dir):
                     return self._json(
                         engine.db.selections_since(since, group_name, limit)
                     )
+                if path == "/api/egress/meta":
+                    with engine.lock:
+                        return self._json(engine.egress_meta())
                 if path == "/api/egress/groups":
                     with engine.lock:
                         return self._json(engine.egress_overview())

@@ -1029,6 +1029,16 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertIsNone(state.get("last_manual_switch_at"))
         engine.db.close()
 
+    def test_egress_meta_lists_egress_candidates(self):
+        engine = self._engine()
+        meta = engine.egress_meta()
+        g = next(item for item in meta["groups"] if item["name"] == "G")
+        self.assertTrue(g["can_egress"])
+        self.assertEqual(g["ipv4_node_count"], 3)
+        self.assertEqual(g["ip_count"], 2)
+        self.assertIn("prov", g["providers"])
+        engine.db.close()
+
     def test_egress_overview_groups_and_sorting(self):
         engine = self._engine()
         scores = {"A-1.1.1.1": 70.0, "B-1.1.1.1": 85.0, "C-2.2.2.2": 99.0}
