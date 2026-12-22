@@ -5380,7 +5380,64 @@ onBeforeUnmount(() => {
 }
 
 .settings-toggle {
+  position: absolute;
+  top: 0.7rem;
+  right: 0.7rem;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0.35rem 0.7rem;
+  border-radius: 0.65rem;
+  border: 1px solid color-mix(in oklab, var(--color-info) 60%, transparent);
+  background: color-mix(in oklab, var(--color-info) 18%, var(--color-base-100));
+  color: var(--color-info);
+  font-weight: 600;
+  line-height: 1.1;
   list-style: none;
+  box-shadow: 0 2px 10px color-mix(in oklab, var(--color-info) 24%, transparent);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 150ms ease,
+    box-shadow 150ms ease;
+}
+.settings-toggle:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px color-mix(in oklab, var(--color-info) 32%, transparent);
+}
+.settings-toggle:active {
+  transform: translateY(0) scale(0.98);
+}
+details[open] > .settings-toggle {
+  border-color: color-mix(in oklab, var(--color-warning) 55%, transparent);
+  background: color-mix(
+    in oklab,
+    var(--color-warning) 20%,
+    var(--color-base-100)
+  );
+  color: var(--color-warning);
+  box-shadow: 0 2px 10px
+    color-mix(in oklab, var(--color-warning) 24%, transparent);
+}
+section {
+  position: relative;
+}
+section > div:first-child {
+  padding-right: 7.8rem;
+}
+@media (max-width: 640px) {
+  .settings-toggle {
+    top: 0.55rem;
+    right: 0.55rem;
+    min-height: 32px;
+    padding: 0.4rem 0.55rem;
+    font-size: 10px;
+  }
+  section > div:first-child {
+    padding-right: 7rem;
+  }
 }
 .settings-toggle::-webkit-details-marker {
   display: none;

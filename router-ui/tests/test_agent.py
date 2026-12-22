@@ -1039,6 +1039,24 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertIn("prov", g["providers"])
         engine.db.close()
 
+    def test_egress_ip_history_returns_nodes_and_delay_series(self):
+        engine = self._engine()
+        url = engine.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        engine.db.insert_samples(
+            [("A-1.1.1.1", "", "prov", url, now - 60, 123, 1, "test")]
+        )
+        data = engine.egress_ip_history("G", "1.1.1.1", 6)
+        names = [item["node"] for item in data["nodes"]]
+        self.assertEqual(names, ["A-1.1.1.1", "B-1.1.1.1"])
+        self.assertIn("delay_ms", data["nodes"][0]["history"])
+        self.assertEqual(
+            data["nodes"][0]["history"]["delay_ms"][-1][1], 123
+        )
+        with self.assertRaises(ValueError):
+            engine.egress_ip_history("NOPE", "1.1.1.1", 6)
+        engine.db.close()
+
     def test_egress_overview_groups_and_sorting(self):
         engine = self._engine()
         scores = {"A-1.1.1.1": 70.0, "B-1.1.1.1": 85.0, "C-2.2.2.2": 99.0}

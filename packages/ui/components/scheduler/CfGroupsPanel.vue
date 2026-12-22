@@ -5,6 +5,7 @@ import {
   IconChevronRight,
   IconCloud,
   IconRefresh,
+  IconStar,
 } from '@tabler/icons-vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { toast } from 'vue-sonner'
@@ -111,9 +112,24 @@ let timer: ReturnType<typeof setInterval> | null = null
 let refreshing = false
 
 const providers = computed(() => data.value?.providers || [])
+const historyByKey = ref<
+  Record<string, { ts: number; nodes: Record<string, any> }>
+>({})
+const historyLoading = ref<Record<string, boolean>>({})
+const historyErrors = ref<Record<string, string>>({})
+const CHART_W = 320
+const CHART_H = 92
+const CHART_PAD_L = 8
+const CHART_PAD_R = 8
+const CHART_PAD_T = 6
+const CHART_PAD_B = 8
 
 function groupKey(provider: ProviderBlock, group: IpGroup) {
   return `${provider.group}|${group.ip}`
+}
+
+function chartKey(provider: ProviderBlock, group: IpGroup, node: EgressNode) {
+  return `${provider.group}|${group.ip}|${node.name}`
 }
 
 function isExpanded(provider: ProviderBlock, group: IpGroup) {
@@ -124,7 +140,152 @@ function isExpanded(provider: ProviderBlock, group: IpGroup) {
 
 function toggleGroup(provider: ProviderBlock, group: IpGroup) {
   const key = groupKey(provider, group)
-  collapsed.value = { ...collapsed.value, [key]: isExpanded(provider, group) }
+  const expanded = isExpanded(provider, group)
+  collapsed.value = { ...collapsed.value, [key]: expanded }
+  if (!expanded) loadHistory(provider, group)
+}
+
+async function loadHistory(provider: ProviderBlock, group: IpGroup) {
+  const key = groupKey(provider, group)
+  if (historyLoading.value[key]) return
+  const cached = historyByKey.value[key]
+  if (cached && Date.now() / 1000 - cached.ts < 60) return
+  historyLoading.value = { ...historyLoading.value, [key]: true }
+  try {
+    const res = await api(
+      `/api/egress/history?group=${encodeURIComponent(provider.group)}&ip=${encodeURIComponent(group.ip)}&hours=6`,
+    )
+    const nodes: Record<string, any> = {}
+    for (const item of res?.nodes || []) nodes[item.node] = item
+    historyByKey.value = {
+      ...historyByKey.value,
+      [key]: { ts: Date.now() / 1000, nodes },
+    }
+    const errors = { ...historyErrors.value }
+    delete errors[key]
+    historyErrors.value = errors
+  } catch (e: any) {
+    historyErrors.value = {
+      ...historyErrors.value,
+      [key]: String(e?.message || e),
+    }
+  } finally {
+    const loadingMap = { ...historyLoading.value }
+    delete loadingMap[key]
+    historyLoading.value = loadingMap
+  }
+}
+
+function nodeHistory(
+  provider: ProviderBlock,
+  group: IpGroup,
+  node: EgressNode,
+) {
+  return historyByKey.value[groupKey(provider, group)]?.nodes?.[node.name]
+}
+
+function finiteTimestampPoints(series: any) {
+  if (!Array.isArray(series)) return []
+  return series.filter(
+    (point: any) =>
+      Array.isArray(point) &&
+      Number.isFinite(Number(point[0])) &&
+      point[1] != null &&
+      Number.isFinite(Number(point[1])),
+  )
+}
+
+function buildNodeChart(hist: any) {
+  if (!hist) return null
+  const h = hist.history || {}
+  const scoreKeys = ['total', 'latency', 'stability', 'success']
+  const snapshotSeries = (hist.snapshots || [])
+    .filter((item: any) => Number.isFinite(Number(item.ts)))
+    .map((item: any) => [Number(item.ts) * 1000, Number(item.score)])
+  const timestamps: number[] = []
+  for (const key of [...scoreKeys, 'delay_ms']) {
+    for (const point of finiteTimestampPoints(h[key])) {
+      timestamps.push(Number(point[0]))
+    }
+  }
+  for (const point of finiteTimestampPoints(snapshotSeries)) {
+    timestamps.push(Number(point[0]))
+  }
+  const delayValues = finiteTimestampPoints(h.delay_ms)
+    .map((point: any) => Number(point[1]))
+    .filter((value: number) => value > 0)
+    .sort((a: number, b: number) => a - b)
+  const hasData =
+    scoreKeys.some((key) => finiteTimestampPoints(h[key]).length > 0) ||
+    delayValues.length > 0
+  if (!timestamps.length) {
+    return { hasData: false, maxDelay: 100 }
+  }
+  const minTs = Math.min(...timestamps)
+  let maxTs = Math.max(...timestamps)
+  if (maxTs <= minTs) maxTs = minTs + 1
+  const p90 = delayValues.length
+    ? delayValues[Math.floor((delayValues.length - 1) * 0.9)]
+    : 0
+  const maxDelay = Math.max(100, Math.ceil(p90 / 100) * 100)
+  const plotW = CHART_W - CHART_PAD_L - CHART_PAD_R
+  const plotH = CHART_H - CHART_PAD_T - CHART_PAD_B
+
+  function pointsOf(series: any, maxVal: number) {
+    return finiteTimestampPoints(series).map((point: any) => {
+      const ts = Number(point[0])
+      const value = Math.max(0, Math.min(maxVal, Number(point[1])))
+      return {
+        x: CHART_PAD_L + ((ts - minTs) / (maxTs - minTs)) * plotW,
+        y: CHART_PAD_T + (1 - value / maxVal) * plotH,
+        value,
+        ts,
+      }
+    })
+  }
+
+  function pathOf(series: any, maxVal: number) {
+    const pts = pointsOf(series, maxVal)
+    return pts
+      .map(
+        (pt: any, index: number) =>
+          `${index === 0 ? 'M' : 'L'}${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`,
+      )
+      .join(' ')
+  }
+
+  const totalDots = pointsOf(h.total, 100)
+  const delayDots = pointsOf(h.delay_ms, maxDelay)
+  return {
+    hasData: true,
+    maxDelay,
+    pathTotal: pathOf(h.total, 100),
+    pathLatency: pathOf(h.latency, 100),
+    pathStability: pathOf(h.stability, 100),
+    pathSuccess: pathOf(h.success, 100),
+    pathSnapshot: pathOf(snapshotSeries, 100),
+    pathDelay: pathOf(h.delay_ms, maxDelay),
+    totalDots,
+    delayDots,
+    hasSnapshot: finiteTimestampPoints(snapshotSeries).length > 0,
+  }
+}
+
+const chartDataMap = computed(() => {
+  const out: Record<string, any> = {}
+  for (const provider of providers.value) {
+    for (const group of provider.groups || []) {
+      for (const node of group.nodes || []) {
+        const hist = nodeHistory(provider, group, node)
+        if (hist) out[chartKey(provider, group, node)] = buildNodeChart(hist)
+      }
+    }
+  }
+  return out
+})
+
+function nodeChart(provider: ProviderBlock, group: IpGroup, node: EgressNode) {
+  return chartDataMap.value[chartKey(provider, group, node)] || null
 }
 
 async function load(silent = false) {
@@ -145,6 +306,11 @@ async function load(silent = false) {
           delete next[key]
           collapsed.value = next
         }
+      }
+    }
+    for (const provider of res.providers || []) {
+      for (const group of provider.groups || []) {
+        if (isExpanded(provider, group)) loadHistory(provider, group)
       }
     }
   } catch (e: any) {
@@ -612,7 +778,7 @@ onBeforeUnmount(() => {
             v-if="isExpanded(provider, group)"
             class="border-t border-base-content/10 p-2 sm:p-3"
           >
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
               <div
                 v-for="node in group.nodes"
                 :key="node.name"
@@ -659,6 +825,14 @@ onBeforeUnmount(() => {
                       -{{ node.load_penalty }}
                     </span>
                     <span
+                      v-if="node.is_current"
+                      class="inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-primary-content shadow-sm"
+                    >
+                      <IconStar class="h-3 w-3" />
+                      当前使用
+                    </span>
+                    <span
+                      v-else
                       class="rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
                       :class="nodeStatus(node).cls"
                     >
@@ -738,32 +912,219 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div
-                  class="mt-auto flex items-center gap-2"
-                  :title="node.color_string || ''"
+                  class="mt-1 rounded-lg border border-base-content/10 bg-base-100/35 p-1.5"
                 >
                   <div
-                    class="flex h-1.5 min-w-0 flex-1 gap-px overflow-hidden rounded-full"
+                    class="mb-0.5 flex items-center justify-between gap-2 text-[9px] opacity-60"
                   >
-                    <template v-if="(node.colors || []).length">
-                      <span
-                        v-for="(sample, idx) in (node.colors || []).slice(-8)"
-                        :key="idx"
-                        class="h-full flex-1 first:rounded-l-full last:rounded-r-full"
-                        :class="colorBg(sample.color)"
-                        :title="`${fmtTime(sample.ts)} · ${
-                          sample.ok ? `${sample.delay} ms` : '失败/超时'
-                        }`"
-                      />
-                    </template>
+                    <span>近 6 小时评分 / 延迟 ms</span>
                     <span
-                      v-else
-                      class="h-full w-full bg-current opacity-15"
-                      aria-hidden="true"
+                      v-if="historyLoading[groupKey(provider, group)]"
+                      class="loading loading-xs loading-spinner"
                     />
                   </div>
-                  <span class="shrink-0 font-mono text-[10px] opacity-45">
-                    {{ node.color_string || '--' }}
-                  </span>
+                  <template v-if="nodeChart(provider, group, node)?.hasData">
+                    <div class="relative">
+                      <svg
+                        :viewBox="`0 0 ${CHART_W} ${CHART_H}`"
+                        class="h-[86px] w-full"
+                        preserveAspectRatio="none"
+                        role="img"
+                        :aria-label="`${node.domain} 近 6 小时评分与延迟趋势`"
+                      >
+                        <line
+                          :x1="CHART_PAD_L"
+                          :x2="CHART_W - CHART_PAD_R"
+                          :y1="CHART_PAD_T"
+                          :y2="CHART_PAD_T"
+                          stroke="currentColor"
+                          stroke-opacity="0.12"
+                          stroke-width="1"
+                          stroke-dasharray="2 3"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <line
+                          :x1="CHART_PAD_L"
+                          :x2="CHART_W - CHART_PAD_R"
+                          :y1="
+                            CHART_PAD_T +
+                            (CHART_H - CHART_PAD_T - CHART_PAD_B) / 2
+                          "
+                          :y2="
+                            CHART_PAD_T +
+                            (CHART_H - CHART_PAD_T - CHART_PAD_B) / 2
+                          "
+                          stroke="currentColor"
+                          stroke-opacity="0.08"
+                          stroke-width="1"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <line
+                          :x1="CHART_PAD_L"
+                          :x2="CHART_W - CHART_PAD_R"
+                          :y1="CHART_H - CHART_PAD_B"
+                          :y2="CHART_H - CHART_PAD_B"
+                          stroke="currentColor"
+                          stroke-opacity="0.12"
+                          stroke-width="1"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <path
+                          v-if="
+                            nodeChart(provider, group, node)?.hasSnapshot &&
+                            nodeChart(provider, group, node)?.pathSnapshot
+                          "
+                          :d="nodeChart(provider, group, node)?.pathSnapshot"
+                          fill="none"
+                          stroke="#facc15"
+                          stroke-width="1"
+                          stroke-dasharray="3 3"
+                          opacity="0.45"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <path
+                          v-if="nodeChart(provider, group, node)?.pathLatency"
+                          :d="nodeChart(provider, group, node)?.pathLatency"
+                          fill="none"
+                          stroke="#a78bfa"
+                          stroke-width="1"
+                          stroke-dasharray="2 3"
+                          opacity="0.85"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <path
+                          v-if="nodeChart(provider, group, node)?.pathStability"
+                          :d="nodeChart(provider, group, node)?.pathStability"
+                          fill="none"
+                          stroke="#34d399"
+                          stroke-width="1"
+                          stroke-dasharray="2 3"
+                          opacity="0.85"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <path
+                          v-if="nodeChart(provider, group, node)?.pathSuccess"
+                          :d="nodeChart(provider, group, node)?.pathSuccess"
+                          fill="none"
+                          stroke="#fb923c"
+                          stroke-width="1"
+                          stroke-dasharray="2 3"
+                          opacity="0.85"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <path
+                          v-if="nodeChart(provider, group, node)?.pathDelay"
+                          :d="nodeChart(provider, group, node)?.pathDelay"
+                          fill="none"
+                          stroke="#38bdf8"
+                          stroke-width="1.5"
+                          opacity="0.95"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <path
+                          v-if="nodeChart(provider, group, node)?.pathTotal"
+                          :d="nodeChart(provider, group, node)?.pathTotal"
+                          fill="none"
+                          stroke="#facc15"
+                          stroke-width="1.8"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <circle
+                          v-for="(pt, idx) in (
+                            nodeChart(provider, group, node)?.totalDots || []
+                          ).slice(-24)"
+                          :key="`t${idx}`"
+                          :cx="pt.x"
+                          :cy="pt.y"
+                          r="1.5"
+                          fill="#facc15"
+                        />
+                        <circle
+                          v-for="(pt, idx) in (
+                            nodeChart(provider, group, node)?.delayDots || []
+                          ).slice(-24)"
+                          :key="`d${idx}`"
+                          :cx="pt.x"
+                          :cy="pt.y"
+                          r="1.2"
+                          fill="#38bdf8"
+                        />
+                      </svg>
+                      <span
+                        class="pointer-events-none absolute top-0.5 left-1 text-[8px] opacity-40"
+                      >
+                        100
+                      </span>
+                      <span
+                        class="pointer-events-none absolute bottom-0.5 left-1 text-[8px] opacity-40"
+                      >
+                        0
+                      </span>
+                      <span
+                        class="pointer-events-none absolute top-0.5 right-1 font-mono text-[8px] text-sky-300 opacity-80"
+                      >
+                        {{ nodeChart(provider, group, node)?.maxDelay }}ms
+                      </span>
+                    </div>
+                    <div
+                      class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[8px] opacity-65"
+                    >
+                      <span class="inline-flex items-center gap-1">
+                        <i
+                          class="inline-block h-1.5 w-1.5 rounded-full bg-[#facc15]"
+                        />
+                        总分
+                      </span>
+                      <span class="inline-flex items-center gap-1">
+                        <i
+                          class="inline-block h-1.5 w-1.5 rounded-full bg-[#a78bfa]"
+                        />
+                        延迟分
+                      </span>
+                      <span class="inline-flex items-center gap-1">
+                        <i
+                          class="inline-block h-1.5 w-1.5 rounded-full bg-[#34d399]"
+                        />
+                        稳定分
+                      </span>
+                      <span class="inline-flex items-center gap-1">
+                        <i
+                          class="inline-block h-1.5 w-1.5 rounded-full bg-[#fb923c]"
+                        />
+                        成功率
+                      </span>
+                      <span class="inline-flex items-center gap-1">
+                        <i
+                          class="inline-block h-1.5 w-1.5 rounded-full bg-[#38bdf8]"
+                        />
+                        延迟ms
+                      </span>
+                    </div>
+                  </template>
+                  <div
+                    v-else-if="historyErrors[groupKey(provider, group)]"
+                    class="flex h-[86px] items-center justify-center px-2 text-center text-[10px] opacity-55"
+                  >
+                    历史加载失败：{{ historyErrors[groupKey(provider, group)] }}
+                  </div>
+                  <div
+                    v-else-if="!historyByKey[groupKey(provider, group)]"
+                    class="flex h-[86px] items-center justify-center text-[10px] opacity-45"
+                  >
+                    历史加载中…
+                  </div>
+                  <div
+                    v-else
+                    class="flex h-[86px] flex-col items-center justify-center gap-1 text-center text-[10px] opacity-45"
+                  >
+                    <span>近 6 小时暂无历史评分</span>
+                    <span
+                      v-if="node.color_string"
+                      class="font-mono text-[9px] opacity-70"
+                    >
+                      当前颜色 {{ node.color_string }}
+                    </span>
+                  </div>
                 </div>
 
                 <div class="flex items-center justify-between gap-2">

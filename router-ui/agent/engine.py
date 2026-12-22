@@ -1267,8 +1267,8 @@ class Engine:
             nodes,
             key=lambda n: (
                 0 if n.get("is_current") else 1,
-                0 if n.get("eligible") else 1,
                 -float(n["score"]) if n.get("score") is not None else 1e9,
+                0 if n.get("eligible") else 1,
                 float(n["median_ms"]) if n.get("median_ms") is not None else 1e9,
                 n.get("name") or "",
             ),
@@ -5562,6 +5562,80 @@ class Engine:
             )
         return out
 
+    def egress_ip_history(self, group, ip, hours=6):
+        if group not in self._egress_groups():
+            raise ValueError("不是出口 IP 单元策略组")
+        hours = max(1, min(24, int(hours or 6)))
+        ip = str(ip or "").strip()
+        if not ip:
+            raise ValueError("需要指定 ip")
+        nodes = sorted(
+            n
+            for n in self._leaf_names(group)
+            if not is_builtin(n) and self._proxy_ip_of(n) == ip
+        )
+        cfg = self.cfg.data["scoring"]
+        url = self.cfg.data["sampling"]["test_url"]
+        bucket = 60 if hours <= 1 else (300 if hours <= 6 else 900)
+        now = int(time.time())
+        since = now - hours * 3600
+        out = []
+        for node in nodes:
+            history = {
+                "total": [],
+                "base_score": [],
+                "latency": [],
+                "stability": [],
+                "success": [],
+                "delay_ms": [],
+            }
+            snapshots = self.db.node_snapshot_history([node], since)
+            for row in snapshots:
+                ts_ms = int(row["ts"]) * 1000
+                for src, dst in (
+                    ("score", "total"),
+                    ("base_score", "base_score"),
+                    ("latency", "latency"),
+                    ("stability", "stability"),
+                    ("success", "success"),
+                ):
+                    value = row.get(src)
+                    if value is not None:
+                        history[dst].append([ts_ms, value])
+            if not snapshots:
+                fallback = self.node_score_series(node, hours, bucket)
+                for key in ("latency", "stability", "success"):
+                    history[key] = fallback.get(key) or []
+            rows = self.db.samples_range(node, url, since, now)
+            rows = self._filter_rows_fp(rows, node)
+            delay_buckets = {}
+            for row in rows:
+                key = (int(row["ts"]) // bucket) * bucket
+                delay = sample_ok_delay(row)
+                if delay:
+                    delay_buckets.setdefault(key, []).append(delay)
+            for key in sorted(delay_buckets):
+                vals = sorted(delay_buckets[key])
+                history["delay_ms"].append(
+                    [key * 1000, int(vals[len(vals) // 2])]
+                )
+            out.append(
+                {
+                    "node": node,
+                    "history": history,
+                    "snapshots": [],
+                }
+            )
+        return {
+            "ok": True,
+            "group": group,
+            "ip": ip,
+            "hours": hours,
+            "bucket_sec": bucket,
+            "ts": now,
+            "nodes": out,
+        }
+
     def score_history(self, node, cfg, hours=6, bucket_sec=300):
         url = self.cfg.data["sampling"]["test_url"]
         now = int(time.time())
@@ -5590,8 +5664,10 @@ class Engine:
             "color_adj": [],
             "color_quality": [],
             "recent_pass": [],
+            "delay_ms": [],
         }
         for key in sorted(buckets):
+            bucket = buckets[key]
             end = min(key + bucket_sec, now)
             if end < since:
                 continue
@@ -5620,6 +5696,15 @@ class Engine:
                 color_rows=color_rows,
                 thresholds=thresholds,
             )
+            bucket_delays = sorted(
+                delay
+                for delay in (sample_ok_delay(r) for r in bucket)
+                if delay
+            )
+            if bucket_delays:
+                out["delay_ms"].append(
+                    [key * 1000, int(bucket_delays[len(bucket_delays) // 2])]
+                )
             if payload["score"] is None:
                 continue
             out["total"].append([key * 1000, payload["score"]])

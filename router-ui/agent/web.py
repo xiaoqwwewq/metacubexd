@@ -618,6 +618,19 @@ def make_handler(engine, static_dir):
                     return self._json(
                         engine.db.selections_since(since, group_name, limit)
                     )
+                if path == "/api/egress/history":
+                    group_name = (query.get("group") or [""])[0]
+                    ip = (query.get("ip") or [""])[0]
+                    hours = (query.get("hours") or ["6"])[0]
+                    try:
+                        with engine.lock:
+                            return self._json(
+                                engine.egress_ip_history(
+                                    group_name, ip, hours
+                                )
+                            )
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
                 if path == "/api/egress/meta":
                     with engine.lock:
                         return self._json(engine.egress_meta())
