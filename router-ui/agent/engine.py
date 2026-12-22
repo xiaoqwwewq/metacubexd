@@ -4,6 +4,7 @@ import datetime
 import io
 import json
 import os
+import re
 import threading
 import time
 import zipfile
@@ -127,6 +128,7 @@ class Engine:
         self.now_map = {}
         self.agent_targets = {}
         self.score_cache = {}
+        self.score_cache_ts = {}
         self.group_cache = {}
         self.qualified_cache = {}
         self.last_logged = {}
@@ -148,6 +150,12 @@ class Engine:
         self.last_hot_probe = 0
         self.hot_probe_note = ""
         self.hot_probe_stats = {}
+        self.last_provider_sync = 0
+        self.last_egress_rep_probe = {}
+        self.last_egress_probe = 0
+        self.egress_probe_stats = {}
+        self.egress_probed = {}
+        self.egress_note = ""
         self.need_probe = False
         self.rule_log_seen = {}
         self.kernel_traffic_prev = None
@@ -780,13 +788,527 @@ class Engine:
             pass
         return inserted
 
-    def _invalidate_score_caches(self):
+    def _invalidate_score_caches(self, nodes=None):
         with self.lock:
-            self.score_cache = {}
+            if nodes is None:
+                self.score_cache = {}
+                self.score_cache_ts = {}
+            else:
+                targets = set(nodes)
+                for key in list(self.score_cache.keys()):
+                    node = key[1] if isinstance(key, tuple) and len(key) == 2 else key
+                    if node in targets:
+                        self.score_cache.pop(key, None)
+                        self.score_cache_ts.pop(key, None)
             self.group_cache = {}
             self.qualified_cache = {}
             self.set_cache = {}
             self.group_summary_cache = None
+
+    def _egress_cfg(self):
+        return self.cfg.data.get("egress") or {}
+
+    def _egress_groups(self):
+        cfg = self._egress_cfg()
+        if not cfg.get("enabled", True):
+            return {}
+        groups = cfg.get("groups") or {}
+        return {k: v for k, v in groups.items() if isinstance(v, dict)}
+
+    def _is_egress_group(self, name):
+        return name in self._egress_groups()
+
+    def _proxy_ip_of(self, node):
+        m = re.search(r"-(?:\d{1,3}\.){3}\d{1,3}$", str(node or ""))
+        if not m:
+            return None
+        ip = m.group(0)[1:]
+        try:
+            if all(0 <= int(p) <= 255 for p in ip.split(".")):
+                return ip
+        except Exception:
+            pass
+        return None
+
+    def _egress_rep_nodes(self, group):
+        info = self._egress_groups().get(group) or {}
+        rep_group = info.get("rep_group")
+        proxies = self.proxies or {}
+        leaves = set(n for n in self._leaf_names(group) if not is_builtin(n))
+        if rep_group and rep_group in proxies:
+            members = [
+                n
+                for n in ((proxies.get(rep_group) or {}).get("all") or [])
+                if n in leaves
+            ]
+            if members:
+                return members
+        reps = {}
+        for node in sorted(leaves):
+            ip = self._proxy_ip_of(node)
+            if ip and ip not in reps:
+                reps[ip] = node
+        return list(reps.values())
+
+    def _egress_active_nodes(self, group):
+        if not self._is_egress_group(group):
+            return set(self._leaf_names(group))
+        cfg = self._egress_cfg()
+        now = int(time.time())
+        leaves = set(n for n in self._leaf_names(group) if not is_builtin(n))
+        active = set()
+        for node in self._egress_rep_nodes(group):
+            if node in leaves:
+                active.add(node)
+        current = self._current_leaf_of_group(group)
+        if current and current in leaves:
+            active.add(current)
+        recent = self.egress_probed.get(group) or {}
+        ttl = max(60, int(cfg.get("same_ip_recent_sec") or 900))
+        for node, ts in list(recent.items()):
+            if now - int(ts) <= ttl and node in leaves:
+                active.add(node)
+            elif now - int(ts) > ttl:
+                recent.pop(node, None)
+        return active
+
+    def _store_probe_result(self, group, result, url, source="active_probe"):
+        now = int(time.time())
+        rows = []
+        for node, delay in (result or {}).items():
+            try:
+                d = int(delay or 0)
+            except (TypeError, ValueError):
+                d = 0
+            ok = 1 if d > 0 else 0
+            provider = self._provider_of_node(node)
+            fp = (self.fp_map or {}).get(node, "")
+            rows.append((node, fp, provider, url, now, d, ok, source))
+        inserted = 0
+        if rows:
+            inserted = self.db.insert_samples(rows)
+            try:
+                self.node_stats.record_samples(rows)
+            except Exception:
+                pass
+            self._invalidate_score_caches([r[0] for r in rows])
+        return inserted, rows
+
+    def _egress_probe_single(self, group, node, url, timeout_ms):
+        info = self._egress_groups().get(group) or {}
+        probe_group = info.get("probe_group")
+        if not probe_group or probe_group not in (self.proxies or {}):
+            return None
+        try:
+            self.client.select(probe_group, node)
+        except Exception:
+            return None
+        self.now_map[probe_group] = node
+        self.agent_targets[probe_group] = node
+        delay = int(self.client.delay(probe_group, url, timeout_ms) or 0)
+        now = int(time.time())
+        ok = 1 if delay > 0 else 0
+        provider = self._provider_of_node(node) or info.get("provider") or ""
+        fp = (self.fp_map or {}).get(node, "")
+        row = (node, fp, provider, url, now, delay, ok, "egress_probe")
+        self.db.insert_samples([row])
+        try:
+            self.node_stats.record_samples([row])
+        except Exception:
+            pass
+        self._invalidate_score_caches([node])
+        self.egress_probed.setdefault(group, {})[node] = now
+        return delay
+
+    def _egress_probe_failover(self, group, current_leaf, url):
+        cfg = self._egress_cfg()
+        timeout_ms = max(1000, int(cfg.get("same_ip_timeout_ms") or 2000))
+        leaves = [n for n in self._leaf_names(group) if not is_builtin(n)]
+        cur_ip = self._proxy_ip_of(current_leaf)
+        same = sorted(
+            n
+            for n in leaves
+            if n != current_leaf and cur_ip and self._proxy_ip_of(n) == cur_ip
+        )
+        probed = []
+        ok_count = 0
+        max_same = max(1, min(20, int(cfg.get("same_ip_max_probe") or 12)))
+        for node in same[:max_same]:
+            delay = self._egress_probe_single(group, node, url, timeout_ms)
+            if delay is not None:
+                probed.append((node, delay))
+                if delay > 0:
+                    ok_count += 1
+        if ok_count == 0 and cur_ip:
+            reps = [
+                n
+                for n in self._egress_rep_nodes(group)
+                if self._proxy_ip_of(n) != cur_ip
+            ]
+            other_n = max(0, min(20, int(cfg.get("other_ip_candidates") or 3)))
+            for node in sorted(reps)[:other_n]:
+                delay = self._egress_probe_single(group, node, url, timeout_ms)
+                if delay is not None:
+                    probed.append((node, delay))
+        return probed
+
+    def egress_rep_probe(self):
+        cfg = self._egress_cfg()
+        if not cfg.get("enabled", True):
+            return {"ok": False, "note": "出口 IP 单元模式未开启"}
+        now = int(time.time())
+        interval = max(60, int(cfg.get("rep_probe_interval_sec") or 600))
+        timeout_ms = max(1000, int(cfg.get("rep_timeout_ms") or 3000))
+        url = self.cfg.data["sampling"]["test_url"]
+        pause_pct = float(cfg.get("cf_pause_pct") or 60)
+        tested = []
+        skipped = []
+        for group, info in self._egress_groups().items():
+            if group not in self.groups():
+                continue
+            rep_group = info.get("rep_group")
+            if not rep_group or rep_group not in (self.proxies or {}):
+                continue
+            if now - int(self.last_egress_rep_probe.get(group, 0)) < interval:
+                continue
+            provider = str(info.get("provider") or "")
+            if provider and pause_pct > 0:
+                summary = self.cf_scope_summary("provider", provider)
+                if (
+                    summary
+                    and summary.get("fresh")
+                    and float(summary.get("used_pct") or 0) >= pause_pct
+                ):
+                    skipped.append(group)
+                    continue
+            try:
+                result = self.client.group_delay(rep_group, url, timeout_ms)
+            except Exception as exc:
+                self.egress_note = "出口代表探测失败：%s %s" % (group, exc)
+                continue
+            inserted, rows = self._store_probe_result(
+                rep_group, result, url, "egress_probe"
+            )
+            for node in (result or {}).keys():
+                self.egress_probed.setdefault(group, {})[node] = now
+            self.last_egress_rep_probe[group] = now
+            tested.append(
+                {
+                    "group": group,
+                    "rep_group": rep_group,
+                    "nodes": len((result or {})),
+                    "new_samples": inserted,
+                }
+            )
+        if skipped:
+            self.egress_note = "CF 用量达到保护阈值，跳过代表节点轮询：" + "、".join(skipped)
+            self.last_egress_probe = now
+            self.egress_probe_stats = {
+                "ts": now,
+                "tested": tested,
+                "skipped": skipped,
+            }
+            return {
+                "ok": True,
+                "note": self.egress_note,
+                "tested": tested,
+                "skipped": skipped,
+            }
+        if tested:
+            self.egress_note = "出口代表轮询：%s" % "；".join(
+                "%s(%d)" % (x["group"], x["nodes"]) for x in tested
+            )
+        self.last_egress_probe = now
+        self.egress_probe_stats = {"ts": now, "tested": tested, "skipped": skipped}
+        return {"ok": True, "note": self.egress_note, "tested": tested, "skipped": skipped}
+
+    def _egress_node_view(self, group, node, current):
+        info = {}
+        try:
+            info = self.node_score(node, group=group) or {}
+        except Exception as exc:
+            info = {"score": None, "error": str(exc)}
+        base_score = info.get("score")
+        eff_score = base_score
+        penalty = 0.0
+        active_conns = 0
+        if base_score is not None:
+            try:
+                eff_score, penalty, active_conns = self.effective_node_score(
+                    node, group=group
+                )
+            except Exception:
+                eff_score, penalty, active_conns = base_score, 0.0, 0
+        color_eval = info.get("color") or {}
+        recent = []
+        for item in color_eval.get("colors") or []:
+            recent.append(
+                {
+                    "ts": int(item.get("ts") or 0),
+                    "delay": int(item.get("delay") or 0),
+                    "ok": bool(item.get("ok")),
+                    "color": item.get("color") or "red",
+                }
+            )
+        reasons = []
+        for source in (
+            info.get("ineligible_reasons") or [],
+            info.get("gate_reasons") or [],
+            [info.get("stale_reason")] if info.get("stale_reason") else [],
+        ):
+            for reason in source:
+                text = reason.get("text") if isinstance(reason, dict) else str(reason)
+                if text and text not in reasons:
+                    reasons.append(text)
+        ip = self._proxy_ip_of(node) or ""
+        suffix = "-" + ip if ip else ""
+        domain = node[: -len(suffix)] if suffix and node.endswith(suffix) else node
+        return {
+            "name": node,
+            "domain": domain,
+            "ip": ip,
+            "provider": self._provider_of_node(node) or "",
+            "is_current": node == current,
+            "eligible": bool(info.get("eligible")),
+            "qualified": bool(info.get("qualified")),
+            "recent_pass": bool(info.get("recent_pass", False)),
+            "stale": bool(info.get("stale", True)),
+            "age_sec": info.get("age_sec"),
+            "score": eff_score,
+            "base_score": base_score,
+            "load_penalty": round(float(penalty or 0), 1),
+            "load_connections": int(active_conns or 0),
+            "median_ms": info.get("median_ms"),
+            "success_pct": info.get("success_pct"),
+            "recent_ok": int(info.get("recent_ok") or 0),
+            "recent_total": int(info.get("recent_total") or 0),
+            "latest_color": info.get("latest_color"),
+            "color_string": info.get("color_string") or "",
+            "colors": recent,
+            "reasons": reasons,
+            "score_plan": info.get("score_plan") or "",
+        }
+
+    def _sort_egress_nodes(self, nodes):
+        return sorted(
+            nodes,
+            key=lambda n: (
+                0 if n.get("is_current") else 1,
+                0 if n.get("eligible") else 1,
+                -float(n["score"]) if n.get("score") is not None else 1e9,
+                float(n["median_ms"]) if n.get("median_ms") is not None else 1e9,
+                n.get("name") or "",
+            ),
+        )
+
+    def _pick_egress_best_node(self, nodes, require_score=True):
+        ranked = sorted(
+            nodes,
+            key=lambda n: (
+                0 if n.get("eligible") else 1,
+                -float(n["score"]) if n.get("score") is not None else 1e9,
+                float(n["median_ms"]) if n.get("median_ms") is not None else 1e9,
+                n.get("name") or "",
+            ),
+        )
+        for item in ranked:
+            if require_score and item.get("score") is None:
+                continue
+            return item
+        return None
+
+    def egress_overview(self):
+        cfg = self._egress_cfg()
+        now = int(time.time())
+        cf_data = None
+        try:
+            cf_data = self.cf_status()
+        except Exception:
+            cf_data = None
+        accounts = (cf_data or {}).get("accounts") or []
+        providers = []
+        for group, info in self._egress_groups().items():
+            group_def = self.groups().get(group)
+            if not group_def:
+                continue
+            provider = str(info.get("provider") or "")
+            current = self._current_leaf_of_group(group)
+            current_ip = self._proxy_ip_of(current) if current else None
+            leaves = []
+            seen_leaves = set()
+            for node in self._leaf_names(group):
+                if is_builtin(node) or node in seen_leaves:
+                    continue
+                seen_leaves.add(node)
+                leaves.append(node)
+            by_ip = {}
+            for node in leaves:
+                ip = self._proxy_ip_of(node)
+                if not ip:
+                    continue
+                by_ip.setdefault(ip, []).append(node)
+            ip_groups = []
+            total_qualified = 0
+            total_eligible = 0
+            for ip, names in by_ip.items():
+                views = [
+                    self._egress_node_view(group, node, current) for node in names
+                ]
+                views = self._sort_egress_nodes(views)
+                best = self._pick_egress_best_node(views, require_score=True)
+                qualified = sum(1 for v in views if v.get("qualified"))
+                eligible = sum(1 for v in views if v.get("eligible"))
+                total_qualified += qualified
+                total_eligible += eligible
+                ip_groups.append(
+                    {
+                        "ip": ip,
+                        "is_current": ip == current_ip,
+                        "node_count": len(views),
+                        "qualified_count": qualified,
+                        "eligible_count": eligible,
+                        "best_score": best.get("score") if best else None,
+                        "best_node": best.get("name") if best else None,
+                        "nodes": views,
+                    }
+                )
+            ip_groups.sort(
+                key=lambda g: (
+                    0 if g["is_current"] else 1,
+                    -(float(g["best_score"]) if g["best_score"] is not None else -1),
+                    -int(g["qualified_count"]),
+                    tuple(int(p) for p in g["ip"].split(".")),
+                )
+            )
+            cf_account = None
+            for account in accounts:
+                acc_providers = [str(p) for p in (account.get("providers") or [])]
+                if provider and (
+                    provider in acc_providers or provider == str(account.get("name"))
+                ):
+                    cf_account = account
+                    break
+            cf_summary = None
+            if cf_account is None and provider:
+                try:
+                    cf_summary = self.cf_scope_summary("provider", provider)
+                except Exception:
+                    cf_summary = None
+            providers.append(
+                {
+                    "group": group,
+                    "provider": provider,
+                    "rep_group": info.get("rep_group") or "",
+                    "probe_group": info.get("probe_group") or "",
+                    "current_node": current or "",
+                    "current_ip": current_ip or "",
+                    "node_count": len(leaves),
+                    "ip_group_count": len(ip_groups),
+                    "qualified_count": total_qualified,
+                    "eligible_count": total_eligible,
+                    "cf": cf_account,
+                    "cf_summary": cf_summary,
+                    "groups": ip_groups,
+                }
+            )
+        return {
+            "ok": True,
+            "ts": now,
+            "enabled": bool(cfg.get("enabled", True)),
+            "same_ip_min_score": float(cfg.get("same_ip_min_score") or 60),
+            "freeze_hours": int((self.cfg.data.get("freeze") or {}).get("hours") or 6),
+            "providers": providers,
+        }
+
+    def egress_switch(self, group, node=None, ip=None):
+        if group not in self._egress_groups():
+            raise ValueError("不是出口 IP 单元策略组")
+        group_def = self.groups().get(group)
+        if not group_def or group_def.get("type") != "Selector":
+            raise ValueError("策略组不是 Selector，无法手动切换")
+        direct = list(group_def.get("all") or [])
+        leaves = [
+            n for n in self._leaf_names(group) if not is_builtin(n) and n in direct
+        ]
+        current = group_def.get("now")
+        current_leaf = self._current_leaf_of_group(group) or current
+        target = (node or "").strip()
+        via = "node"
+        if target:
+            if target not in leaves:
+                raise ValueError("目标节点不在该出口组中")
+        elif ip:
+            via = "ip"
+            ip = str(ip).strip()
+            same = [n for n in leaves if self._proxy_ip_of(n) == ip]
+            if not same:
+                raise ValueError("该 IP 分组不存在于当前出口组")
+            views = [self._egress_node_view(group, n, current_leaf) for n in same]
+            best = self._pick_egress_best_node(views)
+            if not best:
+                raise ValueError("该 IP 分组暂无可用节点")
+            target = best["name"]
+        else:
+            raise ValueError("需要指定 node 或 ip")
+        state = self.db.get_group_state(group)
+        if target == current:
+            return {
+                "ok": True,
+                "status": "same",
+                "target": target,
+                "group": group,
+                "frozen_until": state.get("frozen_until"),
+            }
+        try:
+            self.client.select(group, target)
+        except Exception as exc:
+            raise RuntimeError("切换失败：%s" % exc)
+        now_ts = int(time.time())
+        state["last_manual_switch_at"] = now_ts
+        freeze = self.cfg.data.get("freeze") or {}
+        profile = self.group_profile(group)
+        freeze_enabled = bool(
+            freeze.get("enabled", True) and profile.get("freeze_enabled", True)
+        )
+        if freeze_enabled:
+            state["frozen_until"] = now_ts + int(freeze.get("hours") or 6) * 3600
+        self.db.save_group_state(state)
+        self.agent_targets[group] = target
+        self.now_map[group] = target
+        if group in self.proxies:
+            self.proxies[group]["now"] = target
+        self.group_cache = {}
+        self.qualified_cache = {}
+        self.set_cache = {}
+        self.group_summary_cache = None
+        detail = {
+            "via": "egress_panel_" + via,
+            "from_ip": self._proxy_ip_of(current_leaf) if current_leaf else None,
+            "to_ip": self._proxy_ip_of(target),
+            "freeze_enabled": freeze_enabled,
+        }
+        self.db.add_decision(
+            "manual", group, current_leaf or "", target, "manual_egress_switch", detail
+        )
+        if freeze_enabled:
+            self.notifier.send(
+                "freeze",
+                "手动切换：%s → %s，已冻结 %s 小时"
+                % (group, target, freeze.get("hours") or 6),
+            )
+        else:
+            self.notifier.send(
+                "switch", "手动切换：%s → %s" % (group, target)
+            )
+        return {
+            "ok": True,
+            "status": "switched",
+            "target": target,
+            "group": group,
+            "via": via,
+            "freeze_enabled": freeze_enabled,
+            "frozen_until": state.get("frozen_until"),
+        }
 
     def hot_probe(self):
         cfg = (self.cfg.data.get("sampling") or {}).get("hot_probe") or {}
@@ -882,17 +1404,23 @@ class Engine:
                 parent = self._direct_parent_group(leaf) or gname
                 if parent in verified_groups:
                     continue
+                if self._is_egress_group(parent):
+                    self._egress_probe_failover(parent, leaf, url)
+                    verified_groups.append(parent)
+                    continue
+                leaf_count = len(
+                    [n for n in self._leaf_names(parent) if not is_builtin(n)]
+                )
+                large_limit = int(self._egress_cfg().get("large_group_threshold") or 150)
+                if leaf_count > large_limit:
+                    continue
                 verified_groups.append(parent)
                 try:
-                    self.client.group_delay(parent, url, timeout_ms)
+                    result = self.client.group_delay(parent, url, timeout_ms)
+                    self._store_probe_result(parent, result, url, "active_probe")
                 except Exception:
                     pass
-            if verified_groups:
-                try:
-                    self._collect_store_samples()
-                except Exception:
-                    pass
-        self._invalidate_score_caches()
+        self._invalidate_score_caches([leaf for leaf, _g, _d, _a in results])
         self.last_hot_probe = now
         failed_nodes = [leaf for leaf, _g in failed]
         self.hot_probe_note = (
@@ -945,7 +1473,9 @@ class Engine:
         url = cfg.get("test_url") or self.cfg.data["sampling"]["test_url"]
         timeout_ms = int(cfg.get("timeout_ms") or 5000)
         groups = self.groups()
+        large_limit = int(self._egress_cfg().get("large_group_threshold") or 150)
         candidates = []
+        skipped_large = []
         for gname, group in groups.items():
             if gname == "GLOBAL" or not self.group_enabled(gname):
                 continue
@@ -954,6 +1484,9 @@ class Engine:
                 n for n in direct if n not in groups and not is_builtin(n)
             ]
             if not leaves:
+                continue
+            if self._is_egress_group(gname) or len(leaves) > large_limit:
+                skipped_large.append("%s(%d)" % (gname, len(leaves)))
                 continue
             stale = []
             for node in leaves:
@@ -969,6 +1502,8 @@ class Engine:
             self.active_probe_note = "已启用组的节点数据都很新（阈值 %s 分钟）" % cfg.get(
                 "stale_minutes"
             )
+            if skipped_large:
+                self.active_probe_note += "；大组跳过整组补测：" + "、".join(skipped_large[:4])
             return {"ok": True, "note": self.active_probe_note, "count": 0}
         candidates.sort(reverse=True)
         chosen = []
@@ -980,9 +1515,14 @@ class Engine:
             total += size
         tested = []
         errors = []
+        collected = 0
         for gname, size, stale_count in chosen:
             try:
                 result = self.client.group_delay(gname, url, timeout_ms)
+                inserted, _rows = self._store_probe_result(
+                    gname, result, url, "active_probe"
+                )
+                collected += inserted
                 tested.append(
                     {
                         "group": gname,
@@ -993,43 +1533,14 @@ class Engine:
                 )
             except Exception as exc:
                 errors.append("%s: %s" % (gname, exc))
-        collected = 0
-        try:
-            providers = self.client.get_providers()
-            rows = collect_samples(
-                self.proxies,
-                providers,
-                self.cfg.data["sampling"]["test_url"],
-            )
-            filled = []
-            for node, fp, provider, test_url, ts, delay, ok, source in rows:
-                filled.append(
-                    (
-                        node,
-                        fp or self.fp_map.get(node, ""),
-                        provider,
-                        test_url,
-                        ts,
-                        delay,
-                        ok,
-                        source,
-                    )
-                )
-            collected = self.db.insert_samples(filled)
-            self.providers = providers
-            try:
-                self.node_stats.reconcile()
-                self.node_stats.record_samples(filled)
-            except Exception:
-                pass
-        except Exception as exc:
-            errors.append("collect: %s" % exc)
         self.last_active_probe = now
         self.active_probe_note = "组测速 %d 组 / %d 个节点（%s）" % (
             len(tested),
             total,
             "闲时" if idle else "常规",
         )
+        if skipped_large:
+            self.active_probe_note += "；大组跳过：" + "、".join(skipped_large[:3])
         if errors:
             self.active_probe_note += "；" + "；".join(errors[:2])
         self.db.add_decision(
@@ -1062,7 +1573,6 @@ class Engine:
         started = time.time()
         ok_tick = True
         with self.lock:
-            self.score_cache = {}
             self.group_cache = {}
             self.qualified_cache = {}
             self.set_cache = {}
@@ -1088,6 +1598,10 @@ class Engine:
                     self.hot_probe()
                 except Exception as exc:
                     self.last_error = "hot_probe: %s" % exc
+                try:
+                    self.egress_rep_probe()
+                except Exception as exc:
+                    self.last_error = "egress_rep_probe: %s" % exc
                 self.evaluate_all()
                 if self.cfg.data.get("rule_engine", "v2") == "v2":
                     hit = self.evaluate_rules_v2()
@@ -1128,54 +1642,81 @@ class Engine:
 
     # ---- data refresh ---------------------------------------------------
     def refresh(self):
+        now = int(time.time())
         proxies = self.client.get_proxies()
-        providers = self.client.get_providers()
-        mcfg = self.cfg.data["mihomo"]
-        self.fp_map = build_fingerprint_map(
-            mcfg.get("config_path", ""), self.cfg.data["provider_dir"]
+        sampling = self.cfg.data["sampling"]
+        sync_interval = max(
+            60, int(sampling.get("provider_sync_interval_sec") or 1800)
         )
-        rows = collect_samples(
-            proxies, providers, self.cfg.data["sampling"]["test_url"]
+        provider_due = (
+            not self.providers
+            or not self.node_provider_map
+            or now - int(self.last_provider_sync or 0) >= sync_interval
         )
+        providers = self.providers if not provider_due else self.client.get_providers()
         filled = []
-        for node, fp, provider, url, ts, delay, ok, source in rows:
-            filled.append(
-                (
-                    node,
-                    fp or self.fp_map.get(node, ""),
-                    provider,
-                    url,
-                    ts,
-                    delay,
-                    ok,
-                    source,
-                )
+        if provider_due:
+            mcfg = self.cfg.data["mihomo"]
+            self.fp_map = build_fingerprint_map(
+                mcfg.get("config_path", ""), self.cfg.data["provider_dir"]
             )
-        self.db.insert_samples(filled)
+            rows = collect_samples(
+                proxies, providers, self.cfg.data["sampling"]["test_url"]
+            )
+            egress_providers = {
+                str(info.get("provider"))
+                for info in self._egress_groups().values()
+                if info.get("provider")
+            }
+            for node, fp, provider, url, ts, delay, ok, source in rows:
+                if provider in egress_providers:
+                    continue
+                filled.append(
+                    (
+                        node,
+                        fp or self.fp_map.get(node, ""),
+                        provider,
+                        url,
+                        ts,
+                        delay,
+                        ok,
+                        source,
+                    )
+                )
+            if filled:
+                self.db.insert_samples(filled)
+                self._invalidate_score_caches()
         with self.lock:
             if self.proxies:
                 self.detect_manual(proxies)
             self.proxies = proxies
-            self.providers = providers
-            self.node_provider_map = self._node_provider_map()
+            if provider_due:
+                self.providers = providers
+                self.node_provider_map = self._node_provider_map()
+                self.last_provider_sync = now
             self.mihomo_ok = True
             try:
                 self.version = str(self.client.version().get("version", ""))
             except Exception:
                 pass
-        self.update_providers(providers)
+        if provider_due:
+            self.update_providers(providers)
+            try:
+                self.node_stats.reconcile()
+                if filled:
+                    self.node_stats.record_samples(filled)
+            except Exception:
+                pass
         self.cleanup_pools()
-        try:
-            self.node_stats.reconcile()
-            self.node_stats.record_samples(filled)
-        except Exception:
-            pass
 
     def detect_manual(self, proxies):
         now_ts = int(time.time())
         freeze = self.cfg.data["freeze"]
         for name, group in proxies.items():
             if not group.get("all"):
+                continue
+            if name.startswith("__"):
+                self.now_map[name] = group.get("now")
                 continue
             # url-test/fallback groups change `now` on their own; only a
             # selector's change can be a human action.
@@ -1773,10 +2314,18 @@ class Engine:
 
     def node_score(self, node, group=None):
         key = (group, node) if group else node
+        try:
+            ttl = max(0, int(self.cfg.data["scoring"].get("cache_ttl_sec", 300)))
+        except (TypeError, ValueError):
+            ttl = 300
+        now = time.time()
         if key in self.score_cache:
-            return self.score_cache[key]
+            cached_ts = self.score_cache_ts.get(key, 0)
+            if ttl <= 0 or now - cached_ts <= ttl:
+                return self.score_cache[key]
         result = self.compute_node_score(node, group=group)
         self.score_cache[key] = result
+        self.score_cache_ts[key] = now
         return result
 
     def eligible(self, node):
@@ -1899,6 +2448,36 @@ class Engine:
             "only_fallback": bool(node.get("only_fallback")),
         }
 
+    def _egress_filter_members(self, group, members):
+        if not self._is_egress_group(group):
+            return list(members)
+        active = self._egress_active_nodes(group)
+        groups = self.groups()
+        return [
+            m
+            for m in members
+            if m in groups or is_builtin(m) or m in active
+        ]
+
+    def _egress_prefer_candidates(self, group, items, current_node, score_index=1):
+        """同出口 IP 优先：列表元素为元组/列表，score_index 指定分数字段位置。"""
+        if not self._is_egress_group(group) or not items:
+            return items
+        ip = self._proxy_ip_of(current_node)
+        if not ip:
+            return items
+        threshold = float(self._egress_cfg().get("same_ip_min_score") or 60)
+        same = []
+        for item in items:
+            node = item[0]
+            try:
+                score = float(item[score_index])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if self._proxy_ip_of(node) == ip and score >= threshold:
+                same.append(item)
+        return same if same else items
+
     def resolve(self, name, depth=0):
         if depth > 4:
             return None
@@ -1930,7 +2509,7 @@ class Engine:
             return out
 
         candidates = []
-        for member in self.candidates(name):
+        for member in self._egress_filter_members(name, self.candidates(name)):
             cand = self._candidate_score(member, depth, group=name)
             if not cand:
                 continue
@@ -1972,7 +2551,7 @@ class Engine:
             return out
         groups = self.groups()
         leaves = set()
-        for member in self.candidates(name):
+        for member in self._egress_filter_members(name, self.candidates(name)):
             if is_builtin(member):
                 continue
             if member in groups:
@@ -1986,7 +2565,7 @@ class Engine:
 
     def all_dead(self, name):
         groups = self.groups()
-        for member in self.candidates(name):
+        for member in self._egress_filter_members(name, self.candidates(name)):
             if is_builtin(member):
                 continue
             if member in groups:
@@ -2609,7 +3188,7 @@ class Engine:
             return {}
         out = {}
         groups = self.groups()
-        for member in self.candidates(name):
+        for member in self._egress_filter_members(name, self.candidates(name)):
             if is_builtin(member):
                 continue
             if member in groups:
@@ -2831,8 +3410,18 @@ class Engine:
         groups = self.groups()
         rows = []
         stats_rows = []
+        egress_all = set()
+        egress_keep = set()
+        for gname in self._egress_groups().keys():
+            if gname in groups:
+                egress_all.update(
+                    n for n in self._leaf_names(gname) if not is_builtin(n)
+                )
+                egress_keep.update(self._egress_active_nodes(gname))
         for node in self.all_node_map():
             if node in groups or is_builtin(node):
+                continue
+            if node in egress_all and node not in egress_keep:
                 continue
             info = self.node_score(node)
             if info["score"] is None:
@@ -3591,9 +4180,12 @@ class Engine:
         ):
             return self.current_health_metric(scope_type, scope_name, metric)
         nodes = self.scope_nodes(scope_type, scope_name)
-        infos = [self.node_score(node) for node in nodes]
+        score_nodes = nodes
+        if scope_type == "group" and self._is_egress_group(scope_name):
+            score_nodes = sorted(self._egress_active_nodes(scope_name))
+        infos = [self.node_score(node) for node in score_nodes]
         eff_scores = []
-        for node, info in zip(nodes, infos):
+        for node, info in zip(score_nodes, infos):
             if info.get("score") is None:
                 eff_scores.append(None)
                 continue
@@ -3672,6 +4264,8 @@ class Engine:
             other_type = (other.get("type") or scope_type) or "group"
             other_name = other.get("name") or ""
             other_nodes = self.scope_nodes(other_type, other_name)
+            if other_type == "group" and self._is_egress_group(other_name):
+                other_nodes = sorted(self._egress_active_nodes(other_name))
             other_infos = [self.node_score(node) for node in other_nodes]
             other_scores = []
             other_eligible = []
@@ -3698,7 +4292,7 @@ class Engine:
             return round(float(left) - float(right), 1)
         if metric in ("avg_latency_ms", "best_latency_ms"):
             medians = []
-            for node in nodes:
+            for node in score_nodes:
                 rows = self._metric_rows(node, window_minutes)
                 delays = sorted(
                     r["delay"] for r in rows if r["ok"] and r["delay"]
@@ -3712,7 +4306,7 @@ class Engine:
             return round(sum(medians) / len(medians))
         if metric in ("group_fail_rate", "fail_rate"):
             total = fail = 0
-            for node in nodes:
+            for node in score_nodes:
                 rows = self._metric_rows(node, window_minutes)
                 total += len(rows)
                 fail += sum(1 for row in rows if not row["ok"])
@@ -3754,6 +4348,9 @@ class Engine:
                 n for n in self.candidates(scope_name) if not is_builtin(n)
             ]
             direct_leaves = [n for n in direct if n not in groups]
+            if self._is_egress_group(scope_name):
+                active = self._egress_active_nodes(scope_name)
+                direct_leaves = [n for n in direct_leaves if n in active]
             child_groups = [n for n in direct if n in groups]
             usable_leaves = [
                 n
@@ -3902,7 +4499,7 @@ class Engine:
     def _action_pool_entries(self, group):
         groups = self.groups()
         entries = []
-        for member in self.candidates(group):
+        for member in self._egress_filter_members(group, self.candidates(group)):
             if is_builtin(member):
                 continue
             if member in groups:
@@ -3981,8 +4578,23 @@ class Engine:
             ranked = sorted(
                 in_set, key=lambda n: self._node_rank_key(n, leaf_map[n][1])
             )
-            best_leaf = ranked[0]
             current = (self.proxies.get(group) or {}).get("now")
+            egress_ip = self._proxy_ip_of(current)
+            same_preferred = False
+            if self._is_egress_group(group) and egress_ip:
+                threshold = float(self._egress_cfg().get("same_ip_min_score") or 60)
+                same = [
+                    leaf
+                    for leaf in ranked
+                    if self._proxy_ip_of(leaf) == egress_ip
+                    and float(leaf_map[leaf][1]) >= threshold
+                ]
+                if same:
+                    ranked = same
+                    same_preferred = True
+                    out["egress_ip"] = egress_ip
+                    out["same_egress_preferred"] = True
+            best_leaf = ranked[0]
             margin = self._rule_margin()
             if (
                 margin > 0
@@ -4005,6 +4617,9 @@ class Engine:
             out["target"] = leaf_map[best_leaf][0]
             out["leaf"] = best_leaf
             out["score"] = leaf_map[best_leaf][1]
+            if egress_ip:
+                out["egress_ip"] = egress_ip
+                out["same_egress_preferred"] = same_preferred
             return out
         groups = self.groups()
         if text == "best_child":
@@ -4031,7 +4646,9 @@ class Engine:
             return out
         if text == "best_leaf":
             direct_leaves = [
-                n for n in self._direct_members(group) if n not in groups
+                n
+                for n in self._egress_filter_members(group, self._direct_members(group))
+                if n not in groups
             ]
             if not direct_leaves:
                 out["note"] = (
@@ -4039,6 +4656,7 @@ class Engine:
                     % group
                 )
                 return out
+            current = (self.proxies.get(group) or {}).get("now")
             eligible_items = []
             for node in direct_leaves:
                 info = self.node_score(node)
@@ -4048,6 +4666,19 @@ class Engine:
             eligible_items.sort(
                 key=lambda item: self._node_rank_key(item[0], item[1])
             )
+            egress_ip = self._proxy_ip_of(current)
+            same_preferred = False
+            if self._is_egress_group(group) and egress_ip and eligible_items:
+                threshold = float(self._egress_cfg().get("same_ip_min_score") or 60)
+                same_items = [
+                    item
+                    for item in eligible_items
+                    if self._proxy_ip_of(item[0]) == egress_ip
+                    and float(item[1]) >= threshold
+                ]
+                if same_items:
+                    eligible_items = same_items
+                    same_preferred = True
             best = None
             best_score = -1
             best_penalty = 0
@@ -4055,7 +4686,6 @@ class Engine:
             if eligible_items:
                 best, best_score, best_penalty, best_active = eligible_items[0]
             margin = self._rule_margin()
-            current = (self.proxies.get(group) or {}).get("now")
             if margin > 0 and best and current in direct_leaves and current != best:
                 cinfo = self.node_score(current)
                 cscore, cpen, cact = self.effective_node_score(current)
@@ -4072,6 +4702,9 @@ class Engine:
             out["load_penalty"] = best_penalty
             out["load_connections"] = best_active
             out["score"] = best_score
+            if egress_ip:
+                out["egress_ip"] = egress_ip
+                out["same_egress_preferred"] = same_preferred
             if not best:
                 out["note"] = (
                     "%s 的直接叶子节点最近都没有通过健康门槛或没有评分" % group
@@ -4234,6 +4867,8 @@ class Engine:
                             "load_penalty",
                             "load_connections",
                             "leaf",
+                            "egress_ip",
+                            "same_egress_preferred",
                         ):
                             if detail.get(key) is not None:
                                 switch_detail[key] = detail.get(key)
@@ -4525,11 +5160,16 @@ class Engine:
         groups = self.groups()
         out = []
         for name, group in groups.items():
+            if name == "GLOBAL" or name.startswith("__"):
+                continue
             resolved = self.resolve(name)
             state = self.db.get_group_state(name)
             members = sorted(set(self._leaf_names(name)))
+            score_members = members
+            if self._is_egress_group(name):
+                score_members = sorted(self._egress_active_nodes(name))
             scores = []
-            for node in members:
+            for node in score_members:
                 score = self.node_score(node)["score"]
                 if score is not None:
                     scores.append(score)
@@ -5029,6 +5669,13 @@ class Engine:
                 "last_ts": self.last_hot_probe,
                 "note": self.hot_probe_note,
                 "stats": self.hot_probe_stats,
+            },
+            "egress": {
+                "enabled": bool(cfg.get("egress", {}).get("enabled", True)),
+                "groups": sorted(self._egress_groups().keys()),
+                "last_ts": self.last_egress_probe,
+                "note": self.egress_note,
+                "stats": self.egress_probe_stats,
             },
             "dry_run": {
                 "active": bool(
@@ -5754,10 +6401,17 @@ class Engine:
                 "note": self.hot_probe_note,
                 "stats": self.hot_probe_stats,
             },
+            "egress": {
+                "enabled": bool(cfg.get("egress", {}).get("enabled", True)),
+                "groups": sorted(self._egress_groups().keys()),
+                "last_ts": self.last_egress_probe,
+                "note": self.egress_note,
+                "stats": self.egress_probe_stats,
+            },
             "counts": {
                 "groups": len(self.groups()),
                 "providers": len(self.providers),
-                "nodes": len(self.node_summary()),
+                "nodes": len(self.all_node_map()) if self.proxies else 0,
                 "rules": len(cfg.get("rules") or []),
             },
             "telegram": {

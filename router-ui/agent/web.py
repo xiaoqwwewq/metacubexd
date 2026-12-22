@@ -189,6 +189,38 @@ def make_handler(engine, static_dir):
                         return "%s必须是数字" % label
                     if val < low or val > high:
                         return "%s必须在 %s–%s 之间" % (label, low, high)
+            provider_sync = (patch.get("sampling") or {}).get(
+                "provider_sync_interval_sec"
+            )
+            if provider_sync is not None:
+                try:
+                    val = float(provider_sync)
+                except (TypeError, ValueError):
+                    return "提供商同步间隔（秒）必须是数字"
+                if val < 60 or val > 86400:
+                    return "提供商同步间隔（秒）必须在 60–86400 之间"
+            egress = patch.get("egress")
+            if isinstance(egress, dict):
+                for key, label, low, high in (
+                    ("rep_probe_interval_sec", "出口代表节点轮询间隔（秒）", 60, 86400),
+                    ("rep_timeout_ms", "出口代表节点超时（毫秒）", 1000, 15000),
+                    ("same_ip_min_score", "同出口 IP 最低分", 0, 100),
+                    ("same_ip_timeout_ms", "同 IP 候选探测超时（毫秒）", 1000, 15000),
+                    ("other_ip_candidates", "跨 IP 候选数", 0, 20),
+                    ("cf_pause_pct", "CF 用量暂停代表轮询阈值（%）", 0, 100),
+                    ("same_ip_recent_sec", "同 IP 候选活跃保留（秒）", 60, 7200),
+                    ("large_group_threshold", "大组节点数阈值", 20, 2000),
+                ):
+                    if key not in egress:
+                        continue
+                    try:
+                        val = float(egress[key])
+                    except (TypeError, ValueError):
+                        return "%s必须是数字" % label
+                    if val < low or val > high:
+                        return "%s必须在 %s–%s 之间" % (label, low, high)
+                if "groups" in egress and not isinstance(egress.get("groups"), dict):
+                    return "出口 IP 分组配置必须是对象"
             anti = patch.get("anti_flap")
             if isinstance(anti, dict):
                 anti_checks = [
@@ -299,6 +331,7 @@ def make_handler(engine, static_dir):
                 ("min_samples", "最小样本数", 1, 100),
                 ("window_minutes", "统计窗口（分钟）", 1, 1440),
                 ("recent_n", "最近 N 次评分", 1, 100),
+                ("cache_ttl_sec", "评分缓存 TTL（秒）", 0, 3600),
             ):
                 val = _num(mscoring, key)
                 if val == "bad":
@@ -585,6 +618,9 @@ def make_handler(engine, static_dir):
                     return self._json(
                         engine.db.selections_since(since, group_name, limit)
                     )
+                if path == "/api/egress/groups":
+                    with engine.lock:
+                        return self._json(engine.egress_overview())
                 if path == "/api/rules":
                     with engine.lock:
                         return self._json(
@@ -592,7 +628,11 @@ def make_handler(engine, static_dir):
                                 "rules": engine.cfg.data.get("rules") or [],
                                 "metrics": METRICS,
                                 "operators": OPERATORS,
-                                "groups": sorted(engine.groups().keys()),
+                                "groups": sorted(
+                                    name
+                                    for name in engine.groups().keys()
+                                    if not name.startswith("__")
+                                ),
                                 "group_enabled": {
                                     name: engine.group_enabled(name)
                                     for name in sorted(engine.groups().keys())
@@ -994,6 +1034,22 @@ def make_handler(engine, static_dir):
                         % (name, freeze.get("hours", 6)),
                     )
                     return self._json({"ok": True, "frozen_until": state["frozen_until"]})
+                if path == "/api/egress/switch":
+                    group_name = str(body.get("group") or "").strip()
+                    if not group_name:
+                        return self._json({"error": "group required"}, 400)
+                    try:
+                        with engine.lock:
+                            result = engine.egress_switch(
+                                group_name,
+                                node=body.get("node"),
+                                ip=body.get("ip"),
+                            )
+                    except ValueError as exc:
+                        return self._json({"error": str(exc)}, 400)
+                    except RuntimeError as exc:
+                        return self._json({"error": str(exc)}, 502)
+                    return self._json(result)
                 if path == "/api/rules":
                     rules = body.get("rules")
                     if not isinstance(rules, list):

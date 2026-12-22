@@ -898,6 +898,211 @@ class HotProbeAndEmergencyTest(unittest.TestCase):
         engine.db.close()
 
 
+class EgressAffinityTest(unittest.TestCase):
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        cfg = Config(cfg_path)
+        cfg.save(
+            {
+                "data_dir": tmp,
+                "manage_all_groups": True,
+                "mode": "switch",
+                "dry_run": {"hours": 0, "until": 1},
+                "egress": {
+                    "enabled": True,
+                    "groups": {
+                        "G": {
+                            "provider": "prov",
+                            "rep_group": "R",
+                            "probe_group": "P",
+                        }
+                    },
+                    "same_ip_min_score": 60,
+                    "rep_probe_interval_sec": 60,
+                    "same_ip_timeout_ms": 2000,
+                    "other_ip_candidates": 2,
+                },
+                "anti_flap": {"rule_margin": 3},
+            }
+        )
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "G": {
+                "name": "G",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "B-1.1.1.1", "C-2.2.2.2"],
+                "now": "A-1.1.1.1",
+            },
+            "R": {
+                "name": "R",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2"],
+                "now": "A-1.1.1.1",
+            },
+            "P": {
+                "name": "P",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "B-1.1.1.1", "C-2.2.2.2"],
+                "now": "A-1.1.1.1",
+            },
+            "A-1.1.1.1": {"name": "A-1.1.1.1", "type": "Vless"},
+            "B-1.1.1.1": {"name": "B-1.1.1.1", "type": "Vless"},
+            "C-2.2.2.2": {"name": "C-2.2.2.2", "type": "Vless"},
+        }
+        engine.node_provider_map = {"A-1.1.1.1": "prov", "B-1.1.1.1": "prov"}
+        engine.fp_map = {}
+
+        class FakeClient:
+            def __init__(self):
+                self.selects = []
+                self.delays = []
+                self.group_delays = []
+
+            def select(self, group, target):
+                self.selects.append((group, target))
+
+            def delay(self, group, url, timeout_ms=5000):
+                self.delays.append((group, timeout_ms))
+                return 120
+
+            def group_delay(self, group, url, timeout_ms=5000):
+                self.group_delays.append((group, timeout_ms))
+                return {"A-1.1.1.1": 100, "C-2.2.2.2": 0}
+
+        engine.client = FakeClient()
+        return engine
+
+    def test_same_egress_preferred_then_fallback(self):
+        engine = self._engine()
+        scores = {"A-1.1.1.1": 70.0, "B-1.1.1.1": 80.0, "C-2.2.2.2": 99.0}
+        engine.node_score = lambda node, group=None: {
+            "eligible": True,
+            "median_ms": 100,
+            "last_ts": 1,
+            "score": scores[node],
+            "qualified": True,
+        }
+        engine.effective_node_score = (
+            lambda node, group=None: (scores[node], 0.0, 0)
+        )
+        engine.egress_probed["G"] = {"B-1.1.1.1": int(time.time())}
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "B-1.1.1.1")
+        self.assertTrue(detail.get("same_egress_preferred"))
+        self.assertEqual(detail.get("egress_ip"), "1.1.1.1")
+
+        scores["A-1.1.1.1"] = 40.0
+        scores["B-1.1.1.1"] = 50.0
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "C-2.2.2.2")
+        self.assertFalse(detail.get("same_egress_preferred"))
+        engine.db.close()
+
+    def test_egress_single_probe_and_rep_probe(self):
+        engine = self._engine()
+        url = engine.cfg.data["sampling"]["test_url"]
+        delay = engine._egress_probe_single("G", "B-1.1.1.1", url, 2000)
+        self.assertEqual(delay, 120)
+        self.assertEqual(engine.client.selects[-1], ("P", "B-1.1.1.1"))
+        self.assertEqual(engine.client.delays[-1], ("P", 2000))
+        latest = engine.db.latest_samples("B-1.1.1.1", url, 1)[-1]
+        self.assertEqual(latest["source"], "egress_probe")
+        self.assertIn("B-1.1.1.1", engine.egress_probed.get("G", {}))
+
+        res = engine.egress_rep_probe()
+        self.assertTrue(res["tested"])
+        self.assertEqual(engine.client.group_delays[-1][0], "R")
+        latest_a = engine.db.latest_samples("A-1.1.1.1", url, 1)[-1]
+        self.assertEqual(latest_a["source"], "egress_probe")
+        self.assertEqual(engine.now_map["P"], "B-1.1.1.1")
+        self.assertEqual(engine.agent_targets["P"], "B-1.1.1.1")
+        engine.db.close()
+
+    def test_internal_probe_group_not_frozen_by_manual_detection(self):
+        engine = self._engine()
+        engine.now_map["P"] = "A-1.1.1.1"
+        engine.agent_targets["P"] = "B-1.1.1.1"
+        engine.detect_manual(engine.proxies)
+        state = engine.db.get_group_state("P")
+        self.assertIsNone(state.get("frozen_until"))
+        self.assertIsNone(state.get("last_manual_switch_at"))
+        engine.db.close()
+
+    def test_egress_overview_groups_and_sorting(self):
+        engine = self._engine()
+        scores = {"A-1.1.1.1": 70.0, "B-1.1.1.1": 85.0, "C-2.2.2.2": 99.0}
+        engine.node_score = lambda node, group=None: {
+            "eligible": node != "C-2.2.2.2",
+            "qualified": node != "C-2.2.2.2",
+            "recent_pass": node != "C-2.2.2.2",
+            "stale": node == "C-2.2.2.2",
+            "score": scores[node],
+            "median_ms": 100,
+            "success_pct": 100.0,
+            "recent_ok": 4,
+            "recent_total": 4,
+            "latest_color": "green",
+            "color_string": "G G G G",
+            "color": {
+                "colors": [
+                    {"ts": 1, "delay": 100, "ok": True, "color": "green"}
+                ]
+            },
+            "ineligible_reasons": [],
+            "gate_reasons": [],
+            "stale_reason": None,
+        }
+        engine.effective_node_score = lambda node, group=None: (
+            scores[node],
+            0.0,
+            0,
+        )
+        data = engine.egress_overview()
+        self.assertEqual(len(data["providers"]), 1)
+        provider = data["providers"][0]
+        self.assertEqual(provider["group"], "G")
+        self.assertEqual(provider["current_ip"], "1.1.1.1")
+        self.assertEqual(provider["ip_group_count"], 2)
+        self.assertTrue(provider["groups"][0]["is_current"])
+        self.assertEqual(provider["groups"][0]["ip"], "1.1.1.1")
+        self.assertEqual(provider["groups"][0]["best_node"], "B-1.1.1.1")
+        self.assertEqual(provider["groups"][0]["node_count"], 2)
+        names = [n["name"] for n in provider["groups"][0]["nodes"]]
+        self.assertEqual(names[0], "A-1.1.1.1")
+        self.assertIn("B-1.1.1.1", names)
+        self.assertEqual(provider["groups"][0]["nodes"][0]["colors"][0]["color"], "green")
+        engine.db.close()
+
+    def test_egress_switch_by_ip_picks_best_and_freezes(self):
+        engine = self._engine()
+        scores = {"A-1.1.1.1": 70.0, "B-1.1.1.1": 85.0, "C-2.2.2.2": 99.0}
+        engine.node_score = lambda node, group=None: {
+            "eligible": node == "B-1.1.1.1",
+            "qualified": node == "B-1.1.1.1",
+            "score": scores[node],
+            "median_ms": 100,
+            "color": {},
+        }
+        engine.effective_node_score = lambda node, group=None: (
+            scores[node],
+            0.0,
+            0,
+        )
+        res = engine.egress_switch("G", ip="1.1.1.1")
+        self.assertEqual(res["status"], "switched")
+        self.assertEqual(res["target"], "B-1.1.1.1")
+        self.assertEqual(engine.client.selects[-1], ("G", "B-1.1.1.1"))
+        state = engine.db.get_group_state("G")
+        self.assertGreater(state["frozen_until"], int(time.time()))
+        self.assertEqual(engine.now_map["G"], "B-1.1.1.1")
+        same = engine.egress_switch("G", node="B-1.1.1.1")
+        self.assertEqual(same["status"], "same")
+        with self.assertRaises(ValueError):
+            engine.egress_switch("G", ip="9.9.9.9")
+        engine.db.close()
+
+
 class ProviderManualMigrationTest(unittest.TestCase):
     def test_provider_manual_migrated_to_traffic_quotas(self):
         tmp = tempfile.mkdtemp()

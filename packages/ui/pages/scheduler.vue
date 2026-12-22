@@ -12,6 +12,7 @@ import {
 } from '@tabler/icons-vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
+import CfGroupsPanel from '~/components/scheduler/CfGroupsPanel.vue'
 import ChartBox from '~/components/scheduler/ChartBox.vue'
 import ConditionNode from '~/components/scheduler/ConditionNode.vue'
 import ConfigCenter from '~/components/scheduler/ConfigCenter.vue'
@@ -111,6 +112,13 @@ interface Status {
     note?: string
     stats?: Record<string, any>
   }
+  egress?: {
+    enabled?: boolean
+    groups?: string[]
+    last_ts?: number
+    note?: string
+    stats?: Record<string, any>
+  }
   counts?: Record<string, number>
 }
 
@@ -180,6 +188,7 @@ function applyUiPrefs() {
     'research',
     'nodestats',
     'resources',
+    'cfgroups',
     'overview',
     'charts',
     'rules2',
@@ -225,6 +234,7 @@ const activeTab = ref<
   | 'research'
   | 'nodestats'
   | 'resources'
+  | 'cfgroups'
   | 'overview'
   | 'charts'
   | 'rules2'
@@ -241,6 +251,7 @@ const tabs = [
   { key: 'research', label: '研究' },
   { key: 'nodestats', label: '节点统计' },
   { key: 'resources', label: '资源' },
+  { key: 'cfgroups', label: 'CF 同 IP 分组' },
   { key: 'overview', label: '总览' },
   { key: 'charts', label: '图表' },
   { key: 'rules2', label: '规则画布' },
@@ -774,6 +785,23 @@ function ensureForms() {
       candidate_count: 3,
     }
   }
+  if (settings.value.sampling.provider_sync_interval_sec === undefined) {
+    settings.value.sampling.provider_sync_interval_sec = 1800
+  }
+  if (!settings.value.egress) {
+    settings.value.egress = {
+      enabled: true,
+      groups: {},
+      rep_probe_interval_sec: 600,
+      rep_timeout_ms: 3000,
+      same_ip_min_score: 60,
+      same_ip_timeout_ms: 2000,
+      other_ip_candidates: 3,
+      cf_pause_pct: 60,
+      same_ip_recent_sec: 900,
+      large_group_threshold: 150,
+    }
+  }
   if (!settings.value.groups) settings.value.groups = {}
   for (const name of targetGroupNames.value) {
     if (!settings.value.groups[name]) settings.value.groups[name] = {}
@@ -1043,6 +1071,21 @@ async function saveSettings() {
         concurrency: Number(s.sampling.hot_probe?.concurrency ?? 2),
         candidate_count: Number(s.sampling.hot_probe?.candidate_count ?? 3),
       },
+      provider_sync_interval_sec: Number(
+        s.sampling.provider_sync_interval_sec ?? 1800,
+      ),
+    },
+    egress: {
+      enabled: s.egress?.enabled !== false,
+      groups: s.egress?.groups || {},
+      rep_probe_interval_sec: Number(s.egress?.rep_probe_interval_sec ?? 600),
+      rep_timeout_ms: Number(s.egress?.rep_timeout_ms ?? 3000),
+      same_ip_min_score: Number(s.egress?.same_ip_min_score ?? 60),
+      same_ip_timeout_ms: Number(s.egress?.same_ip_timeout_ms ?? 2000),
+      other_ip_candidates: Number(s.egress?.other_ip_candidates ?? 3),
+      cf_pause_pct: Number(s.egress?.cf_pause_pct ?? 60),
+      same_ip_recent_sec: Number(s.egress?.same_ip_recent_sec ?? 900),
+      large_group_threshold: Number(s.egress?.large_group_threshold ?? 150),
     },
     freeze: {
       enabled: !!s.freeze.enabled,
@@ -2167,6 +2210,11 @@ onBeforeUnmount(() => {
     <!-- Resources tab -->
     <template v-if="activeTab === 'resources'">
       <ResourcesPanel />
+    </template>
+
+    <!-- CF same egress IP groups tab -->
+    <template v-if="activeTab === 'cfgroups'">
+      <CfGroupsPanel />
     </template>
 
     <!-- Research tab -->
@@ -3477,6 +3525,116 @@ onBeforeUnmount(() => {
               <div class="mt-2 text-[11px] text-base-content/40">
                 最近一次热探测：{{ fmtTime(status?.hot_probe?.last_ts) }} ·
                 {{ status?.hot_probe?.note || '--' }}
+              </div>
+            </div>
+            <div
+              class="mt-3 rounded-xl border border-base-content/10 bg-base-100/40 p-3"
+            >
+              <div class="mb-1 flex flex-wrap items-center gap-2">
+                <span class="font-medium text-base-content/80"
+                  >出口 IP 单元 / 同出口 IP 优先</span
+                >
+                <label class="flex cursor-pointer items-center gap-1">
+                  <input
+                    v-model="settings.egress.enabled"
+                    type="checkbox"
+                    class="toggle toggle-xs"
+                  />
+                  启用
+                </label>
+              </div>
+              <p class="mb-2 text-[11px] text-base-content/50">
+                用于“节点名以 -IPv4 结尾”的大组（如 cf456/cf789）：同出口 IP
+                的节点共享同一个 proxy IP。当前节点不合格时优先在同 IP
+                候选里切最佳；同 IP 无达标节点才换出口 IP。大组不做整组 500
+                节点周期补测，改为当前节点热探测 + 每个 IP 代表节点低频轮询。
+              </p>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label class="flex flex-col gap-1">
+                  同出口 IP 最低分（分）
+                  <input
+                    v-model.number="settings.egress.same_ip_min_score"
+                    type="number"
+                    min="0"
+                    max="100"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    同 IP 候选达到此分才优先保持 IP；否则回退全局最佳（建议 60）
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  代表节点轮询间隔（秒）
+                  <input
+                    v-model.number="settings.egress.rep_probe_interval_sec"
+                    type="number"
+                    min="60"
+                    max="86400"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    每个出口 IP 选 1 个代表节点测速；600 秒约每 10 分钟一轮
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  CF 用量暂停代表轮询（%）
+                  <input
+                    v-model.number="settings.egress.cf_pause_pct"
+                    type="number"
+                    min="0"
+                    max="100"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    今日 CF
+                    已用达到此比例时暂停代表轮询，保留当前节点热探测；0=不暂停
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  同 IP 候选探测超时（毫秒）
+                  <input
+                    v-model.number="settings.egress.same_ip_timeout_ms"
+                    type="number"
+                    min="1000"
+                    max="15000"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    当前节点失败时逐个测同 IP 其他节点，建议 2000
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  跨 IP 候选数（个）
+                  <input
+                    v-model.number="settings.egress.other_ip_candidates"
+                    type="number"
+                    min="0"
+                    max="20"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    同 IP 全失败时才探测几个其他 IP 代表，避免全组扫描；建议 3
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  提供商同步间隔（秒）
+                  <input
+                    v-model.number="
+                      settings.sampling.provider_sync_interval_sec
+                    "
+                    type="number"
+                    min="60"
+                    max="86400"
+                    class="input-bordered input w-24 input-xs"
+                  />
+                  <span class="text-[11px] text-base-content/40">
+                    不再每轮拉取完整 provider 历史；建议 1800
+                  </span>
+                </label>
+              </div>
+              <div class="mt-2 text-[11px] text-base-content/40">
+                最近一次代表轮询：{{ fmtTime(status?.egress?.last_ts) }} ·
+                {{ status?.egress?.note || '--' }}
               </div>
             </div>
           </details>

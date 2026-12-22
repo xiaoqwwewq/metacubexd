@@ -21,6 +21,7 @@ DEFAULT_CONFIG = {
         "window_minutes": 45,
         "score_mode": "window",  # window | recent
         "recent_n": 4,
+        "cache_ttl_sec": 300,
         # classic: 延迟+稳定性+成功率; overlay: 基础分+颜色修正; independent: 延迟+颜色质量
         "score_plan": "overlay",
         "color": {
@@ -86,6 +87,19 @@ DEFAULT_CONFIG = {
             "concurrency": 2,
             "candidate_count": 3,
         },
+        "provider_sync_interval_sec": 1800,
+    },
+    "egress": {
+        "enabled": True,
+        "groups": {},
+        "rep_probe_interval_sec": 600,
+        "rep_timeout_ms": 3000,
+        "same_ip_min_score": 60,
+        "same_ip_timeout_ms": 2000,
+        "other_ip_candidates": 3,
+        "cf_pause_pct": 60,
+        "same_ip_recent_sec": 900,
+        "large_group_threshold": 150,
     },
     "dry_run": {"hours": 24, "until": None},
     "freeze": {"enabled": True, "hours": 6},
