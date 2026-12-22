@@ -920,6 +920,51 @@ class Engine:
         self.egress_probed.setdefault(group, {})[node] = now
         return delay
 
+    def _egress_rapid_qualify(self, group, candidates, url, timeout_ms):
+        """当前出口故障时，把少量已成功的候选补测到可评分/可过健康门槛。"""
+        if not candidates:
+            return []
+        scoring = self.cfg.data.get("scoring") or {}
+        min_samples = max(1, int(scoring.get("min_samples") or 4))
+        gate = scoring.get("health_gate") or {}
+        gate_on = bool(gate.get("enabled", False))
+        last_n = max(1, int(gate.get("last_n") or 4))
+        max_candidates = 2
+        max_extra = 4
+        picked = 0
+        extra = []
+        ordered = sorted(
+            candidates,
+            key=lambda item: (int(item[1] or 10 ** 9), item[0]),
+        )
+        for node, first_delay in ordered:
+            if picked >= max_candidates:
+                break
+            if not first_delay or int(first_delay) <= 0:
+                continue
+            picked += 1
+            for _ in range(max_extra):
+                try:
+                    info = self.compute_node_score(node, group=group) or {}
+                except Exception:
+                    info = {}
+                total = int(info.get("samples") or 0)
+                recent_total = int(info.get("recent_total") or 0)
+                needed = max(
+                    min_samples - total,
+                    (last_n - recent_total) if gate_on else 0,
+                    0,
+                )
+                if needed <= 0:
+                    break
+                delay = self._egress_probe_single(group, node, url, timeout_ms)
+                if delay is None:
+                    break
+                extra.append((node, delay))
+                if delay <= 0:
+                    break
+        return extra
+
     def _egress_probe_failover(self, group, current_leaf, url):
         cfg = self._egress_cfg()
         timeout_ms = max(1000, int(cfg.get("same_ip_timeout_ms") or 2000))
@@ -950,6 +995,11 @@ class Engine:
                 delay = self._egress_probe_single(group, node, url, timeout_ms)
                 if delay is not None:
                     probed.append((node, delay))
+        candidates = [(n, d) for n, d in probed if d and int(d) > 0]
+        if candidates:
+            probed.extend(
+                self._egress_rapid_qualify(group, candidates, url, timeout_ms)
+            )
         return probed
 
     def egress_rep_probe(self):
@@ -960,7 +1010,7 @@ class Engine:
         interval = max(60, int(cfg.get("rep_probe_interval_sec") or 600))
         timeout_ms = max(1000, int(cfg.get("rep_timeout_ms") or 3000))
         url = self.cfg.data["sampling"]["test_url"]
-        pause_pct = float(cfg.get("cf_pause_pct") or 60)
+        pause_pct = float(cfg.get("cf_pause_pct") or 80)
         tested = []
         skipped = []
         for group, info in self._egress_groups().items():
@@ -1051,15 +1101,20 @@ class Engine:
                 }
             )
         reasons = []
-        for source in (
-            info.get("ineligible_reasons") or [],
-            info.get("gate_reasons") or [],
-            [info.get("stale_reason")] if info.get("stale_reason") else [],
-        ):
-            for reason in source:
-                text = reason.get("text") if isinstance(reason, dict) else str(reason)
-                if text and text not in reasons:
-                    reasons.append(text)
+        last_ts = int(info.get("last_ts") or 0)
+        has_samples = last_ts > 0
+        if not has_samples:
+            reasons = ["尚无测速样本（未测）；该 IP 分组还没有轮询记录"]
+        else:
+            for source in (
+                info.get("ineligible_reasons") or [],
+                info.get("gate_reasons") or [],
+                [info.get("stale_reason")] if info.get("stale_reason") else [],
+            ):
+                for reason in source:
+                    text = reason.get("text") if isinstance(reason, dict) else str(reason)
+                    if text and text not in reasons:
+                        reasons.append(text)
         ip = self._proxy_ip_of(node) or ""
         suffix = "-" + ip if ip else ""
         domain = node[: -len(suffix)] if suffix and node.endswith(suffix) else node
@@ -1073,7 +1128,10 @@ class Engine:
             "qualified": bool(info.get("qualified")),
             "recent_pass": bool(info.get("recent_pass", False)),
             "stale": bool(info.get("stale", True)),
-            "age_sec": info.get("age_sec"),
+            "has_samples": has_samples,
+            "last_ts": last_ts,
+            "sample_count": int(info.get("samples") or 0),
+            "age_sec": info.get("age_sec") if has_samples else None,
             "score": eff_score,
             "base_score": base_score,
             "load_penalty": round(float(penalty or 0), 1),
@@ -1150,6 +1208,7 @@ class Engine:
             ip_groups = []
             total_qualified = 0
             total_eligible = 0
+            total_untested = 0
             for ip, names in by_ip.items():
                 views = [
                     self._egress_node_view(group, node, current) for node in names
@@ -1158,8 +1217,10 @@ class Engine:
                 best = self._pick_egress_best_node(views, require_score=True)
                 qualified = sum(1 for v in views if v.get("qualified"))
                 eligible = sum(1 for v in views if v.get("eligible"))
+                untested = sum(1 for v in views if not v.get("has_samples"))
                 total_qualified += qualified
                 total_eligible += eligible
+                total_untested += untested
                 ip_groups.append(
                     {
                         "ip": ip,
@@ -1167,6 +1228,7 @@ class Engine:
                         "node_count": len(views),
                         "qualified_count": qualified,
                         "eligible_count": eligible,
+                        "untested_count": untested,
                         "best_score": best.get("score") if best else None,
                         "best_node": best.get("name") if best else None,
                         "nodes": views,
@@ -1194,6 +1256,26 @@ class Engine:
                     cf_summary = self.cf_scope_summary("provider", provider)
                 except Exception:
                     cf_summary = None
+            pause_pct = float(cfg.get("cf_pause_pct") or 80)
+            rep_paused = False
+            if pause_pct > 0:
+                used_pct = None
+                data_fresh = False
+                if cf_account:
+                    used_pct = cf_account.get("used_pct")
+                    data_fresh = (
+                        cf_account.get("status") == "ok"
+                        and not cf_account.get("stale")
+                    )
+                elif cf_summary:
+                    used_pct = cf_summary.get("used_pct")
+                    data_fresh = bool(cf_summary.get("fresh"))
+                if (
+                    used_pct is not None
+                    and data_fresh
+                    and float(used_pct) >= pause_pct
+                ):
+                    rep_paused = True
             providers.append(
                 {
                     "group": group,
@@ -1206,6 +1288,13 @@ class Engine:
                     "ip_group_count": len(ip_groups),
                     "qualified_count": total_qualified,
                     "eligible_count": total_eligible,
+                    "untested_count": total_untested,
+                    "cf_pause_pct": pause_pct,
+                    "rep_probe_paused": rep_paused,
+                    "rep_probe_interval_sec": int(
+                        cfg.get("rep_probe_interval_sec") or 600
+                    ),
+                    "last_rep_probe_ts": int(self.last_egress_rep_probe.get(group, 0)),
                     "cf": cf_account,
                     "cf_summary": cf_summary,
                     "groups": ip_groups,
@@ -1216,6 +1305,7 @@ class Engine:
             "ts": now,
             "enabled": bool(cfg.get("enabled", True)),
             "same_ip_min_score": float(cfg.get("same_ip_min_score") or 60),
+            "cf_pause_pct": float(cfg.get("cf_pause_pct") or 80),
             "freeze_hours": int((self.cfg.data.get("freeze") or {}).get("hours") or 6),
             "providers": providers,
         }
@@ -2234,15 +2324,19 @@ class Engine:
         result["gate_reasons"] = gate_reasons
         stale_reason = None
         if stale:
-            stale_reason = {
-                "code": "stale",
-                "text": "最新样本已 %.1f 分钟未更新，超过数据新鲜度 %d 分钟"
-                % (
-                    (age / 60.0) if last_ts else 9999.0,
-                    int(stale_sec / 60),
-                ),
-                "setting": "设置 → ④ 采样与数据新鲜度 → 数据新鲜度（并检查 ⑤ 主动补测）",
-            }
+            if not last_ts:
+                stale_reason = {
+                    "code": "no_samples",
+                    "text": "尚无测速样本（未测），还没有可用于评分的记录",
+                    "setting": "设置 → ④ 采样与数据新鲜度 / ⑤ 主动补测（或等待代表轮询）",
+                }
+            else:
+                stale_reason = {
+                    "code": "stale",
+                    "text": "最新样本已 %.1f 分钟未更新，超过数据新鲜度 %d 分钟"
+                    % (age / 60.0, int(stale_sec / 60)),
+                    "setting": "设置 → ④ 采样与数据新鲜度 → 数据新鲜度（并检查 ⑤ 主动补测）",
+                }
         result["stale_reason"] = stale_reason
         ineligible = []
         if result["score"] is None:

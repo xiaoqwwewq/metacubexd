@@ -1037,6 +1037,8 @@ class EgressAffinityTest(unittest.TestCase):
             "qualified": node != "C-2.2.2.2",
             "recent_pass": node != "C-2.2.2.2",
             "stale": node == "C-2.2.2.2",
+            "last_ts": 1,
+            "samples": 4,
             "score": scores[node],
             "median_ms": 100,
             "success_pct": 100.0,
@@ -1068,10 +1070,56 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertEqual(provider["groups"][0]["ip"], "1.1.1.1")
         self.assertEqual(provider["groups"][0]["best_node"], "B-1.1.1.1")
         self.assertEqual(provider["groups"][0]["node_count"], 2)
+        self.assertEqual(provider["groups"][0]["untested_count"], 0)
         names = [n["name"] for n in provider["groups"][0]["nodes"]]
         self.assertEqual(names[0], "A-1.1.1.1")
         self.assertIn("B-1.1.1.1", names)
         self.assertEqual(provider["groups"][0]["nodes"][0]["colors"][0]["color"], "green")
+        self.assertTrue(provider["groups"][0]["nodes"][0]["has_samples"])
+        self.assertEqual(provider["cf_pause_pct"], 80.0)
+        self.assertFalse(provider["rep_probe_paused"])
+        engine.db.close()
+
+    def test_egress_no_sample_fields_and_stale_reason(self):
+        engine = self._engine()
+        info = engine.compute_node_score("A-1.1.1.1", group="G")
+        self.assertEqual(info["stale_reason"]["code"], "no_samples")
+        self.assertNotIn("9999", info["stale_reason"]["text"])
+        view = engine._egress_node_view("G", "A-1.1.1.1", "A-1.1.1.1")
+        self.assertFalse(view["has_samples"])
+        self.assertIsNone(view["age_sec"])
+        self.assertEqual(view["reasons"], ["尚无测速样本（未测）；该 IP 分组还没有轮询记录"])
+        engine.db.close()
+
+    def test_egress_rapid_qualify_fills_samples(self):
+        engine = self._engine()
+        engine.cfg.data["scoring"]["min_samples"] = 4
+        url = engine.cfg.data["sampling"]["test_url"]
+        now = int(time.time())
+        engine.db.insert_samples(
+            [("A-1.1.1.1", "", "prov", url, now - 5, 100, 1, "egress_probe")]
+        )
+        engine._invalidate_score_caches(["A-1.1.1.1"])
+        calls = []
+
+        def fake_probe(group, node, probe_url, timeout_ms):
+            calls.append(node)
+            ts = now - 4 + len(calls)
+            engine.db.insert_samples(
+                [(node, "", "prov", probe_url, ts, 100, 1, "egress_probe")]
+            )
+            engine._invalidate_score_caches([node])
+            return 100
+
+        engine._egress_probe_single = fake_probe
+        extra = engine._egress_rapid_qualify(
+            "G", [("A-1.1.1.1", 100)], url, 2000
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(extra), 3)
+        info = engine.compute_node_score("A-1.1.1.1", group="G")
+        self.assertEqual(info["samples"], 4)
+        self.assertEqual(info["recent_total"], 4)
         engine.db.close()
 
     def test_egress_switch_by_ip_picks_best_and_freezes(self):

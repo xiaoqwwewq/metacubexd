@@ -28,6 +28,9 @@ interface EgressNode {
   qualified: boolean
   recent_pass: boolean
   stale: boolean
+  has_samples?: boolean
+  last_ts?: number
+  sample_count?: number
   age_sec?: number | null
   score?: number | null
   base_score?: number | null
@@ -48,6 +51,7 @@ interface IpGroup {
   node_count: number
   qualified_count: number
   eligible_count: number
+  untested_count?: number
   best_score?: number | null
   best_node?: string | null
   nodes: EgressNode[]
@@ -75,6 +79,11 @@ interface ProviderBlock {
   ip_group_count: number
   qualified_count: number
   eligible_count: number
+  untested_count?: number
+  cf_pause_pct?: number
+  rep_probe_paused?: boolean
+  rep_probe_interval_sec?: number
+  last_rep_probe_ts?: number
   cf?: CfAccount | null
   cf_summary?: any
   groups: IpGroup[]
@@ -244,12 +253,23 @@ function colorBg(color?: string | null) {
 function nodeStatus(node: EgressNode) {
   if (node.is_current)
     return { text: '当前', cls: 'bg-primary/15 text-primary' }
+  const noSamples =
+    node.has_samples === false ||
+    (node.age_sec == null &&
+      !node.recent_total &&
+      !(node.colors || []).length &&
+      node.median_ms == null)
+  if (noSamples)
+    return { text: '未测', cls: 'bg-base-content/10 text-base-content/50' }
   if (node.eligible && node.qualified)
     return { text: '合格', cls: 'bg-success/15 text-success' }
   if (node.stale)
     return { text: '过期', cls: 'bg-base-content/10 text-base-content/50' }
   if (node.score == null)
-    return { text: '无样本', cls: 'bg-base-content/10 text-base-content/50' }
+    return {
+      text: '样本不足',
+      cls: 'bg-base-content/10 text-base-content/50',
+    }
   if (!node.recent_pass)
     return { text: '未达标', cls: 'bg-warning/15 text-warning' }
   if (!node.qualified)
@@ -393,9 +413,28 @@ onBeforeUnmount(() => {
             <span>IP 分组 {{ provider.ip_group_count }}</span>
             <span>合格 {{ provider.qualified_count }}</span>
             <span>可用 {{ provider.eligible_count }}</span>
+            <span v-if="provider.untested_count"
+              >未测 {{ provider.untested_count }}</span
+            >
+            <span>
+              代表轮询每
+              {{
+                Math.round((provider.rep_probe_interval_sec || 600) / 60)
+              }}
+              分钟
+            </span>
             <span v-if="data">
               同 IP 优先最低分 {{ data.same_ip_min_score }}
             </span>
+          </div>
+          <div
+            v-if="provider.rep_probe_paused"
+            class="mt-2 rounded-lg border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-warning"
+          >
+            代表轮询已暂停：CF 已用
+            {{ Number(provider.cf?.used_pct ?? 0).toFixed(1) }}% ≥ 暂停阈值
+            {{ provider.cf_pause_pct ?? 80 }}%；其他 IP
+            分组暂时没有新样本，当前节点热探测仍会继续。
           </div>
         </div>
 
@@ -512,8 +551,10 @@ onBeforeUnmount(() => {
               </span>
               <span class="text-[11px] whitespace-nowrap text-base-content/55">
                 {{ group.node_count }} 节点 · 合格 {{ group.qualified_count }} ·
-                可用
-                {{ group.eligible_count }}
+                可用 {{ group.eligible_count }}
+                <template v-if="group.untested_count">
+                  · 未测 {{ group.untested_count }}
+                </template>
               </span>
             </div>
             <div class="flex flex-wrap items-center gap-2 pl-6 sm:pl-0">
@@ -541,7 +582,9 @@ onBeforeUnmount(() => {
                     ? '切换中…'
                     : group.best_node
                       ? '切到此 IP 最佳'
-                      : '暂无可用评分'
+                      : provider.rep_probe_paused
+                        ? '额度暂停 · 未测'
+                        : '暂无可用评分'
                 }}
               </button>
             </div>
@@ -598,9 +641,11 @@ onBeforeUnmount(() => {
                       node.recent_total ?? 0
                     }}</span
                   >
-                  <span v-if="node.age_sec != null"
+                  <span
+                    v-if="node.has_samples !== false && node.age_sec != null"
                     >样本 {{ fmtAge(node.age_sec) }}</span
                   >
+                  <span v-else>尚无样本（未测）</span>
                 </div>
                 <div
                   v-if="!node.eligible && nodeReasons(node)"
@@ -665,7 +710,7 @@ onBeforeUnmount(() => {
                         colorBg(sample.color),
                         sample.color === 'red' ? 'h-3.5' : 'h-2.5',
                       ]"
-                      :title="`${fmtTime(sample.ts)} · ${sample.ok ? `${sample.delay } ms` : '失败/超时'}`"
+                      :title="`${fmtTime(sample.ts)} · ${sample.ok ? `${sample.delay} ms` : '失败/超时'}`"
                     />
                     <span
                       v-if="!(node.colors || []).length"

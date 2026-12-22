@@ -797,7 +797,7 @@ function ensureForms() {
       same_ip_min_score: 60,
       same_ip_timeout_ms: 2000,
       other_ip_candidates: 3,
-      cf_pause_pct: 60,
+      cf_pause_pct: 80,
       same_ip_recent_sec: 900,
       large_group_threshold: 150,
     }
@@ -1083,7 +1083,7 @@ async function saveSettings() {
       same_ip_min_score: Number(s.egress?.same_ip_min_score ?? 60),
       same_ip_timeout_ms: Number(s.egress?.same_ip_timeout_ms ?? 2000),
       other_ip_candidates: Number(s.egress?.other_ip_candidates ?? 3),
-      cf_pause_pct: Number(s.egress?.cf_pause_pct ?? 60),
+      cf_pause_pct: Number(s.egress?.cf_pause_pct ?? 80),
       same_ip_recent_sec: Number(s.egress?.same_ip_recent_sec ?? 900),
       large_group_threshold: Number(s.egress?.large_group_threshold ?? 150),
     },
@@ -3587,7 +3587,8 @@ onBeforeUnmount(() => {
                   />
                   <span class="text-[11px] text-base-content/40">
                     今日 CF
-                    已用达到此比例时暂停代表轮询，保留当前节点热探测；0=不暂停
+                    已用达到此比例时暂停代表轮询，保留当前节点热探测；建议
+                    80，与额度切换规则阈值对齐；0=不暂停
                   </span>
                 </label>
                 <label class="flex flex-col gap-1">

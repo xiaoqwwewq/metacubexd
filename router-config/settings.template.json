@@ -167,7 +167,7 @@
     "same_ip_min_score": 60,
     "same_ip_timeout_ms": 2000,
     "other_ip_candidates": 3,
-    "cf_pause_pct": 60,
+    "cf_pause_pct": 80,
     "same_ip_recent_sec": 900,
     "large_group_threshold": 150
   },
