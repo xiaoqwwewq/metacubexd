@@ -6,8 +6,8 @@
 - 在其它路由器/其它机场上复用同一套项目时，让 AI 或人按模板快速生成对应设置和规则；
 - 跟踪规则与设置的历史变化。
 
-> 快照日期：2026-12-21
-> 适用代码：`feat/smart-scheduler-v2`，规则/热探测/紧急切换功能提交 `1db7a77` 及之后
+> 快照日期：2026-12-23
+> 适用代码：`feat/smart-scheduler-v2`，出口 IP 单元与 CF 同 IP 分组页签提交 `bbbb5a6` 及之后
 > 适用内核：mihomo v1.19.33（已在路由器验证；v1.19.33 的提供商单节点 healthcheck 返回 404，热探测使用 `GET /proxies/{策略组名}/delay` 测当前选中节点）
 
 ## 文件说明
@@ -48,6 +48,8 @@
 | `✈ 69云节点` / 提供商 `69云` / 集合 `69`                     | `{{BACKUP_69_GROUP}}` / `{{BACKUP_69_PROVIDER}}` / `{{BACKUP_69_SET}}`              | 备用机场，月额度 300GB，集合过滤美国/日本/新加坡/德国等、排除香港              |
 | `✈ bianyi节点` / 提供商 `bianyi` / 集合 `bianyi1`、`bianyi2` | `{{BIANYI_GROUP}}` / `{{BIANYI_PROVIDER}}` / `{{BIANYI_SET_1}}`、`{{BIANYI_SET_2}}` | 便宜备用机场，按 `bianyi-b1` / `bianyi-b2` 关键词分两条流量线；规则阈值 1GB/线 |
 | `✈ roxi节点` / 提供商 `roxi` / 集合 `roxi1`、`roxi2`         | `{{ROXI_GROUP}}` / `{{ROXI_PROVIDER}}` / `{{ROXI_SET_1}}`、`{{ROXI_SET_2}}`         | 便宜备用机场，按 `roxi1` / `roxi2` 分两条流量线；规则阈值 3GB/线               |
+| `__rep_cf456` / `__probe_cf456`                              | `{{CF_A_REP_GROUP}}` / `{{CF_A_PROBE_GROUP}}`                                       | 隐藏代表组（每 IP 取 r2.dev 一个节点）/ 隐藏单测组（cf456 全量节点）           |
+| `__rep_cf789` / `__probe_cf789`                              | `{{CF_B_REP_GROUP}}` / `{{CF_B_PROBE_GROUP}}`                                       | 隐藏代表组 / 隐藏单测组，供出口 IP 单元探测使用                                |
 
 说明：`settings.sanitized.json` 的 `groups` 只保留了启用/自定义的策略组；其它未启用的策略组使用项目默认配置。
 
@@ -146,6 +148,34 @@
 
 > 紧急规则触发的典型时间线：节点坏掉 → 最多约 90 秒热探测发现第 1 次失败 → 再约 90 秒第 2 次失败（或健康门槛判定不合格）→ 紧急规则立即切走。普通规则仍受 300 秒冷却与每小时 10 次限制；紧急规则使用独立冷却 60 秒/每小时 15 次。
 
+## 出口 IP 单元 / CF 同 IP 分组（新增）
+
+CF 节点名称末尾带 `-IPv4`（例如 `cf456-r2.dev-166.1.160.221`），末尾 IP 即该节点的 proxy IP，也就是访问 CF 托管网站时对端看到的出口 IP。为减少出口乱跳，同时避免 300/500 节点整组测速压垮路由器：
+
+- 在 mihomo 配置里为每个 CF 策略组增加隐藏组（`hidden: true`）：
+  - `__rep_cf456` / `__rep_cf789`：`type: select`，`use: [cf456/cf789]`，`filter: "(?i)r2.dev-"`，每个 IP 取一个代表节点；用于低频代表轮询 `/group/{rep_group}/delay`。
+  - `__probe_cf456` / `__probe_cf789`：`type: select`，`use: [cf456/cf789]`，包含该提供商全部节点；引擎用 `select` + `/proxies/{probe_group}/delay` 单测某个节点。
+  - 内部组以 `__` 开头，不出现在 `/api/groups`、规则组列表、普通策略组 UI；`detect_manual()` 会跳过它们，不会因为引擎自己切换探测组而误触发“手动切换冻结”。
+- `egress.groups` 把出口策略组映射到 provider / rep_group / probe_group；`egress_overview()` 按 IP 汇总节点，并返回当前 IP、最佳节点、评分/颜色历史与 CF 账户用量。
+- 探测策略：
+  - 当前节点热探测失败时，先通过隐藏单测组逐个测同 IP 其他节点（最多 `same_ip_max_probe` 默认 12），同 IP 全失败才测其他 IP 代表节点（`other_ip_candidates` 默认 3）。
+  - 代表轮询默认 600 秒；当对应 CF 账户已用 ≥ `cf_pause_pct`（当前 60%）时暂停代表轮询，只保留当前节点热探测，防止额度吃紧时再增加 CF 请求。因此 cf789 高用量期间其它 IP 分组暂无评分是预期现象。
+- 同 IP 优先选择：`best_leaf` / `set:` 在当前出口组当前 IP 下存在 ≥ `same_ip_min_score`（当前 60）的合格候选时，优先选同 IP 最高分，否则回退全局最高分；日志记录 `egress_ip` / `same_egress_preferred`。
+- 新 UI 页签“智能调度 → CF 同 IP 分组”：每个 CF 提供商显示当前节点/IP、CF 每日额度进度条、IP 分组列表；当前 IP 分组默认展开，其余折叠；节点行显示状态、延迟、评分、颜色点与最近延迟历史小条；支持“切换到此节点 / 切到此 IP 最佳”（手动切换仍按 `freeze.hours` 冻结对应策略组，`__probe_*` 不受冻结影响）。
+
+| 设置                            | 当前值                                                       | 作用与影响                                                 |
+| ------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
+| `egress.enabled`                | `true`                                                       | 开启出口 IP 单元模型与同 IP 优先；关闭后恢复普通评分筛选   |
+| `egress.groups`                 | `✈ cf456节点` / `✈ cf789节点` 映射到 provider + rep/probe 组 | 决定哪些策略组启用同 IP 优先与代表轮询                     |
+| `egress.rep_probe_interval_sec` | `600`                                                        | 代表节点轮询间隔；越小样本越新但 CF 请求更多               |
+| `egress.rep_timeout_ms`         | `3000`                                                       | 代表组轮询超时                                             |
+| `egress.same_ip_min_score`      | `60`                                                         | 当前 IP 下候选达到该评分才优先于其他 IP；越高越保守        |
+| `egress.same_ip_timeout_ms`     | `2000`                                                       | 热探测失败后单测同 IP 节点的超时                           |
+| `egress.other_ip_candidates`    | `3`                                                          | 同 IP 全部失败后，额外测几个其他 IP 的代表节点             |
+| `egress.cf_pause_pct`           | `60`                                                         | 对应 CF 账户已用达到该百分比后暂停代表轮询；`0` 表示不暂停 |
+| `egress.same_ip_recent_sec`     | `900`                                                        | 最近探测过的同 IP 节点在多少秒内仍参与候选/评分            |
+| `egress.large_group_threshold`  | `150`                                                        | 叶子数超过该值的组不再整组补测，改用出口单元探测           |
+
 ## 设置项说明（当前值见 `settings.sanitized.json`）
 
 ### 运行与规则引擎
@@ -168,6 +198,7 @@
 | 评分窗口 `window_minutes`            | `45`                                     | 统计最近 45 分钟样本                                                     |
 | `recent_n`                           | `4`                                      | 最近 N 次用于健康门槛/展示                                               |
 | `score_plan`                         | `overlay`                                | 基础分 + 颜色修正；另有 `classic`、`independent`                         |
+| `cache_ttl_sec`                      | `300`                                    | 节点评分缓存 TTL；降低 CPU/DB 读取，探测新样本会精准失效对应节点缓存     |
 | 颜色阈值                             | 绿 ≤500ms，黄 ≤1000ms，红 >1000ms 或失败 | 面板和算法使用同一套阈值                                                 |
 | 颜色强度 `intensity`                 | `0.25`                                   | 颜色修正按比例缩放                                                       |
 | 最新黄/红扣分                        | `8 / 12`（随强度缩放后约 2/3 分）        | 最新一次黄/红时扣分                                                      |
@@ -180,6 +211,7 @@
 | 设置                                  | 当前值    | 说明                                                          |
 | ------------------------------------- | --------- | ------------------------------------------------------------- |
 | `poll_seconds`                        | `90`      | 完整调度轮询间隔                                              |
+| `provider_sync_interval_sec`          | `1800`    | 全量拉取 provider 节点/指纹并生成历史样本的间隔；越大越省资源 |
 | `connections_poll_seconds`            | `15`      | 连接/流量采样间隔                                             |
 | `stale_minutes`                       | `15`      | 节点样本超过 15 分钟算过期，不评分不推荐                      |
 | `active.enabled`                      | `true`    | 整组补测开启                                                  |
@@ -229,7 +261,7 @@
 
 当前启用且 `rule_only=true` 的组：
 
-- `🚀 节点选择`：候选池 `✈ cf456节点 / ✈ cf789节点 / ✈ 69云节点 / ✈ bianyi节点 / ✈ roxi节点`，空池兜底 `🔄 所有自动`
+- `🚀 节点选择`：候选池 `✈ cf456节点 / ✈ cf789节点 / ✈ 69云节点 / ✈ bianyi节点 / ✈ roxi节点`，空池兜底 `fallback_group` 已清空（原 `🔄 所有自动` URLTest 组已删除）
 - `✈ cf456节点`、`✈ cf789节点`、`✈ bianyi节点`、`✈ roxi节点`、`✈ 69云节点`
 
 集合：
@@ -288,7 +320,10 @@
 7. 每组有 emergency 规则：current_usable<1 或 current_fail_streak>=2，且组有可用节点 -> best_leaf；
 8. 父组紧急兜底：当前子组完全不可用时，一侧 CF 可用另一侧不可用 -> 切可用侧；
 9. 普通冷却 300s/10次每小时，紧急冷却 60s/15次每小时；
-10. fallback.allow_direct=false。
+10. fallback.allow_direct=false；
+11. 出口 IP 单元 egress.groups 映射 CF 组到 provider/rep_group/probe_group，隐藏组以 __ 开头且不被手动冻结检测；
+12. CF 代表轮询在已用达到 egress.cf_pause_pct(60%) 时暂停，避免额度紧张时增加请求；
+13. 同 IP 优先 same_ip_min_score=60，当前 IP 有达标候选时优先同 IP。
 
 输出：
 - settings.patch.json（不要包含任何 Token/Secret/Account ID）

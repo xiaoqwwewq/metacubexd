@@ -13,6 +13,7 @@
     "score_mode": "window",
     "recent_n": 4,
     "score_plan": "overlay",
+    "cache_ttl_sec": 300,
     "color": {
       "green_max_ms": 500,
       "yellow_max_ms": 1000,
@@ -50,6 +51,7 @@
   "sampling": {
     "test_url": "http://www.gstatic.com/generate_204",
     "poll_seconds": 90,
+    "provider_sync_interval_sec": 1800,
     "connections_poll_seconds": 15,
     "min_test_interval_sec": 60,
     "active_concurrency": 4,
@@ -145,6 +147,29 @@
       "start_connections": 100,
       "max_penalty": 10
     }
+  },
+  "egress": {
+    "enabled": true,
+    "groups": {
+      "✈ cf456节点": {
+        "provider": "cf456",
+        "rep_group": "__rep_cf456",
+        "probe_group": "__probe_cf456"
+      },
+      "✈ cf789节点": {
+        "provider": "cf789",
+        "rep_group": "__rep_cf789",
+        "probe_group": "__probe_cf789"
+      }
+    },
+    "rep_probe_interval_sec": 600,
+    "rep_timeout_ms": 3000,
+    "same_ip_min_score": 60,
+    "same_ip_timeout_ms": 2000,
+    "other_ip_candidates": 3,
+    "cf_pause_pct": 60,
+    "same_ip_recent_sec": 900,
+    "large_group_threshold": 150
   },
   "rule_engine": "v2",
   "rule_priority_mode": "per_target",
@@ -362,7 +387,7 @@
         "✈ bianyi节点",
         "✈ roxi节点"
       ],
-      "fallback_group": "🔄 所有自动",
+      "fallback_group": "",
       "rule_only": true,
       "color_thresholds": {
         "green_max_ms": null,
