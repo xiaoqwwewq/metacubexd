@@ -152,6 +152,8 @@ class Engine:
         self.hot_probe_stats = {}
         self.last_provider_sync = 0
         self.last_egress_rep_probe = {}
+        self.last_egress_sibling_probe = {}
+        self.egress_rep_cursor = {}
         self.last_egress_probe = 0
         self.egress_probe_stats = {}
         self.egress_probed = {}
@@ -834,21 +836,60 @@ class Engine:
         info = self._egress_groups().get(group) or {}
         rep_group = info.get("rep_group")
         proxies = self.proxies or {}
-        leaves = set(n for n in self._leaf_names(group) if not is_builtin(n))
+        leaves = [n for n in self._leaf_names(group) if not is_builtin(n)]
+        reps = {}
         if rep_group and rep_group in proxies:
             members = [
                 n
                 for n in ((proxies.get(rep_group) or {}).get("all") or [])
                 if n in leaves
             ]
-            if members:
-                return members
-        reps = {}
+            for node in sorted(members):
+                ip = self._proxy_ip_of(node)
+                if ip and ip not in reps:
+                    reps[ip] = node
         for node in sorted(leaves):
             ip = self._proxy_ip_of(node)
             if ip and ip not in reps:
                 reps[ip] = node
         return list(reps.values())
+
+    def _egress_rep_group_complete(self, group):
+        info = self._egress_groups().get(group) or {}
+        rep_group = info.get("rep_group")
+        proxies = self.proxies or {}
+        if not rep_group or rep_group not in proxies:
+            return False
+        leaves = [n for n in self._leaf_names(group) if not is_builtin(n)]
+        ip_set = {self._proxy_ip_of(n) for n in leaves if self._proxy_ip_of(n)}
+        if not ip_set:
+            return False
+        covered = set()
+        for node in (proxies.get(rep_group) or {}).get("all") or []:
+            if node in leaves:
+                ip = self._proxy_ip_of(node)
+                if ip:
+                    covered.add(ip)
+        return len(covered) >= len(ip_set)
+
+    def _egress_sibling_nodes(self, group):
+        current = self._current_leaf_of_group(group)
+        ip = self._proxy_ip_of(current) if current else None
+        if not ip:
+            return []
+        reps = {
+            n
+            for n in self._egress_rep_nodes(group)
+            if self._proxy_ip_of(n) == ip
+        }
+        leaves = [
+            n
+            for n in self._leaf_names(group)
+            if not is_builtin(n) and self._proxy_ip_of(n) == ip
+        ]
+        return sorted(
+            n for n in leaves if n != current and n not in reps
+        )
 
     def _egress_active_nodes(self, group):
         if not self._is_egress_group(group):
@@ -1013,19 +1054,18 @@ class Engine:
         if not cfg.get("enabled", True):
             return {"ok": False, "note": "出口 IP 单元模式未开启"}
         now = int(time.time())
-        interval = max(60, int(cfg.get("rep_probe_interval_sec") or 600))
+        interval = max(60, int(cfg.get("rep_probe_interval_sec") or 420))
         timeout_ms = max(1000, int(cfg.get("rep_timeout_ms") or 3000))
         url = self.cfg.data["sampling"]["test_url"]
         pause_pct = float(cfg.get("cf_pause_pct") or 80)
+        poll = max(
+            10,
+            int((self.cfg.data.get("sampling") or {}).get("poll_seconds") or 90),
+        )
         tested = []
         skipped = []
         for group, info in self._egress_groups().items():
             if group not in self.groups():
-                continue
-            rep_group = info.get("rep_group")
-            if not rep_group or rep_group not in (self.proxies or {}):
-                continue
-            if now - int(self.last_egress_rep_probe.get(group, 0)) < interval:
                 continue
             provider = str(info.get("provider") or "")
             if provider and pause_pct > 0:
@@ -1037,27 +1077,85 @@ class Engine:
                 ):
                     skipped.append(group)
                     continue
-            try:
-                result = self.client.group_delay(rep_group, url, timeout_ms)
-            except Exception as exc:
-                self.egress_note = "出口代表探测失败：%s %s" % (group, exc)
-                continue
-            inserted, rows = self._store_probe_result(
-                rep_group, result, url, "egress_probe"
-            )
-            for node in (result or {}).keys():
-                self.egress_probed.setdefault(group, {})[node] = now
-            self.last_egress_rep_probe[group] = now
-            tested.append(
-                {
-                    "group": group,
-                    "rep_group": rep_group,
-                    "nodes": len((result or {})),
-                    "new_samples": inserted,
-                }
-            )
+            rep_group = info.get("rep_group")
+            complete = self._egress_rep_group_complete(group)
+            ran = False
+            mode = "group" if complete else "dynamic"
+            rep_count = 0
+            new_samples = 0
+            sibling_count = 0
+            if complete:
+                if now - int(self.last_egress_rep_probe.get(group, 0)) >= interval:
+                    try:
+                        result = self.client.group_delay(
+                            rep_group, url, timeout_ms
+                        )
+                    except Exception as exc:
+                        self.egress_note = "出口代表探测失败：%s %s" % (
+                            group,
+                            exc,
+                        )
+                        result = None
+                    if result is not None:
+                        inserted, rows = self._store_probe_result(
+                            rep_group, result, url, "egress_probe"
+                        )
+                        for node in (result or {}).keys():
+                            self.egress_probed.setdefault(group, {})[node] = now
+                        self.last_egress_rep_probe[group] = now
+                        rep_count = len(result or {})
+                        new_samples = inserted
+                        ran = True
+            else:
+                reps = self._egress_rep_nodes(group)
+                if reps:
+                    slots = max(1, int(round(interval / float(poll))))
+                    batch_n = max(1, (len(reps) + slots - 1) // slots)
+                    cursor = int(self.egress_rep_cursor.get(group, 0))
+                    batch = [
+                        reps[(cursor + i) % len(reps)]
+                        for i in range(min(batch_n, len(reps)))
+                    ]
+                    self.egress_rep_cursor[group] = (cursor + len(batch)) % len(
+                        reps
+                    )
+                    for node in batch:
+                        delay = self._egress_probe_single(
+                            group, node, url, timeout_ms
+                        )
+                        if delay is not None:
+                            rep_count += 1
+                            new_samples += 1
+                    self.last_egress_rep_probe[group] = now
+                    ran = True
+            if cfg.get("current_ip_sibling_probe", True):
+                if now - int(self.last_egress_sibling_probe.get(group, 0)) >= interval:
+                    siblings = self._egress_sibling_nodes(group)
+                    for node in siblings:
+                        delay = self._egress_probe_single(
+                            group, node, url, timeout_ms
+                        )
+                        if delay is not None:
+                            sibling_count += 1
+                    self.last_egress_sibling_probe[group] = now
+                    if sibling_count:
+                        ran = True
+            if ran:
+                tested.append(
+                    {
+                        "group": group,
+                        "rep_group": rep_group or "",
+                        "mode": mode,
+                        "nodes": rep_count,
+                        "new_samples": new_samples,
+                        "sibling_nodes": sibling_count,
+                    }
+                )
         if skipped:
-            self.egress_note = "CF 用量达到保护阈值，跳过代表节点轮询：" + "、".join(skipped)
+            self.egress_note = (
+                "CF 用量达到保护阈值，跳过代表/兄弟节点轮询："
+                + "、".join(skipped)
+            )
             self.last_egress_probe = now
             self.egress_probe_stats = {
                 "ts": now,
@@ -1072,7 +1170,18 @@ class Engine:
             }
         if tested:
             self.egress_note = "出口代表轮询：%s" % "；".join(
-                "%s(%d)" % (x["group"], x["nodes"]) for x in tested
+                "%s(%s%d%s)"
+                % (
+                    x["group"],
+                    "动态" if x.get("mode") == "dynamic" else "",
+                    x["nodes"],
+                    (
+                        "，兄弟+%d" % x["sibling_nodes"]
+                        if x.get("sibling_nodes")
+                        else ""
+                    ),
+                )
+                for x in tested
             )
         self.last_egress_probe = now
         self.egress_probe_stats = {"ts": now, "tested": tested, "skipped": skipped}
@@ -1298,9 +1407,20 @@ class Engine:
                     "cf_pause_pct": pause_pct,
                     "rep_probe_paused": rep_paused,
                     "rep_probe_interval_sec": int(
-                        cfg.get("rep_probe_interval_sec") or 600
+                        cfg.get("rep_probe_interval_sec") or 420
+                    ),
+                    "rep_probe_mode": (
+                        "group"
+                        if self._egress_rep_group_complete(group)
+                        else "dynamic"
+                    ),
+                    "current_ip_sibling_probe": bool(
+                        cfg.get("current_ip_sibling_probe", True)
                     ),
                     "last_rep_probe_ts": int(self.last_egress_rep_probe.get(group, 0)),
+                    "last_sibling_probe_ts": int(
+                        self.last_egress_sibling_probe.get(group, 0)
+                    ),
                     "cf": cf_account,
                     "cf_summary": cf_summary,
                     "groups": ip_groups,
@@ -1312,6 +1432,9 @@ class Engine:
             "enabled": bool(cfg.get("enabled", True)),
             "same_ip_min_score": float(cfg.get("same_ip_min_score") or 60),
             "cf_pause_pct": float(cfg.get("cf_pause_pct") or 80),
+            "current_ip_sibling_probe": bool(
+                cfg.get("current_ip_sibling_probe", True)
+            ),
             "freeze_hours": int((self.cfg.data.get("freeze") or {}).get("hours") or 6),
             "providers": providers,
         }

@@ -1091,6 +1091,25 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertEqual(view["reasons"], ["尚无测速样本（未测）；该 IP 分组还没有轮询记录"])
         engine.db.close()
 
+    def test_egress_rep_nodes_fills_missing_ips_and_dynamic_probe(self):
+        engine = self._engine()
+        engine.proxies["R"]["all"] = ["A-1.1.1.1"]
+        self.assertFalse(engine._egress_rep_group_complete("G"))
+        reps = engine._egress_rep_nodes("G")
+        self.assertIn("A-1.1.1.1", reps)
+        self.assertIn("C-2.2.2.2", reps)
+        url = engine.cfg.data["sampling"]["test_url"]
+        res = engine.egress_rep_probe()
+        self.assertTrue(res["tested"])
+        self.assertEqual(res["tested"][0]["mode"], "dynamic")
+        # 当前 IP 1.1.1.1 的兄弟节点 B 应随代表轮询一起被补测
+        self.assertEqual(res["tested"][0]["sibling_nodes"], 1)
+        self.assertTrue(engine.db.latest_samples("B-1.1.1.1", url, 5))
+        self.assertTrue(engine.db.latest_samples("A-1.1.1.1", url, 5))
+        engine.egress_rep_probe()
+        self.assertTrue(engine.db.latest_samples("C-2.2.2.2", url, 5))
+        engine.db.close()
+
     def test_egress_single_probe_unique_ts_fast_repeat(self):
         engine = self._engine()
         engine.cfg.data["scoring"]["min_samples"] = 4

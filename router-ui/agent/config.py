@@ -92,7 +92,8 @@ DEFAULT_CONFIG = {
     "egress": {
         "enabled": True,
         "groups": {},
-        "rep_probe_interval_sec": 600,
+        "rep_probe_interval_sec": 420,
+        "current_ip_sibling_probe": True,
         "rep_timeout_ms": 3000,
         "same_ip_min_score": 60,
         "same_ip_timeout_ms": 2000,

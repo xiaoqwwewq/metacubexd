@@ -792,7 +792,8 @@ function ensureForms() {
     settings.value.egress = {
       enabled: true,
       groups: {},
-      rep_probe_interval_sec: 600,
+      rep_probe_interval_sec: 420,
+      current_ip_sibling_probe: true,
       rep_timeout_ms: 3000,
       same_ip_min_score: 60,
       same_ip_timeout_ms: 2000,
@@ -1078,7 +1079,8 @@ async function saveSettings() {
     egress: {
       enabled: s.egress?.enabled !== false,
       groups: s.egress?.groups || {},
-      rep_probe_interval_sec: Number(s.egress?.rep_probe_interval_sec ?? 600),
+      rep_probe_interval_sec: Number(s.egress?.rep_probe_interval_sec ?? 420),
+      current_ip_sibling_probe: s.egress?.current_ip_sibling_probe !== false,
       rep_timeout_ms: Number(s.egress?.rep_timeout_ms ?? 3000),
       same_ip_min_score: Number(s.egress?.same_ip_min_score ?? 60),
       same_ip_timeout_ms: Number(s.egress?.same_ip_timeout_ms ?? 2000),
@@ -3573,7 +3575,23 @@ onBeforeUnmount(() => {
                     class="input-bordered input w-24 input-xs"
                   />
                   <span class="text-[11px] text-base-content/40">
-                    每个出口 IP 选 1 个代表节点测速；600 秒约每 10 分钟一轮
+                    每个出口 IP 选 1 个代表节点测速；建议 420 秒（按 90
+                    秒轮询节拍实际约 7.5 分钟，45 分钟窗口可保留约 6
+                    轮，避免只剩 3 条样本）
+                  </span>
+                </label>
+                <label class="flex flex-col gap-1">
+                  <span class="flex items-center gap-2">
+                    <input
+                      v-model="settings.egress.current_ip_sibling_probe"
+                      type="checkbox"
+                      class="toggle toggle-xs"
+                    />
+                    当前 IP 组内其他节点随轮询补测
+                  </span>
+                  <span class="text-[11px] text-base-content/40">
+                    只补测当前出口 IP 下、除当前节点和代表节点之外的节点（通常 4
+                    个）；约增加 0.8% 日请求，故障时同 IP 备用节点已预热
                   </span>
                 </label>
                 <label class="flex flex-col gap-1">

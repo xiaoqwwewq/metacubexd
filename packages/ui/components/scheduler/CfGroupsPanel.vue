@@ -83,7 +83,10 @@ interface ProviderBlock {
   cf_pause_pct?: number
   rep_probe_paused?: boolean
   rep_probe_interval_sec?: number
+  rep_probe_mode?: string
+  current_ip_sibling_probe?: boolean
   last_rep_probe_ts?: number
+  last_sibling_probe_ts?: number
   cf?: CfAccount | null
   cf_summary?: any
   groups: IpGroup[]
@@ -425,12 +428,22 @@ onBeforeUnmount(() => {
             >
             <span>
               代表轮询每
-              {{ Math.round((provider.rep_probe_interval_sec || 600) / 60) }}
+              {{ Math.round((provider.rep_probe_interval_sec || 420) / 60) }}
               分钟
+            </span>
+            <span v-if="provider.current_ip_sibling_probe">
+              当前 IP 兄弟节点随轮询补测
             </span>
             <span v-if="data">
               同 IP 优先最低分 {{ data.same_ip_min_score }}
             </span>
+          </div>
+          <div
+            v-if="provider.rep_probe_mode === 'dynamic'"
+            class="mt-2 rounded-lg border border-info/40 bg-info/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-info"
+          >
+            r2.dev 代表组为空或不完整，已自动改为按每个 IP 动态选 1
+            个代表节点分批探测。
           </div>
           <div
             v-if="provider.rep_probe_paused"
