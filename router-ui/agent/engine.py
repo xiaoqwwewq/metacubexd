@@ -5619,11 +5619,65 @@ class Engine:
                 history["delay_ms"].append(
                     [key * 1000, int(vals[len(vals) // 2])]
                 )
+            green_max, yellow_max = self._color_thresholds(cfg, group)
+            ok_delays = [
+                int(delay)
+                for delay in (sample_ok_delay(row) for row in rows)
+                if delay
+            ]
+            recent_samples = []
+            for row in rows[-20:]:
+                delay = int(sample_ok_delay(row) or 0)
+                if delay and delay <= green_max:
+                    color = "green"
+                elif delay and delay <= yellow_max:
+                    color = "yellow"
+                else:
+                    color = "red"
+                recent_samples.append(
+                    {
+                        "ts": int(row["ts"]),
+                        "delay": delay,
+                        "ok": 1 if delay else 0,
+                        "color": color,
+                        "source": row.get("source") or "",
+                    }
+                )
+            if len(ok_delays) >= 2:
+                jitter = round(
+                    sum(
+                        abs(ok_delays[i] - ok_delays[i - 1])
+                        for i in range(1, len(ok_delays))
+                    )
+                    / (len(ok_delays) - 1),
+                    1,
+                )
+            else:
+                jitter = 0
+            stats = {
+                "sample_count": len(rows),
+                "success_count": len(ok_delays),
+                "success_pct": (
+                    round(100.0 * len(ok_delays) / len(rows), 1)
+                    if rows
+                    else 0
+                ),
+                "min_ms": min(ok_delays) if ok_delays else None,
+                "avg_ms": (
+                    round(sum(ok_delays) / len(ok_delays), 1)
+                    if ok_delays
+                    else None
+                ),
+                "max_ms": max(ok_delays) if ok_delays else None,
+                "jitter_ms": jitter,
+            }
             out.append(
                 {
                     "node": node,
                     "history": history,
                     "snapshots": [],
+                    "recent_samples": recent_samples,
+                    "stats": stats,
                 }
             )
         return {

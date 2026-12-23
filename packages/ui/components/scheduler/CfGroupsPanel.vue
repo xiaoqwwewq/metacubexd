@@ -254,11 +254,58 @@ function buildNodeChart(hist: any) {
       .join(' ')
   }
 
+  const seriesArrays = {
+    total: finiteTimestampPoints(h.total).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    latency: finiteTimestampPoints(h.latency).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    stability: finiteTimestampPoints(h.stability).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    success: finiteTimestampPoints(h.success).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    delay_ms: finiteTimestampPoints(h.delay_ms).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+  }
+  function nearestValue(series: number[][], ts: number) {
+    let best: number | null = null
+    let bestDiff = Number.POSITIVE_INFINITY
+    for (const point of series) {
+      const diff = Math.abs(point[0] - ts)
+      if (diff < bestDiff) {
+        bestDiff = diff
+        best = point[1]
+      }
+    }
+    return bestDiff <= 600000 ? best : null
+  }
+  const timeline = Array.from(new Set(timestamps))
+    .sort((a, b) => a - b)
+    .map((ts) => ({
+      ts,
+      total: nearestValue(seriesArrays.total, ts),
+      latency: nearestValue(seriesArrays.latency, ts),
+      stability: nearestValue(seriesArrays.stability, ts),
+      success: nearestValue(seriesArrays.success, ts),
+      delay_ms: nearestValue(seriesArrays.delay_ms, ts),
+    }))
   const totalDots = pointsOf(h.total, 100)
   const delayDots = pointsOf(h.delay_ms, maxDelay)
   return {
     hasData: true,
+    minTs,
+    maxTs,
     maxDelay,
+    timeline,
     pathTotal: pathOf(h.total, 100),
     pathLatency: pathOf(h.latency, 100),
     pathStability: pathOf(h.stability, 100),
@@ -286,6 +333,215 @@ const chartDataMap = computed(() => {
 
 function nodeChart(provider: ProviderBlock, group: IpGroup, node: EgressNode) {
   return chartDataMap.value[chartKey(provider, group, node)] || null
+}
+
+const hoverTarget = ref<{
+  provider: ProviderBlock
+  group: IpGroup
+  node: EgressNode
+} | null>(null)
+const hoverEntry = ref<any>(null)
+const hoverChartX = ref<number | null>(null)
+const hoverClient = ref({ x: 0, y: 0 })
+const popoverRef = ref<HTMLElement | null>(null)
+let chartCloseTimer: ReturnType<typeof setTimeout> | null = null
+
+const hoverKey = computed(() =>
+  hoverTarget.value
+    ? chartKey(
+        hoverTarget.value.provider,
+        hoverTarget.value.group,
+        hoverTarget.value.node,
+      )
+    : '',
+)
+const hoverHistory = computed(() =>
+  hoverTarget.value
+    ? nodeHistory(
+        hoverTarget.value.provider,
+        hoverTarget.value.group,
+        hoverTarget.value.node,
+      )
+    : null,
+)
+const hoverRecent = computed(() => {
+  const rows = hoverHistory.value?.recent_samples || []
+  return [...rows].reverse()
+})
+const hoverStats = computed(() => hoverHistory.value?.stats || null)
+const hoverPopoverStyle = computed(() => ({
+  left: `${hoverClient.value.x}px`,
+  top: `${hoverClient.value.y}px`,
+}))
+const hoverPointRows = computed(() => {
+  const entry = hoverEntry.value
+  if (!entry) return []
+  return [
+    {
+      key: 'total',
+      label: '总分',
+      color: '#facc15',
+      value: entry.total == null ? '--' : fmtScore(entry.total),
+    },
+    {
+      key: 'latency',
+      label: '延迟分',
+      color: '#a78bfa',
+      value: entry.latency == null ? '--' : fmtScore(entry.latency),
+    },
+    {
+      key: 'stability',
+      label: '稳定性分',
+      color: '#34d399',
+      value: entry.stability == null ? '--' : fmtScore(entry.stability),
+    },
+    {
+      key: 'success',
+      label: '成功率',
+      color: '#fb923c',
+      value: entry.success == null ? '--' : fmtScore(entry.success),
+    },
+    {
+      key: 'delay_ms',
+      label: '延迟 ms',
+      color: '#38bdf8',
+      value: entry.delay_ms == null ? '--' : fmtMs(entry.delay_ms),
+    },
+  ]
+})
+
+function cancelChartClose() {
+  if (chartCloseTimer) {
+    clearTimeout(chartCloseTimer)
+    chartCloseTimer = null
+  }
+}
+
+function closeChartPopover() {
+  cancelChartClose()
+  hoverTarget.value = null
+  hoverEntry.value = null
+  hoverChartX.value = null
+}
+
+function scheduleChartClose() {
+  cancelChartClose()
+  chartCloseTimer = setTimeout(closeChartPopover, 320)
+}
+
+function positionChartPopover(clientX: number, clientY: number) {
+  if (typeof window === 'undefined' || window.innerWidth < 768) {
+    hoverClient.value = { x: 0, y: 0 }
+    return
+  }
+  const width = 390
+  const height = Math.min(560, window.innerHeight - 16)
+  let left = clientX + 18
+  if (left + width > window.innerWidth - 8) left = clientX - width - 18
+  left = Math.max(8, Math.min(left, window.innerWidth - width - 8))
+  let top = clientY - 90
+  if (top + height > window.innerHeight - 8)
+    top = window.innerHeight - height - 8
+  top = Math.max(8, top)
+  hoverClient.value = { x: left, y: top }
+}
+
+function updateChartHover(
+  provider: ProviderBlock,
+  group: IpGroup,
+  node: EgressNode,
+  event: MouseEvent | PointerEvent,
+) {
+  const chart = nodeChart(provider, group, node)
+  if (!chart?.hasData || !chart.timeline?.length) return
+  const target = event.currentTarget as HTMLElement | null
+  if (!target) return
+  const rect = target.getBoundingClientRect()
+  if (!rect.width) return
+  const xView = ((event.clientX - rect.left) / rect.width) * CHART_W
+  const plotW = CHART_W - CHART_PAD_L - CHART_PAD_R
+  const ratio = Math.max(
+    0,
+    Math.min(1, (xView - CHART_PAD_L) / Math.max(1, plotW)),
+  )
+  const ts = chart.minTs + ratio * (chart.maxTs - chart.minTs)
+  let entry = chart.timeline[0]
+  let bestDiff = Number.POSITIVE_INFINITY
+  for (const item of chart.timeline) {
+    const diff = Math.abs(item.ts - ts)
+    if (diff < bestDiff) {
+      bestDiff = diff
+      entry = item
+    }
+  }
+  if (!entry) return
+  cancelChartClose()
+  hoverTarget.value = { provider, group, node }
+  hoverEntry.value = entry
+  hoverChartX.value =
+    CHART_PAD_L +
+    ((entry.ts - chart.minTs) / Math.max(1, chart.maxTs - chart.minTs)) * plotW
+  positionChartPopover(event.clientX, event.clientY)
+}
+
+function onChartPointerMove(
+  provider: ProviderBlock,
+  group: IpGroup,
+  node: EgressNode,
+  event: PointerEvent,
+) {
+  if (event.pointerType === 'touch') return
+  updateChartHover(provider, group, node, event)
+}
+
+function onChartClick(
+  provider: ProviderBlock,
+  group: IpGroup,
+  node: EgressNode,
+  event: MouseEvent,
+) {
+  updateChartHover(provider, group, node, event)
+}
+
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeChartPopover()
+}
+
+function onGlobalScroll(event: Event) {
+  const target = event.target
+  if (
+    popoverRef.value &&
+    target instanceof Node &&
+    popoverRef.value.contains(target)
+  ) {
+    return
+  }
+  closeChartPopover()
+}
+
+function fmtPointTime(ts: number) {
+  if (!ts) return '--'
+  const date = new Date(ts)
+  const week = '日一二三四五六'[date.getDay()]
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  return `${date.getMonth() + 1}月${date.getDate()}日 周${week} ${hh}:${mm}`
+}
+
+function fmtSampleTime(tsSeconds: number) {
+  if (!tsSeconds) return '--'
+  const date = new Date(Number(tsSeconds) * 1000)
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  const dd = String(date.getDate()).padStart(2, '0')
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mi = String(date.getMinutes()).padStart(2, '0')
+  const ss = String(date.getSeconds()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`
+}
+
+function sampleBarWidth(sample: any) {
+  if (!sample?.ok || !sample.delay) return '100%'
+  return `${Math.max(8, Math.min(100, Number(sample.delay) / 6))}%`
 }
 
 async function load(silent = false) {
@@ -482,9 +738,16 @@ function nodeReasons(node: EgressNode) {
 onMounted(() => {
   load()
   timer = setInterval(load, 15000, true)
+  window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('scroll', onGlobalScroll, true)
+  window.addEventListener('resize', closeChartPopover)
 })
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
+  if (chartCloseTimer) clearTimeout(chartCloseTimer)
+  window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('scroll', onGlobalScroll, true)
+  window.removeEventListener('resize', closeChartPopover)
 })
 </script>
 
@@ -924,7 +1187,14 @@ onBeforeUnmount(() => {
                     />
                   </div>
                   <template v-if="nodeChart(provider, group, node)?.hasData">
-                    <div class="relative">
+                    <div
+                      class="relative cursor-crosshair"
+                      @pointermove="
+                        onChartPointerMove(provider, group, node, $event)
+                      "
+                      @pointerleave="scheduleChartClose"
+                      @click.stop="onChartClick(provider, group, node, $event)"
+                    >
                       <svg
                         :viewBox="`0 0 ${CHART_W} ${CHART_H}`"
                         class="h-[86px] w-full"
@@ -967,6 +1237,21 @@ onBeforeUnmount(() => {
                           stroke="currentColor"
                           stroke-opacity="0.12"
                           stroke-width="1"
+                          vector-effect="non-scaling-stroke"
+                        />
+                        <line
+                          v-if="
+                            hoverKey === chartKey(provider, group, node) &&
+                            hoverChartX != null
+                          "
+                          :x1="hoverChartX"
+                          :x2="hoverChartX"
+                          :y1="CHART_PAD_T"
+                          :y2="CHART_H - CHART_PAD_B"
+                          stroke="currentColor"
+                          stroke-opacity="0.4"
+                          stroke-width="1"
+                          stroke-dasharray="2 2"
                           vector-effect="non-scaling-stroke"
                         />
                         <path
@@ -1156,6 +1441,200 @@ onBeforeUnmount(() => {
       </div>
     </section>
   </div>
+
+  <Teleport to="body">
+    <div
+      v-if="hoverTarget"
+      class="fixed inset-0 z-[60] bg-black/40 md:hidden"
+      @click="closeChartPopover"
+    />
+    <div
+      v-if="hoverTarget"
+      ref="popoverRef"
+      class="chart-popover fixed z-[70] w-[390px] max-w-[calc(100vw-16px)] rounded-2xl border border-primary/30 bg-base-100/95 p-3 text-xs text-base-content shadow-2xl backdrop-blur"
+      :style="hoverPopoverStyle"
+      @mouseenter="cancelChartClose"
+      @mouseleave="scheduleChartClose"
+    >
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="truncate text-sm font-semibold">{{
+              hoverTarget.node.domain
+            }}</span>
+            <span
+              v-if="hoverTarget.node.is_current"
+              class="inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-primary-content"
+            >
+              <IconStar class="h-3 w-3" />
+              当前使用
+            </span>
+            <span
+              v-else
+              class="rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
+              :class="nodeStatus(hoverTarget.node).cls"
+            >
+              {{ nodeStatus(hoverTarget.node).text }}
+            </span>
+          </div>
+          <div
+            class="mt-0.5 truncate font-mono text-[10px] opacity-55"
+            :title="hoverTarget.node.name"
+          >
+            {{ hoverTarget.node.name }}
+          </div>
+          <div class="mt-1 text-[10px] opacity-55">
+            {{ hoverTarget.provider.provider }} · 出口 IP
+            {{ hoverTarget.group.ip }}
+          </div>
+        </div>
+        <button
+          class="btn btn-ghost whitespace-nowrap btn-xs"
+          @click="closeChartPopover"
+        >
+          关闭
+        </button>
+      </div>
+
+      <div class="mt-2 grid grid-cols-3 gap-1.5 text-center text-[10px]">
+        <div class="rounded-lg bg-base-200/70 p-1.5">
+          <div class="opacity-50">当前评分</div>
+          <div
+            class="font-mono text-sm font-semibold"
+            :class="scoreColor(hoverTarget.node.score)"
+          >
+            {{ fmtScore(hoverTarget.node.score) }}
+          </div>
+        </div>
+        <div class="rounded-lg bg-base-200/70 p-1.5">
+          <div class="opacity-50">当前延迟</div>
+          <div
+            class="font-mono text-sm font-semibold"
+            :class="delayTextClass(hoverTarget.node)"
+          >
+            {{ fmtMs(hoverTarget.node.median_ms) }}
+          </div>
+        </div>
+        <div class="rounded-lg bg-base-200/70 p-1.5">
+          <div class="opacity-50">最近成功</div>
+          <div class="font-mono text-sm font-semibold">
+            {{ hoverTarget.node.recent_ok ?? 0 }}/{{
+              hoverTarget.node.recent_total ?? 0
+            }}
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="hoverStats"
+        class="mt-2 grid grid-cols-3 gap-x-2 gap-y-1 rounded-xl bg-base-200/50 p-2 text-[10px]"
+      >
+        <div class="flex justify-between gap-1">
+          <span class="opacity-50">最低</span>
+          <span class="font-mono">{{ fmtMs(hoverStats.min_ms) }}</span>
+        </div>
+        <div class="flex justify-between gap-1">
+          <span class="opacity-50">平均</span>
+          <span class="font-mono">{{ fmtMs(hoverStats.avg_ms) }}</span>
+        </div>
+        <div class="flex justify-between gap-1">
+          <span class="opacity-50">最高</span>
+          <span class="font-mono">{{ fmtMs(hoverStats.max_ms) }}</span>
+        </div>
+        <div class="flex justify-between gap-1">
+          <span class="opacity-50">抖动</span>
+          <span class="font-mono">{{ hoverStats.jitter_ms ?? 0 }} ms</span>
+        </div>
+        <div class="flex justify-between gap-1">
+          <span class="opacity-50">成功率</span>
+          <span class="font-mono">{{ hoverStats.success_pct ?? 0 }}%</span>
+        </div>
+        <div class="flex justify-between gap-1">
+          <span class="opacity-50">样本</span>
+          <span class="font-mono">{{ hoverStats.sample_count ?? 0 }}</span>
+        </div>
+      </div>
+
+      <div
+        v-if="hoverEntry"
+        class="mt-2 rounded-xl border border-primary/25 bg-base-200/60 p-2"
+      >
+        <div
+          class="mb-1 flex items-center justify-between gap-2 text-[10px] opacity-65"
+        >
+          <span class="font-medium">{{ fmtPointTime(hoverEntry.ts) }}</span>
+          <span>该时间点</span>
+        </div>
+        <div
+          class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] sm:grid-cols-1"
+        >
+          <div
+            v-for="row in hoverPointRows"
+            :key="row.key"
+            class="flex items-center justify-between gap-2"
+          >
+            <span class="flex items-center gap-1.5">
+              <i
+                class="inline-block h-1.5 w-1.5 rounded-full"
+                :style="{ backgroundColor: row.color }"
+              />
+              {{ row.label }}
+            </span>
+            <span class="font-mono font-semibold">{{ row.value }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-2">
+        <div
+          class="mb-1 flex items-center justify-between text-[10px] opacity-60"
+        >
+          <span>最近测速时间线</span>
+          <span>{{ hoverRecent.length }} 条</span>
+        </div>
+        <div class="max-h-44 space-y-1 overflow-y-auto pr-1">
+          <div
+            v-for="(sample, idx) in hoverRecent"
+            :key="`${sample.ts}-${idx}`"
+            class="flex items-center gap-2 rounded-lg border border-base-content/5 bg-base-200/40 px-2 py-1 text-[10px]"
+          >
+            <span class="w-[82px] shrink-0 font-mono opacity-60">
+              {{ fmtSampleTime(sample.ts) }}
+            </span>
+            <span
+              class="w-[54px] shrink-0 text-right font-mono"
+              :class="
+                sample.ok
+                  ? sample.color === 'green'
+                    ? 'text-success'
+                    : sample.color === 'yellow'
+                      ? 'text-warning'
+                      : 'text-error'
+                  : 'text-error'
+              "
+            >
+              {{ sample.ok ? `${sample.delay} ms` : '失败' }}
+            </span>
+            <div
+              class="h-1.5 flex-1 overflow-hidden rounded-full bg-base-300/70"
+            >
+              <div
+                class="h-full rounded-full"
+                :class="colorBg(sample.color)"
+                :style="{ width: sampleBarWidth(sample) }"
+              />
+            </div>
+          </div>
+          <div
+            v-if="!hoverRecent.length"
+            class="rounded-lg border border-dashed border-base-content/15 p-2 text-center text-[10px] opacity-45"
+          >
+            暂无最近测速样本
+          </div>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -1198,5 +1677,23 @@ onBeforeUnmount(() => {
     color-mix(in oklab, white 22%, transparent) 0%,
     transparent 35%
   );
+}
+.chart-popover {
+  max-height: min(82vh, 560px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (max-width: 767px) {
+  .chart-popover {
+    left: 0 !important;
+    right: 0;
+    top: auto !important;
+    bottom: 0;
+    width: 100%;
+    max-width: none !important;
+    max-height: 84vh;
+    border-radius: 1rem 1rem 0 0;
+    padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
+  }
 }
 </style>

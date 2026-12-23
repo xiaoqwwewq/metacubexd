@@ -1053,6 +1053,10 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertEqual(
             data["nodes"][0]["history"]["delay_ms"][-1][1], 123
         )
+        self.assertEqual(len(data["nodes"][0]["recent_samples"]), 1)
+        self.assertEqual(data["nodes"][0]["recent_samples"][0]["delay"], 123)
+        self.assertEqual(data["nodes"][0]["stats"]["sample_count"], 1)
+        self.assertEqual(data["nodes"][0]["stats"]["success_pct"], 100.0)
         with self.assertRaises(ValueError):
             engine.egress_ip_history("NOPE", "1.1.1.1", 6)
         engine.db.close()
