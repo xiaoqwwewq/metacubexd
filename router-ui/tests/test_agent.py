@@ -196,6 +196,63 @@ class SetsTrafficTest(unittest.TestCase):
         self.assertEqual(engine.set_members(engine.get_set("manual")), {"c"})
         engine.db.close()
 
+    def test_provider_traffic_survives_node_rename(self):
+        import datetime
+
+        engine, _ = self.make_engine()
+        today = datetime.date.today().isoformat()
+        engine.db.add_traffic_daily(
+            today,
+            {"old-node": (100, 200), "new-node": (10, 20), "__KERNEL_TOTAL__": (999, 999)},
+            {"old-node": "p1", "new-node": "p1"},
+        )
+        engine.cfg.data["traffic_quotas"] = {
+            "provider:p1": {"daily_limit_gb": 5}
+        }
+        usage = engine.quota_usage("provider", "p1", "today")
+        self.assertAlmostEqual(
+            usage["used_gb"], round(330 / (1024.0 ** 3), 3), places=3
+        )
+        series = engine.db.traffic_series_by_provider(
+            "p1", today, today
+        )
+        self.assertEqual(len(series), 1)
+        up, down = engine.db.traffic_sum_by_provider("p1", today, today)
+        self.assertEqual((up, down), (110, 220))
+        self.assertEqual(
+            engine.quota_usage("provider", "p2", "today")["used_gb"], 0.0
+        )
+        engine.db.close()
+
+    def test_traffic_provider_backfill_matches_old_node_prefix(self):
+        import datetime
+
+        engine, _ = self.make_engine()
+        day = datetime.date.today().isoformat()
+        engine.db.add_traffic_daily(day, {"cf789-old-1": (100, 200)})
+        engine.db.add_traffic_daily(
+            day, {"cf789-old-2": (10, 20), "__KERNEL_TOTAL__": (999, 999)}
+        )
+        engine.providers = {
+            "cf789": {
+                "proxies": [
+                    {"name": "cf789-new-1"},
+                    {"name": "cf789-new-2"},
+                ]
+            }
+        }
+        engine.node_provider_map = engine._node_provider_map()
+        changed = engine._backfill_traffic_providers()
+        self.assertEqual(changed, 2)
+        up, down = engine.db.traffic_sum_by_provider("cf789", day, day)
+        self.assertEqual((up, down), (110, 220))
+        self.assertNotIn(
+            "__KERNEL_TOTAL__", engine._traffic_provider_aliases(
+                engine.node_provider_map
+            )
+        )
+        engine.db.close()
+
     def test_traffic_buckets_and_quota(self):
         engine, _ = self.make_engine()
         engine.db.add_traffic_daily("2026-12-17", {"a": (100, 200)})
@@ -1057,6 +1114,10 @@ class EgressAffinityTest(unittest.TestCase):
         self.assertEqual(data["nodes"][0]["recent_samples"][0]["delay"], 123)
         self.assertEqual(data["nodes"][0]["stats"]["sample_count"], 1)
         self.assertEqual(data["nodes"][0]["stats"]["success_pct"], 100.0)
+        self.assertEqual(data["nodes"][0]["stats"]["green_count"], 1)
+        self.assertEqual(data["nodes"][0]["stats"]["green_pct"], 100.0)
+        self.assertIn("avg_score", data["nodes"][0]["stats"])
+        self.assertIn("avg_stability", data["nodes"][0]["stats"])
         with self.assertRaises(ValueError):
             engine.egress_ip_history("NOPE", "1.1.1.1", 6)
         engine.db.close()

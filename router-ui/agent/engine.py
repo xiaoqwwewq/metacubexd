@@ -1989,6 +1989,7 @@ class Engine:
                 self.providers = providers
                 self.node_provider_map = self._node_provider_map()
                 self.last_provider_sync = now
+                self._backfill_traffic_providers()
             self.mihomo_ok = True
             try:
                 self.version = str(self.client.version().get("version", ""))
@@ -3396,7 +3397,14 @@ class Engine:
             start = end = datetime.date.today().isoformat()
             start_key = start
             current_key = start
-        node_up, node_down = self.traffic_bytes(nodes, period, reset_day)
+        if (scope_type or "").lower() == "provider":
+            # 用落库时记录的 provider 归属汇总，避免节点改名/换订阅后
+            # 历史流量从 provider 行消失。
+            node_up, node_down = self.db.traffic_sum_by_provider(
+                scope_name, start, end
+            )
+        else:
+            node_up, node_down = self.traffic_bytes(nodes, period, reset_day)
         kernel_up, kernel_down = self.db.traffic_sum(
             [KERNEL_TOTAL_KEY], start_key, end
         )
@@ -3510,6 +3518,47 @@ class Engine:
                 if name:
                     mapping[name] = pname
         return mapping
+
+    def _traffic_provider_aliases(self, provider_of):
+        aliases = {}
+        for pname in (self.providers or {}):
+            tokens = {}
+            for node, provider in provider_of.items():
+                if provider != pname:
+                    continue
+                token = str(node).split("-", 1)[0]
+                if token:
+                    tokens[token] = tokens.get(token, 0) + 1
+            if not tokens:
+                continue
+            top = max(tokens, key=tokens.get)
+            if pname == top or pname.startswith(top) or top.startswith(pname):
+                aliases[top] = pname
+        return aliases
+
+    def _backfill_traffic_providers(self):
+        """把历史 traffic_daily 行补上 provider，免受节点改名/换订阅影响。"""
+        try:
+            provider_of = self.node_provider_map or self._node_provider_map()
+            if not provider_of:
+                return 0
+            aliases = self._traffic_provider_aliases(provider_of)
+            pending = self.db.traffic_unattributed_nodes()
+            assignments = {}
+            for node in pending:
+                if not node or node.startswith("__") or is_builtin(node):
+                    continue
+                provider = provider_of.get(node)
+                if not provider:
+                    provider = aliases.get(str(node).split("-", 1)[0])
+                if provider:
+                    assignments[node] = provider
+            if not assignments:
+                return 0
+            return self.db.backfill_traffic_provider(assignments)
+        except Exception as exc:
+            self.last_error = "traffic_provider_backfill: %s" % exc
+            return 0
 
     def refresh_connections(self, force=False):
         now = time.time()
@@ -3631,7 +3680,7 @@ class Engine:
                     kernel_delta[0],
                     kernel_delta[1],
                 ]
-            self.db.add_traffic_daily(today, node_delta)
+            self.db.add_traffic_daily(today, node_delta, provider_of)
             if prev_state is None or prev_state.get("day") != today:
                 self.db.set_traffic_kernel(today, kernel_today[0], kernel_today[1])
             else:
@@ -5654,12 +5703,27 @@ class Engine:
                 )
             else:
                 jitter = 0
+            color_counts = {"green": 0, "yellow": 0, "red": 0}
+            for row in rows:
+                delay = int(sample_ok_delay(row) or 0)
+                if delay and delay <= green_max:
+                    color_counts["green"] += 1
+                elif delay and delay <= yellow_max:
+                    color_counts["yellow"] += 1
+                else:
+                    color_counts["red"] += 1
+
+            def _series_avg(points):
+                vals = [float(v) for _, v in points]
+                return round(sum(vals) / len(vals), 1) if vals else None
+
+            total_rows = len(rows)
             stats = {
-                "sample_count": len(rows),
+                "sample_count": total_rows,
                 "success_count": len(ok_delays),
                 "success_pct": (
-                    round(100.0 * len(ok_delays) / len(rows), 1)
-                    if rows
+                    round(100.0 * len(ok_delays) / total_rows, 1)
+                    if total_rows
                     else 0
                 ),
                 "min_ms": min(ok_delays) if ok_delays else None,
@@ -5670,6 +5734,26 @@ class Engine:
                 ),
                 "max_ms": max(ok_delays) if ok_delays else None,
                 "jitter_ms": jitter,
+                "avg_score": _series_avg(history["total"]),
+                "avg_stability": _series_avg(history["stability"]),
+                "green_count": color_counts["green"],
+                "yellow_count": color_counts["yellow"],
+                "red_count": color_counts["red"],
+                "green_pct": (
+                    round(100.0 * color_counts["green"] / total_rows, 1)
+                    if total_rows
+                    else 0
+                ),
+                "yellow_pct": (
+                    round(100.0 * color_counts["yellow"] / total_rows, 1)
+                    if total_rows
+                    else 0
+                ),
+                "red_pct": (
+                    round(100.0 * color_counts["red"] / total_rows, 1)
+                    if total_rows
+                    else 0
+                ),
             }
             out.append(
                 {

@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS traffic_daily (
   node TEXT NOT NULL,
   up INTEGER DEFAULT 0,
   down INTEGER DEFAULT 0,
+  provider TEXT DEFAULT '',
   PRIMARY KEY (day, node)
 );
 CREATE INDEX IF NOT EXISTS idx_traffic_day ON traffic_daily(day);
@@ -211,6 +212,19 @@ class DB:
             if "emergency_switches" not in gcols:
                 self.conn.execute(
                     "ALTER TABLE group_state ADD COLUMN emergency_switches TEXT DEFAULT '[]'"
+                )
+        except Exception:
+            pass
+        try:
+            tcols = {
+                row[1]
+                for row in self.conn.execute(
+                    "PRAGMA table_info(traffic_daily)"
+                ).fetchall()
+            }
+            if "provider" not in tcols:
+                self.conn.execute(
+                    "ALTER TABLE traffic_daily ADD COLUMN provider TEXT DEFAULT ''"
                 )
         except Exception:
             pass
@@ -585,11 +599,18 @@ class DB:
             return [dict(r) for r in cur.fetchall()]
 
     # ---- traffic -------------------------------------------------------
-    def add_traffic_daily(self, day, node_deltas):
+    def add_traffic_daily(self, day, node_deltas, provider_of=None):
         if not node_deltas:
             return
+        provider_of = provider_of or {}
         rows = [
-            (day, node, int(up), int(down))
+            (
+                day,
+                node,
+                int(up),
+                int(down),
+                str(provider_of.get(node) or ""),
+            )
             for node, (up, down) in node_deltas.items()
             if node
         ]
@@ -597,12 +618,62 @@ class DB:
             return
         with self.lock:
             self.conn.executemany(
-                "INSERT INTO traffic_daily (day, node, up, down) VALUES (?,?,?,?)"
+                "INSERT INTO traffic_daily (day, node, up, down, provider)"
+                " VALUES (?,?,?,?,?)"
                 " ON CONFLICT(day, node) DO UPDATE SET"
-                " up = up + excluded.up, down = down + excluded.down",
+                " up = up + excluded.up, down = down + excluded.down,"
+                " provider = CASE WHEN excluded.provider != ''"
+                " THEN excluded.provider ELSE provider END",
                 rows,
             )
             self.conn.commit()
+
+    def traffic_unattributed_nodes(self):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT DISTINCT node FROM traffic_daily"
+                " WHERE COALESCE(provider, '') = ''"
+            )
+            return [row[0] for row in cur.fetchall() if row[0]]
+
+    def backfill_traffic_provider(self, assignments):
+        if not assignments:
+            return 0
+        rows = [
+            (str(provider), str(node))
+            for node, provider in assignments.items()
+            if node and provider
+        ]
+        if not rows:
+            return 0
+        with self.lock:
+            cur = self.conn.executemany(
+                "UPDATE traffic_daily SET provider = ?"
+                " WHERE node = ? AND COALESCE(provider, '') = ''",
+                rows,
+            )
+            self.conn.commit()
+            return cur.rowcount or 0
+
+    def traffic_sum_by_provider(self, provider, start_day, end_day):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT COALESCE(SUM(up),0) AS up, COALESCE(SUM(down),0) AS down"
+                " FROM traffic_daily WHERE day>=? AND day<=? AND provider=?",
+                (start_day, end_day, str(provider or "")),
+            )
+            row = cur.fetchone()
+            return int(row["up"] or 0), int(row["down"] or 0)
+
+    def traffic_series_by_provider(self, provider, start_day, end_day):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT day, SUM(up) AS up, SUM(down) AS down"
+                " FROM traffic_daily WHERE day>=? AND day<=? AND provider=?"
+                " GROUP BY day ORDER BY day",
+                (start_day, end_day, str(provider or "")),
+            )
+            return [dict(r) for r in cur.fetchall()]
 
     def traffic_sum(self, nodes, start_day, end_day):
         nodes = [n for n in nodes if n]

@@ -594,12 +594,13 @@ def make_handler(engine, static_dir):
                             import datetime as _dt
 
                             start = end = _dt.date.today().isoformat()
-                        return self._json(
-                            {
-                                "usage": usage,
-                                "series": engine.db.traffic_series(nodes, start, end),
-                            }
-                        )
+                        if scope_type == "provider":
+                            series = engine.db.traffic_series_by_provider(
+                                scope_name, start, end
+                            )
+                        else:
+                            series = engine.db.traffic_series(nodes, start, end)
+                        return self._json({"usage": usage, "series": series})
                 if path == "/api/metrics":
                     keys = list(query.get("key") or [])
                     for item in query.get("keys") or []:
