@@ -123,6 +123,11 @@ const CHART_PAD_L = 8
 const CHART_PAD_R = 8
 const CHART_PAD_T = 6
 const CHART_PAD_B = 8
+const BIG_W = 500
+const BIG_H = 220
+const BIG_PAD_X = 8
+const BIG_PAD_T = 10
+const BIG_PAD_B = 10
 
 function groupKey(provider: ProviderBlock, group: IpGroup) {
   return `${provider.group}|${group.ip}`
@@ -335,6 +340,127 @@ function nodeChart(provider: ProviderBlock, group: IpGroup, node: EgressNode) {
   return chartDataMap.value[chartKey(provider, group, node)] || null
 }
 
+function buildBigChart(hist: any) {
+  if (!hist) return { hasData: false, maxDelay: 100, ticks: [], timeline: [] }
+  const h = hist.history || {}
+  const scoreKeys = ['total', 'latency', 'stability', 'success']
+  const seriesArrays = {
+    total: finiteTimestampPoints(h.total).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    latency: finiteTimestampPoints(h.latency).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    stability: finiteTimestampPoints(h.stability).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    success: finiteTimestampPoints(h.success).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+    delay_ms: finiteTimestampPoints(h.delay_ms).map((p: any) => [
+      Number(p[0]),
+      Number(p[1]),
+    ]),
+  }
+  const timestamps: number[] = []
+  for (const key of [...scoreKeys, 'delay_ms']) {
+    for (const point of seriesArrays[key as keyof typeof seriesArrays]) {
+      timestamps.push(point[0])
+    }
+  }
+  if (!timestamps.length) {
+    return { hasData: false, maxDelay: 100, ticks: [], timeline: [] }
+  }
+  const minTs = Math.min(...timestamps)
+  let maxTs = Math.max(...timestamps)
+  if (maxTs <= minTs) maxTs = minTs + 1
+  const delayValues = seriesArrays.delay_ms
+    .map((point: number[]) => point[1])
+    .filter((value: number) => value > 0)
+    .sort((a: number, b: number) => a - b)
+  const p90 = delayValues.length
+    ? delayValues[Math.floor((delayValues.length - 1) * 0.9)]
+    : 0
+  const maxDelay = Math.max(100, Math.ceil(p90 / 100) * 100)
+  const plotW = BIG_W - BIG_PAD_X * 2
+  const plotH = BIG_H - BIG_PAD_T - BIG_PAD_B
+
+  function pointsOf(series: number[][], maxVal: number) {
+    return series.map((point: number[]) => {
+      const ts = point[0]
+      const value = Math.max(0, Math.min(maxVal, point[1]))
+      return {
+        x: BIG_PAD_X + ((ts - minTs) / (maxTs - minTs)) * plotW,
+        y: BIG_PAD_T + (1 - value / maxVal) * plotH,
+        value,
+        ts,
+      }
+    })
+  }
+
+  function pathOf(series: number[][], maxVal: number) {
+    return pointsOf(series, maxVal)
+      .map(
+        (pt: any, index: number) =>
+          `${index === 0 ? 'M' : 'L'}${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`,
+      )
+      .join(' ')
+  }
+
+  function nearestValue(series: number[][], ts: number) {
+    let best: number | null = null
+    let bestDiff = Number.POSITIVE_INFINITY
+    for (const point of series) {
+      const diff = Math.abs(point[0] - ts)
+      if (diff < bestDiff) {
+        bestDiff = diff
+        best = point[1]
+      }
+    }
+    return bestDiff <= 600000 ? best : null
+  }
+
+  const timeline = Array.from(new Set(timestamps))
+    .sort((a, b) => a - b)
+    .map((ts) => ({
+      ts,
+      total: nearestValue(seriesArrays.total, ts),
+      latency: nearestValue(seriesArrays.latency, ts),
+      stability: nearestValue(seriesArrays.stability, ts),
+      success: nearestValue(seriesArrays.success, ts),
+      delay_ms: nearestValue(seriesArrays.delay_ms, ts),
+    }))
+
+  const tickCount = 5
+  const ticks = Array.from({ length: tickCount }, (_, index) => {
+    const ts = minTs + ((maxTs - minTs) * index) / (tickCount - 1)
+    return {
+      ts,
+      x: BIG_PAD_X + (plotW * index) / (tickCount - 1),
+    }
+  })
+
+  return {
+    hasData: true,
+    minTs,
+    maxTs,
+    maxDelay,
+    timeline,
+    ticks,
+    pathTotal: pathOf(seriesArrays.total, 100),
+    pathLatency: pathOf(seriesArrays.latency, 100),
+    pathStability: pathOf(seriesArrays.stability, 100),
+    pathSuccess: pathOf(seriesArrays.success, 100),
+    pathDelay: pathOf(seriesArrays.delay_ms, maxDelay),
+    totalDots: pointsOf(seriesArrays.total, 100),
+    delayDots: pointsOf(seriesArrays.delay_ms, maxDelay),
+  }
+}
+
 const hoverTarget = ref<{
   provider: ProviderBlock
   group: IpGroup
@@ -364,11 +490,46 @@ const hoverHistory = computed(() =>
       )
     : null,
 )
-const hoverRecent = computed(() => {
-  const rows = hoverHistory.value?.recent_samples || []
-  return [...rows].reverse()
-})
 const hoverStats = computed(() => hoverHistory.value?.stats || null)
+const bigChart = computed(() =>
+  hoverHistory.value ? buildBigChart(hoverHistory.value) : null,
+)
+const bigHoverX = computed(() => {
+  const chart = bigChart.value
+  const entry = hoverEntry.value
+  if (!chart?.hasData || !entry) return null
+  const plotW = BIG_W - BIG_PAD_X * 2
+  return (
+    BIG_PAD_X +
+    ((entry.ts - chart.minTs) / Math.max(1, chart.maxTs - chart.minTs)) * plotW
+  )
+})
+const bigHoverDots = computed(() => {
+  const chart = bigChart.value
+  const entry = hoverEntry.value
+  if (!chart?.hasData || !entry || bigHoverX.value == null) return []
+  const plotH = BIG_H - BIG_PAD_T - BIG_PAD_B
+  const yFor = (value: number, maxVal: number) =>
+    BIG_PAD_T + (1 - Math.max(0, Math.min(maxVal, value)) / maxVal) * plotH
+  const dots: { key: string; x: number; y: number; color: string }[] = []
+  if (entry.total != null) {
+    dots.push({
+      key: 'total',
+      x: bigHoverX.value,
+      y: yFor(Number(entry.total), 100),
+      color: '#facc15',
+    })
+  }
+  if (entry.delay_ms != null) {
+    dots.push({
+      key: 'delay',
+      x: bigHoverX.value,
+      y: yFor(Number(entry.delay_ms), chart.maxDelay),
+      color: '#38bdf8',
+    })
+  }
+  return dots
+})
 const hoverPopoverStyle = computed(() => ({
   left: `${hoverClient.value.x}px`,
   top: `${hoverClient.value.y}px`,
@@ -434,8 +595,8 @@ function positionChartPopover(clientX: number, clientY: number) {
     hoverClient.value = { x: 0, y: 0 }
     return
   }
-  const width = 390
-  const height = Math.min(560, window.innerHeight - 16)
+  const width = Math.min(620, window.innerWidth - 16)
+  const height = Math.min(640, window.innerHeight - 16)
   let left = clientX + 18
   if (left + width > window.innerWidth - 8) left = clientX - width - 18
   left = Math.max(8, Math.min(left, window.innerWidth - width - 8))
@@ -503,6 +664,53 @@ function onChartClick(
   updateChartHover(provider, group, node, event)
 }
 
+function updateBigChartHover(event: MouseEvent | PointerEvent) {
+  if (!hoverTarget.value) return
+  const chart = bigChart.value
+  if (!chart?.hasData || !chart.timeline?.length) return
+  const target = event.currentTarget as HTMLElement | null
+  if (!target) return
+  const rect = target.getBoundingClientRect()
+  if (!rect.width) return
+  const xView = ((event.clientX - rect.left) / rect.width) * BIG_W
+  const plotW = BIG_W - BIG_PAD_X * 2
+  const ratio = Math.max(
+    0,
+    Math.min(1, (xView - BIG_PAD_X) / Math.max(1, plotW)),
+  )
+  const ts = chart.minTs + ratio * (chart.maxTs - chart.minTs)
+  let entry = chart.timeline[0]
+  let bestDiff = Number.POSITIVE_INFINITY
+  for (const item of chart.timeline) {
+    const diff = Math.abs(item.ts - ts)
+    if (diff < bestDiff) {
+      bestDiff = diff
+      entry = item
+    }
+  }
+  if (!entry) return
+  cancelChartClose()
+  hoverEntry.value = entry
+  const { provider, group, node } = hoverTarget.value
+  const small = nodeChart(provider, group, node)
+  if (small?.hasData) {
+    const smallPlotW = CHART_W - CHART_PAD_L - CHART_PAD_R
+    hoverChartX.value =
+      CHART_PAD_L +
+      ((entry.ts - small.minTs) / Math.max(1, small.maxTs - small.minTs)) *
+        smallPlotW
+  }
+}
+
+function onBigPointerMove(event: PointerEvent) {
+  if (event.pointerType === 'touch') return
+  updateBigChartHover(event)
+}
+
+function onBigClick(event: MouseEvent) {
+  updateBigChartHover(event)
+}
+
 function onGlobalKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') closeChartPopover()
 }
@@ -528,20 +736,12 @@ function fmtPointTime(ts: number) {
   return `${date.getMonth() + 1}月${date.getDate()}日 周${week} ${hh}:${mm}`
 }
 
-function fmtSampleTime(tsSeconds: number) {
-  if (!tsSeconds) return '--'
-  const date = new Date(Number(tsSeconds) * 1000)
-  const mm = String(date.getMonth() + 1).padStart(2, '0')
-  const dd = String(date.getDate()).padStart(2, '0')
+function fmtTickTime(ts: number) {
+  if (!ts) return '--'
+  const date = new Date(ts)
   const hh = String(date.getHours()).padStart(2, '0')
-  const mi = String(date.getMinutes()).padStart(2, '0')
-  const ss = String(date.getSeconds()).padStart(2, '0')
-  return `${mm}-${dd} ${hh}:${mi}:${ss}`
-}
-
-function sampleBarWidth(sample: any) {
-  if (!sample?.ok || !sample.delay) return '100%'
-  return `${Math.max(8, Math.min(100, Number(sample.delay) / 6))}%`
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
 }
 
 async function load(silent = false) {
@@ -1451,7 +1651,7 @@ onBeforeUnmount(() => {
     <div
       v-if="hoverTarget"
       ref="popoverRef"
-      class="chart-popover fixed z-[70] w-[390px] max-w-[calc(100vw-16px)] rounded-2xl border border-primary/30 bg-base-100/95 p-3 text-xs text-base-content shadow-2xl backdrop-blur"
+      class="chart-popover fixed z-[70] w-[620px] max-w-[calc(100vw-16px)] rounded-2xl border border-primary/30 bg-base-100/95 p-3 text-xs text-base-content shadow-2xl backdrop-blur"
       :style="hoverPopoverStyle"
       @mouseenter="cancelChartClose"
       @mouseleave="scheduleChartClose"
@@ -1585,52 +1785,204 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="mt-2">
+      <div
+        class="mt-2 rounded-xl border border-base-content/10 bg-base-200/50 p-2"
+      >
         <div
-          class="mb-1 flex items-center justify-between text-[10px] opacity-60"
+          class="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] opacity-65"
         >
-          <span>最近测速时间线</span>
-          <span>{{ hoverRecent.length }} 条</span>
+          <span class="font-medium">近 6 小时详细组合图</span>
+          <span v-if="hoverEntry" class="font-mono">
+            {{ fmtPointTime(hoverEntry.ts) }}
+          </span>
         </div>
-        <div class="max-h-44 space-y-1 overflow-y-auto pr-1">
-          <div
-            v-for="(sample, idx) in hoverRecent"
-            :key="`${sample.ts}-${idx}`"
-            class="flex items-center gap-2 rounded-lg border border-base-content/5 bg-base-200/40 px-2 py-1 text-[10px]"
-          >
-            <span class="w-[82px] shrink-0 font-mono opacity-60">
-              {{ fmtSampleTime(sample.ts) }}
-            </span>
-            <span
-              class="w-[54px] shrink-0 text-right font-mono"
-              :class="
-                sample.ok
-                  ? sample.color === 'green'
-                    ? 'text-success'
-                    : sample.color === 'yellow'
-                      ? 'text-warning'
-                      : 'text-error'
-                  : 'text-error'
-              "
-            >
-              {{ sample.ok ? `${sample.delay} ms` : '失败' }}
-            </span>
+        <template v-if="bigChart?.hasData">
+          <div class="flex items-stretch gap-1">
             <div
-              class="h-1.5 flex-1 overflow-hidden rounded-full bg-base-300/70"
+              class="flex w-7 shrink-0 flex-col justify-between py-1 text-right text-[9px] opacity-45"
             >
+              <span>100</span>
+              <span>75</span>
+              <span>50</span>
+              <span>25</span>
+              <span>0</span>
+            </div>
+            <div class="min-w-0 flex-1">
+              <svg
+                :viewBox="`0 0 ${BIG_W} ${BIG_H}`"
+                class="h-[210px] w-full cursor-crosshair sm:h-[250px]"
+                preserveAspectRatio="none"
+                role="img"
+                :aria-label="`${hoverTarget.node.domain} 近 6 小时详细组合图`"
+                @pointermove="onBigPointerMove"
+                @click.stop="onBigClick"
+              >
+                <line
+                  v-for="level in [100, 75, 50, 25, 0]"
+                  :key="`h${level}`"
+                  :x1="BIG_PAD_X"
+                  :x2="BIG_W - BIG_PAD_X"
+                  :y1="
+                    BIG_PAD_T +
+                    (1 - level / 100) * (BIG_H - BIG_PAD_T - BIG_PAD_B)
+                  "
+                  :y2="
+                    BIG_PAD_T +
+                    (1 - level / 100) * (BIG_H - BIG_PAD_T - BIG_PAD_B)
+                  "
+                  stroke="currentColor"
+                  :stroke-opacity="level === 0 || level === 100 ? 0.22 : 0.12"
+                  stroke-width="1"
+                  :stroke-dasharray="
+                    level === 0 || level === 100 ? undefined : '3 3'
+                  "
+                  vector-effect="non-scaling-stroke"
+                />
+                <line
+                  v-for="tick in bigChart.ticks"
+                  :key="`v${tick.ts}`"
+                  :x1="tick.x"
+                  :x2="tick.x"
+                  :y1="BIG_PAD_T"
+                  :y2="BIG_H - BIG_PAD_B"
+                  stroke="currentColor"
+                  stroke-opacity="0.1"
+                  stroke-width="1"
+                  stroke-dasharray="2 3"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  v-if="bigChart.pathLatency"
+                  :d="bigChart.pathLatency"
+                  fill="none"
+                  stroke="#a78bfa"
+                  stroke-width="1.2"
+                  stroke-dasharray="2 3"
+                  opacity="0.9"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  v-if="bigChart.pathStability"
+                  :d="bigChart.pathStability"
+                  fill="none"
+                  stroke="#34d399"
+                  stroke-width="1.2"
+                  stroke-dasharray="2 3"
+                  opacity="0.9"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  v-if="bigChart.pathSuccess"
+                  :d="bigChart.pathSuccess"
+                  fill="none"
+                  stroke="#fb923c"
+                  stroke-width="1.2"
+                  stroke-dasharray="2 3"
+                  opacity="0.9"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  v-if="bigChart.pathDelay"
+                  :d="bigChart.pathDelay"
+                  fill="none"
+                  stroke="#38bdf8"
+                  stroke-width="1.8"
+                  opacity="0.95"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  v-if="bigChart.pathTotal"
+                  :d="bigChart.pathTotal"
+                  fill="none"
+                  stroke="#facc15"
+                  stroke-width="2"
+                  vector-effect="non-scaling-stroke"
+                />
+                <circle
+                  v-for="(pt, idx) in (bigChart.totalDots || []).slice(-80)"
+                  :key="`bt${idx}`"
+                  :cx="pt.x"
+                  :cy="pt.y"
+                  r="2.1"
+                  fill="#facc15"
+                />
+                <circle
+                  v-for="(pt, idx) in (bigChart.delayDots || []).slice(-80)"
+                  :key="`bd${idx}`"
+                  :cx="pt.x"
+                  :cy="pt.y"
+                  r="1.7"
+                  fill="#38bdf8"
+                />
+                <line
+                  v-if="bigHoverX != null"
+                  :x1="bigHoverX"
+                  :x2="bigHoverX"
+                  :y1="BIG_PAD_T"
+                  :y2="BIG_H - BIG_PAD_B"
+                  stroke="currentColor"
+                  stroke-opacity="0.5"
+                  stroke-width="1.2"
+                  stroke-dasharray="3 2"
+                  vector-effect="non-scaling-stroke"
+                />
+                <circle
+                  v-for="dot in bigHoverDots"
+                  :key="`dot-${dot.key}`"
+                  :cx="dot.x"
+                  :cy="dot.y"
+                  r="4"
+                  :fill="dot.color"
+                  stroke="white"
+                  stroke-width="1.2"
+                />
+              </svg>
               <div
-                class="h-full rounded-full"
-                :class="colorBg(sample.color)"
-                :style="{ width: sampleBarWidth(sample) }"
-              />
+                class="mt-1 flex justify-between gap-1 text-[9px] opacity-45"
+              >
+                <span v-for="tick in bigChart.ticks" :key="tick.ts">
+                  {{ fmtTickTime(tick.ts) }}
+                </span>
+              </div>
+            </div>
+            <div
+              class="flex w-11 shrink-0 flex-col justify-between py-1 text-left font-mono text-[9px] text-sky-300/75"
+            >
+              <span>{{ bigChart.maxDelay }}ms</span>
+              <span>{{ Math.round(bigChart.maxDelay / 2) }}ms</span>
+              <span>0ms</span>
             </div>
           </div>
           <div
-            v-if="!hoverRecent.length"
-            class="rounded-lg border border-dashed border-base-content/15 p-2 text-center text-[10px] opacity-45"
+            class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[9px] opacity-65"
           >
-            暂无最近测速样本
+            <span class="inline-flex items-center gap-1">
+              <i class="inline-block h-1.5 w-1.5 rounded-full bg-[#facc15]" />
+              总分
+            </span>
+            <span class="inline-flex items-center gap-1">
+              <i class="inline-block h-1.5 w-1.5 rounded-full bg-[#a78bfa]" />
+              延迟分
+            </span>
+            <span class="inline-flex items-center gap-1">
+              <i class="inline-block h-1.5 w-1.5 rounded-full bg-[#34d399]" />
+              稳定性分
+            </span>
+            <span class="inline-flex items-center gap-1">
+              <i class="inline-block h-1.5 w-1.5 rounded-full bg-[#fb923c]" />
+              成功率
+            </span>
+            <span class="inline-flex items-center gap-1">
+              <i class="inline-block h-1.5 w-1.5 rounded-full bg-[#38bdf8]" />
+              延迟ms
+            </span>
           </div>
+        </template>
+        <div
+          v-else
+          class="flex h-[210px] items-center justify-center text-[10px] opacity-45"
+        >
+          暂无足够历史数据绘制详细组合图
         </div>
       </div>
     </div>
@@ -1679,7 +2031,7 @@ onBeforeUnmount(() => {
   );
 }
 .chart-popover {
-  max-height: min(82vh, 560px);
+  max-height: min(86vh, 660px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
