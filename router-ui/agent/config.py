@@ -124,6 +124,7 @@ DEFAULT_CONFIG = {
         "snapshots_days": 3,
         "cf_days": 30,
         "connection_days": 3,
+        "passive_days": 14,
     },
     "node_stats": {
         "enabled": True,
@@ -142,6 +143,23 @@ DEFAULT_CONFIG = {
         "retry_times": 3,
         "retry_backoff_sec": [1, 2, 4],
         "accounts": [],
+    },
+    "passive_traffic": {
+        "enabled": True,
+        "interval_sec": 1.0,
+        "busy_loadavg": 6.0,
+        "busy_interval_sec": 5.0,
+        "min_active_mbps": 0.5,
+        "stall_mbps": 0.2,
+        "max_connections": 4000,
+        "recent_seconds": 180,
+        "store_days": 14,
+        "exclude_hosts": [
+            "www.gstatic.com",
+            "connectivitycheck.gstatic.com",
+            "cp.cloudflare.com",
+        ],
+        "exclude_node_prefixes": ["__probe_", "__rep_"],
     },
     "connections": {
         "load_penalty": {

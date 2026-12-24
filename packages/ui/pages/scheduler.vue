@@ -20,6 +20,7 @@ import ConfigDiagnostics from '~/components/scheduler/ConfigDiagnostics.vue'
 import LatencyHeatmap from '~/components/scheduler/LatencyHeatmap.vue'
 import NodeStatsPanel from '~/components/scheduler/NodeStatsPanel.vue'
 import OverviewPanel from '~/components/scheduler/OverviewPanel.vue'
+import PassiveTrafficPanel from '~/components/scheduler/PassiveTrafficPanel.vue'
 import RecommendPanel from '~/components/scheduler/RecommendPanel.vue'
 import ResearchPanel from '~/components/scheduler/ResearchPanel.vue'
 import ResourcesPanel from '~/components/scheduler/ResourcesPanel.vue'
@@ -189,6 +190,7 @@ function applyUiPrefs() {
     'nodestats',
     'resources',
     'cfgroups',
+    'passive',
     'overview',
     'charts',
     'rules2',
@@ -236,6 +238,7 @@ const activeTab = ref<
   | 'nodestats'
   | 'resources'
   | 'cfgroups'
+  | 'passive'
   | 'overview'
   | 'charts'
   | 'rules2'
@@ -253,6 +256,7 @@ const tabs = [
   { key: 'nodestats', label: '节点统计' },
   { key: 'resources', label: '资源' },
   { key: 'cfgroups', label: 'CF 同 IP 分组' },
+  { key: 'passive', label: '流量观测' },
   { key: 'overview', label: '总览' },
   { key: 'charts', label: '图表' },
   { key: 'rules2', label: '规则画布' },
@@ -2504,6 +2508,11 @@ onBeforeUnmount(() => {
     <!-- Research tab -->
     <template v-if="activeTab === 'research'">
       <ResearchPanel />
+    </template>
+
+    <!-- Passive traffic observation tab -->
+    <template v-if="activeTab === 'passive'">
+      <PassiveTrafficPanel />
     </template>
 
     <!-- Overview tab -->

@@ -155,6 +155,28 @@ CREATE TABLE IF NOT EXISTS cf_history (
   PRIMARY KEY (ts, account)
 );
 CREATE INDEX IF NOT EXISTS idx_cf_history_account_ts ON cf_history(account, ts);
+
+CREATE TABLE IF NOT EXISTS passive_minute (
+  ts_minute INTEGER NOT NULL,
+  node TEXT NOT NULL,
+  provider TEXT DEFAULT '',
+  up INTEGER DEFAULT 0,
+  down INTEGER DEFAULT 0,
+  active_secs INTEGER DEFAULT 0,
+  idle_secs INTEGER DEFAULT 0,
+  stall_secs INTEGER DEFAULT 0,
+  conns INTEGER DEFAULT 0,
+  new_conns INTEGER DEFAULT 0,
+  sessions INTEGER DEFAULT 0,
+  peak_mbps REAL DEFAULT 0,
+  avg_mbps REAL DEFAULT 0,
+  p50_mbps REAL DEFAULT 0,
+  p90_mbps REAL DEFAULT 0,
+  p10_mbps REAL DEFAULT 0,
+  PRIMARY KEY (ts_minute, node)
+);
+CREATE INDEX IF NOT EXISTS idx_passive_minute_ts ON passive_minute(ts_minute);
+CREATE INDEX IF NOT EXISTS idx_passive_minute_node_ts ON passive_minute(node, ts_minute);
 """
 
 
@@ -783,6 +805,62 @@ class DB:
             cur = self.conn.execute(q, [int(since)] + nodes)
             return [dict(r) for r in cur.fetchall()]
 
+    # ---- passive traffic observation ------------------------------------
+    def upsert_passive_minute(self, rows):
+        if not rows:
+            return 0
+        with self.lock:
+            cur = self.conn.executemany(
+                "INSERT INTO passive_minute"
+                " (ts_minute, node, provider, up, down, active_secs, idle_secs,"
+                "  stall_secs, conns, new_conns, sessions, peak_mbps, avg_mbps,"
+                "  p50_mbps, p90_mbps, p10_mbps)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(ts_minute, node) DO UPDATE SET"
+                " provider=excluded.provider, up=excluded.up, down=excluded.down,"
+                " active_secs=excluded.active_secs, idle_secs=excluded.idle_secs,"
+                " stall_secs=excluded.stall_secs, conns=excluded.conns,"
+                " new_conns=excluded.new_conns, sessions=excluded.sessions,"
+                " peak_mbps=excluded.peak_mbps, avg_mbps=excluded.avg_mbps,"
+                " p50_mbps=excluded.p50_mbps, p90_mbps=excluded.p90_mbps,"
+                " p10_mbps=excluded.p10_mbps",
+                rows,
+            )
+            self.conn.commit()
+            return cur.rowcount
+
+    def passive_minutes(self, since, until=None, nodes=None, limit=300000):
+        since = int(since or 0)
+        q = "SELECT * FROM passive_minute WHERE ts_minute>=?"
+        params = [since]
+        if until is not None:
+            q += " AND ts_minute<?"
+            params.append(int(until))
+        if nodes:
+            nodes = [n for n in nodes if n]
+            if not nodes:
+                return []
+            q += " AND node IN (%s)" % ",".join("?" for _ in nodes)
+            params.extend(nodes)
+        q += " ORDER BY ts_minute ASC, node ASC LIMIT ?"
+        params.append(int(limit))
+        with self.lock:
+            cur = self.conn.execute(q, params)
+            return [dict(r) for r in cur.fetchall()]
+
+    def passive_window(self, nodes, start, end):
+        nodes = [n for n in (nodes or []) if n]
+        if not nodes:
+            return []
+        q = (
+            "SELECT * FROM passive_minute WHERE ts_minute>=? AND ts_minute<?"
+            " AND node IN (%s) ORDER BY ts_minute ASC"
+            % ",".join("?" for _ in nodes)
+        )
+        with self.lock:
+            cur = self.conn.execute(q, [int(start), int(end)] + nodes)
+            return [dict(r) for r in cur.fetchall()]
+
     def cf_get_stats(self):
         with self.lock:
             cur = self.conn.execute("SELECT * FROM cf_account_stats")
@@ -874,7 +952,7 @@ class DB:
             return [dict(r) for r in cur.fetchall()]
 
     # ---- retention -----------------------------------------------------
-    def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3, cf_days=30, connection_days=3):
+    def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3, cf_days=30, connection_days=3, passive_days=14):
         now = int(time.time())
         deleted = {}
         with self.lock:
@@ -920,6 +998,11 @@ class DB:
                 (now - int(connection_days) * 86400,),
             )
             deleted["connection_minute"] = cur.rowcount or 0
+            cur = self.conn.execute(
+                "DELETE FROM passive_minute WHERE ts_minute < ?",
+                (now - int(passive_days) * 86400,),
+            )
+            deleted["passive_minute"] = cur.rowcount or 0
             self.conn.commit()
         self.checkpoint("TRUNCATE")
         vacuumed = False
@@ -935,6 +1018,7 @@ class DB:
                 ("decisions", "ts"),
                 ("cf_history", "ts"),
                 ("connection_minute", "ts_minute"),
+                ("passive_minute", "ts_minute"),
                 ("notify_log", "ts"),
             )
             while cap > 0 and self.total_size_bytes() > cap:
@@ -1014,6 +1098,7 @@ class DB:
                     "selections",
                     "traffic_daily",
                     "provider_snapshot",
+                    "passive_minute",
                 ):
                     try:
                         row = self.conn.execute(

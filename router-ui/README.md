@@ -184,3 +184,17 @@ chmod +x /etc/init.d/router-ui
 - 规则指标新增：`provider_connections`、`set_connections`、`connections_new_5m`、`connections_avg_5m`、`cf_requests_today`、`cf_used_pct`、`cf_remaining_pct`、`cf_request_rate_5m`、`cf_errors_today`、`cf_data_age_sec`、`cf_data_fresh`；CF 陈旧时额度类指标返回空，不触发规则。
 - 设置接口对 CF Token 脱敏；配置导出默认不含 CF Token；留空保存保留原 Token。
 - 资源页新增“CF 账户与连接负载”卡片区（账户配置/测试/状态/进度条/请求曲线/连接曲线/负载惩罚配置）；推荐、研究、日志显示负载扣分。
+
+## 被动流量观测（v24，只读采集）
+
+- 只读轮询 mihomo `/connections`（默认 1 秒一次；loadavg 超过阈值时退到 5 秒），按连接累计字节做增量，计算每秒速率，按分钟汇总写入 `agent.db` 的 `passive_minute` 表。
+- 采集线程由 `passive_traffic.enabled` 控制，默认开启；不主动测速、不修改 mihomo 配置、不参与调度决策。
+- 已排除探测器流量：`__probe_*`/`__rep_*` 节点与 `www.gstatic.com` 等探测 host；内置策略（DIRECT/REJECT 等）不计入。
+- 记录字段：节点、提供商、上行/下行字节、活跃秒、空闲秒、低速秒、最大连接数、新连接数、会话数、峰值/平均/p50/p90/p10 Mbps。
+- 配置：`passive_traffic.{enabled,interval_sec,busy_loadavg,busy_interval_sec,min_active_mbps,stall_mbps,max_connections,recent_seconds,exclude_hosts,exclude_node_prefixes}`；保留天数 `database.passive_days`（默认 14）。
+- 接口：
+  - `GET /api/passive/live`：当前实时总速率、节点实时速率、Top 活跃连接、最近约 3 分钟序列。
+  - `GET /api/passive/overview?hours=24`：节点排行；CF 按优选域名/proxy IP/组合汇总；最近切换前后 5 分钟对照。
+  - `GET /api/passive/series?node=<节点>&hours=6`：单节点分钟级序列。
+- 前端：「智能调度」新增「流量观测」页签（`PassiveTrafficPanel.vue`），展示实时速率、活跃连接、节点排行、CF 域名/IP/组合汇总与切换对照；每 2 秒刷新实时，15 秒刷新汇总。
+- 说明：`p50/p90` 是分钟级均值的活跃秒加权近似；样本少时标注“样本少”，不据此改变调度。

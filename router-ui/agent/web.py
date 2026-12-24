@@ -142,6 +142,7 @@ def make_handler(engine, static_dir):
                 ("database", "decisions_days", "决策日志保留（天）", 1, 180),
                 ("database", "cf_days", "CF 统计历史保留（天）", 1, 365),
                 ("database", "connection_days", "连接统计保留（天）", 1, 60),
+                ("database", "passive_days", "被动流量统计保留（天）", 1, 90),
             ]
             for section, key, label, low, high in checks:
                 block = patch.get(section)
@@ -460,6 +461,17 @@ def make_handler(engine, static_dir):
                     return self._json(
                         {"account": account, "since": since, "history": rows}
                     )
+                if path == "/api/passive/live":
+                    return self._json(engine.passive_live())
+                if path == "/api/passive/overview":
+                    hours = int((query.get("hours") or ["24"])[0] or 24)
+                    with engine.lock:
+                        payload = engine.passive_overview(hours=hours)
+                    return self._json(payload)
+                if path == "/api/passive/series":
+                    node = (query.get("node") or [""])[0]
+                    hours = int((query.get("hours") or ["6"])[0] or 6)
+                    return self._json(engine.passive_series(node, hours=hours))
                 if path == "/api/connections/stats":
                     scope_type = (query.get("scope_type") or ["provider"])[0]
                     scope_name = (query.get("scope_name") or [""])[0]
@@ -1011,6 +1023,7 @@ def make_handler(engine, static_dir):
                         snapshots_days=dbc.get("snapshots_days", 3),
                         cf_days=dbc.get("cf_days", 30),
                         connection_days=dbc.get("connection_days", 3),
+                        passive_days=dbc.get("passive_days", 14),
                     )
                     if body.get("vacuum"):
                         try:
