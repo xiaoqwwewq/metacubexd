@@ -1119,6 +1119,7 @@ function ensureForms() {
       snapshots_days: 3,
       cf_days: 30,
       connection_days: 3,
+      passive_days: 14,
     }
   }
   if (!settings.value.node_stats) {
@@ -1136,6 +1137,9 @@ function ensureForms() {
   }
   if (settings.value.database.connection_days === undefined) {
     settings.value.database.connection_days = 3
+  }
+  if (settings.value.database.passive_days === undefined) {
+    settings.value.database.passive_days = 14
   }
   if (!settings.value.ui) {
     settings.value.ui = { rule_preview_refresh_sec: 15 }
@@ -1401,6 +1405,7 @@ async function saveSettings() {
       snapshots_days: Number(s.database?.snapshots_days ?? 3),
       cf_days: Number(s.database?.cf_days ?? 30),
       connection_days: Number(s.database?.connection_days ?? 3),
+      passive_days: Number(s.database?.passive_days ?? 14),
     },
     node_stats: {
       enabled: !!s.node_stats?.enabled,
@@ -4837,6 +4842,19 @@ onBeforeUnmount(() => {
                 />
                 <span class="text-[11px] text-base-content/40">
                   1–60；按分钟聚合的连接负载历史保留天数
+                </span>
+              </label>
+              <label class="flex flex-col gap-1">
+                被动流量统计保留（天）
+                <input
+                  v-model.number="settings.database.passive_days"
+                  type="number"
+                  min="1"
+                  max="90"
+                  class="input-bordered input w-20 input-xs"
+                />
+                <span class="text-[11px] text-base-content/40">
+                  1–90；流量观测页签的分钟级节点吞吐历史保留天数
                 </span>
               </label>
             </div>
