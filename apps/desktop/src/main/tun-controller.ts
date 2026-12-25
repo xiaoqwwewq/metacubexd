@@ -33,11 +33,16 @@ export type PersistFn = (state: {
   stack?: string
 }) => Promise<void>
 
-export interface TunControllerOptions {
+export interface TunConfigActions {
   /** Inject the `tun:` block (setSection in the real impl). */
   injectTun: InjectTunFn
   /** Remove the `tun:` block. */
   removeTun: RemoveTunFn
+}
+
+export interface TunControllerOptions extends TunConfigActions {
+  /** A restart changes the runtime file only, including failed launches. */
+  restartConfig?: TunConfigActions
   /** Relaunch as the unprivileged sidecar. */
   startSidecar: StartSidecarFn
   /** Relaunch with TUN privilege (helper / elevation in the real impl). */
@@ -77,15 +82,17 @@ export interface TunControllerOptions {
  * propagate untouched (no silent swallowing).
  */
 export interface DesktopTunController extends TunController {
+  /** Quitting releases the tunnel without changing the next launch preference. */
+  disable: (reason?: 'quit') => Promise<void>
   /** Restart the current owner atomically with respect to user mode changes. */
   restart: () => Promise<void>
+  recover: (reset: () => Promise<void>) => Promise<void>
 }
 
 export function createTunController(
   opts: TunControllerOptions,
 ): DesktopTunController {
   const {
-    injectTun,
     removeTun,
     startSidecar,
     startPrivileged,
@@ -108,16 +115,23 @@ export function createTunController(
 
   // Shared teardown so uninstall() can reuse the exact disable sequence without
   // depending on `this` through the agent's controller delegate. Idempotent.
-  async function disableImpl(): Promise<void> {
-    if (state.mode === 'sidecar') return
+  async function disableImpl(
+    reset?: () => Promise<void>,
+    reason?: 'quit',
+  ): Promise<void> {
+    if (state.mode === 'sidecar' && !reset) return
     await stopKernel()
-    await removeTun()
+    // A restart cleans only the runtime file. Recovery can replace it entirely.
+    await (reset ?? removeTun)()
     await startSidecar()
     state = { enabled: false, mode: 'sidecar' }
-    if (persist) await persist(state)
+    if (reason !== 'quit' && persist) await persist(state)
   }
 
-  async function enableImpl({ stack }: { stack: string }): Promise<void> {
+  async function enableImpl(
+    { stack }: { stack: string },
+    writer: TunConfigActions = opts,
+  ): Promise<void> {
     // Idempotent: already in TUN -> no redundant stop/inject/relaunch.
     if (state.mode === 'tun') return
 
@@ -130,7 +144,7 @@ export function createTunController(
 
     await stopKernel()
     try {
-      await injectTun(buildTunConfig({ stack }))
+      await writer.injectTun(buildTunConfig({ stack }))
       await startPrivileged()
     } catch (err) {
       // startPrivileged (elevation / helper install / privileged spawn) or
@@ -139,7 +153,7 @@ export function createTunController(
       // offline ("backend stops working"). Undo the injected `tun:` block and
       // relaunch the unprivileged sidecar so traffic flows again. Best-effort:
       // a recovery failure must never mask the original error. (#2149)
-      await removeTun().catch(() => {})
+      await writer.removeTun().catch(() => {})
       await startSidecar().catch(() => {})
       throw err
     }
@@ -150,13 +164,16 @@ export function createTunController(
 
   const controller: DesktopTunController = {
     enable: (options) => transition(() => enableImpl(options)),
-    disable: () => transition(disableImpl),
+    disable: (reason) => transition(() => disableImpl(undefined, reason)),
+    recover: (reset) => transition(() => disableImpl(reset)),
     restart: () =>
       transition(async () => {
         if (state.mode === 'tun') {
           const stack = state.stack ?? 'mixed'
-          await disableImpl()
-          await enableImpl({ stack })
+          // Both legs of the handoff must leave the saved profile untouched.
+          const writer = opts.restartConfig ?? opts
+          await disableImpl(writer.removeTun)
+          await enableImpl({ stack }, writer)
         } else {
           await stopKernel()
           await startSidecar()

@@ -258,10 +258,26 @@ app's behalf. Enabling TUN therefore prompts for **administrator authorization**
 the first time (the OS elevation dialog). Activate a profile before enabling
 TUN. The helper persists across sessions, so later enables normally reuse it.
 
+Enable **Restore TUN mode at launch** in the desktop settings to resume the
+last active TUN stack on the next launch with an installed helper. Quitting
+still releases the tunnel. Switching TUN off before quitting cancels restore.
+
 The app waits briefly for the helper to become ready. If an existing helper
 cannot be reached or uses an incompatible protocol, the app attempts one repair;
 this can request administrator authorization again. If activation fails, the
 app removes the TUN settings and attempts to restart the normal proxy backend.
+
+On the **Profiles** page, turn on **Use this profile’s TUN route exclusions**
+only for a trusted local or remote profile. It is off by default. The next
+time TUN starts, the Desktop App takes only `tun.route-exclude-address` from
+the composed profile and validates the result with the Kernel. Excluded
+addresses bypass TUN. A subscription refresh or local override can change
+the list. The desktop still controls the stack, automatic routing and DNS
+hijacking.
+
+The choice stays on this device. Copies and new imports start with it off.
+Turning the option off takes effect on the next TUN start and leaves the
+saved list intact.
 
 > The helper is installed by an unsigned app. Confirm that you downloaded the
 > app from the official release page before approving its administrator prompt.
@@ -426,6 +442,10 @@ dashboard gains a **profile manager**:
   completion and validation.
 - **Activate** a profile to compose it, validate it with `mihomo -t`, and restart
   the kernel only after validation succeeds.
+
+During a scheduled refresh, the Desktop App keeps saved TUN edits in your
+Profile. The running Kernel still uses the desktop TUN defaults and the stack
+you selected.
 
 Schema diagnostics are advisory and never block saving. Activation's
 `mihomo -t` check is the final validation, and the kernel restarts only after it

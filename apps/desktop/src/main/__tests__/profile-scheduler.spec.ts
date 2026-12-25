@@ -2,12 +2,13 @@ import type { MihomoSupervisor } from '@metacubexd/agent/types'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createProfileStore } from '@metacubexd/agent'
+import { buildTunConfig, createProfileStore } from '@metacubexd/agent'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parse, stringify } from 'yaml'
 import { createDesktopProfileScheduler } from '../profile-scheduler'
 import { createTunConfigWriter } from '../tun-config'
 import { createTunController } from '../tun-controller'
+import { runtimeTunConfig } from '../tun-runtime'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -15,7 +16,7 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true })
 })
 
-async function fixture() {
+async function fixture(useExclusions?: boolean) {
   const homeDir = await mkdtemp(join(tmpdir(), 'mcxd-desktop-refresh-'))
   directories.push(homeDir)
   const activeConfigPath = join(homeDir, 'config.yaml')
@@ -51,10 +52,16 @@ async function fixture() {
       return state
     }),
   } as unknown as MihomoSupervisor
-  const writeSection = createTunConfigWriter({ profiles, activeConfigPath })
+  const writeSection = createTunConfigWriter({
+    profiles,
+    activeConfigPath,
+    routeExclusions: () => useExclusions,
+    validate: supervisor.validate,
+  })
   const controller = createTunController({
     injectTun: (value) => writeSection('tun', value),
     removeTun: () => writeSection('tun', null),
+    restartConfig: runtimeTunConfig(writeSection),
     stopKernel: async () => {
       stopReached()
       await stopGate
@@ -159,6 +166,25 @@ describe('desktop scheduled subscription refresh', () => {
     )
   })
 
+  it('replaces and drops opted-in routes on refresh without writing an overlay', async () => {
+    const f = await fixture(true)
+    await f.controller.enable({ stack: 'gvisor' })
+    for (const routes of [['192.0.2.0/24'], ['2001:db8::/32'], undefined]) {
+      const content = stringify({ tun: { 'route-exclude-address': routes } })
+      f.setSubscription(content)
+      f.notify.mockClear()
+      await f.tick()
+      expect(f.notify).toHaveBeenCalledWith(
+        'Subscription updated',
+        expect.any(String),
+      )
+      const active = parse(await readFile(f.activeConfigPath, 'utf8'))
+      expect(active.tun['route-exclude-address']).toEqual(routes)
+      expect(await f.profiles.read(f.profile.id)).toBe(content)
+      expect(await f.profiles.list()).toHaveLength(1)
+    }
+  })
+
   it('retains the running config and reports a failed validation', async () => {
     const f = await fixture()
     f.setSubscription('mode: bad\n')
@@ -193,9 +219,32 @@ describe('desktop scheduled subscription refresh', () => {
     expect(await f.profiles.getSection(f.profile.id, 'secret')).toBeNull()
   })
 
+  it('keeps saved TUN edits separate from a scheduled kernel restart', async () => {
+    const f = await fixture()
+    await f.controller.enable({ stack: 'gvisor' })
+    const saved = { mtu: 1380, 'route-exclude-address': ['192.0.2.0/24'] }
+    await f.profiles.setSection(f.profile.id, 'tun', saved)
+    const before = await f.profiles.compose(f.profile.id)
+
+    // Even an unchanged download used to replace these edits with defaults.
+    await f.tick()
+
+    expect(f.notify).toHaveBeenCalledWith(
+      'Subscription updated',
+      expect.any(String),
+    )
+    expect(await f.profiles.compose(f.profile.id)).toEqual(before)
+    expect(await f.profiles.getSection(f.profile.id, 'tun')).toEqual(saved)
+    const active = parse(await readFile(f.activeConfigPath, 'utf8'))
+    expect(active.tun).toEqual(buildTunConfig({ stack: 'gvisor' }))
+    expect(f.isPrivileged()).toBe(true)
+  })
+
   it('reports a failed TUN restoration and leaves its recovered sidecar usable', async () => {
     const f = await fixture()
     await f.controller.enable({ stack: 'gvisor' })
+    const saved = { mtu: 1420 }
+    await f.profiles.setSection(f.profile.id, 'tun', saved)
     f.failPrivileged()
     f.setSubscription('mode: global\n')
     await f.tick()
@@ -205,6 +254,10 @@ describe('desktop scheduled subscription refresh', () => {
       enabled: false,
       mode: 'sidecar',
     })
+    expect(await f.profiles.getSection(f.profile.id, 'tun')).toEqual(saved)
+    expect(
+      parse(await readFile(f.activeConfigPath, 'utf8')),
+    ).not.toHaveProperty('tun')
     expect(f.notify).toHaveBeenCalledWith(
       'Subscription update failed',
       'privileged start failed',

@@ -17,17 +17,17 @@ catalog:
   '@nuxtjs/i18n': ^10.8.0
   '@nuxtjs/tailwindcss': ^6.14.0
   '@pinia/nuxt': ^1.0.3
-  '@playwright/test': ^1.65.2
+  '@playwright/test': ^1.66.0
   '@prettier/plugin-oxc': ^0.2.4
-  '@tabler/icons-vue': ^3.55.0
+  '@tabler/icons-vue': ^3.57.0
   '@tailwindcss/typography': ^0.5.20
   '@tailwindcss/vite': ^4.3.5
-  '@tanstack/vue-query': ^5.108.6
-  '@tanstack/vue-virtual': ^3.13.58
+  '@tanstack/vue-query': ^5.108.7
+  '@tanstack/vue-virtual': ^3.13.60
   '@types/byte-size': ^8.1.2
   '@types/d3': ^7.4.3
   '@types/markdown-it': ^14.2.0
-  '@types/node': ^26.6.11
+  '@types/node': ^26.6.12
   '@types/sortablejs': ^1.15.9
   '@vite-pwa/nuxt': ^2.0.5
   '@vitest/coverage-v8': ^5.1.2
@@ -39,10 +39,10 @@ catalog:
   d3: ^7.9.2
   daisyui: ^5.8.3
   dayjs: ^1.11.23
-  electron: ^45.6.1
+  electron: ^45.7.0
   electron-builder: ^26.18.0
   electron-vite: ^6.0.0
-  eslint: ^10.16.0
+  eslint: ^10.17.0
   eslint-plugin-format: ^2.0.1
   # NEW-SUBSYSTEM deps (consumed by the future agent/server/desktop packages
   # in plans 02-05, NOT by packages/ui). These are brand-new catalog entries
@@ -54,8 +54,8 @@ catalog:
   h3: ^1.15.11
   highcharts: ^13.1.1
   husky: ^9.1.7
-  jsdom: ^31.0.1
-  ky: ^2.2.0
+  jsdom: ^31.2.0
+  ky: ^2.3.0
   lint-staged: ^17.7.0
   markdown-it: ^15.0.3
   match-sorter: ^8.3.2
@@ -76,9 +76,9 @@ catalog:
   monaco-editor: 0.52.2
   monaco-yaml: ^5.5.1
   nitropack: ^2.14.0
-  nuxt: 4.7.1
+  nuxt: ^4.7.1
   pinia: ^4.1.0
-  playwright: ^1.65.2
+  playwright: ^1.66.0
   prettier: ^3.10.2
   prettier-plugin-tailwindcss: ^0.8.1
   sort-package-json: ^4.1.0
@@ -89,51 +89,12 @@ catalog:
   # UI uses the TypeScript 6 API alias for vue-tsc and typescript-eslint.
   typescript: ^7.0.2
   uqr: ^0.1.2
-  vite: 8.4.1
+  vite: ^8.4.5
   vitest: ^5.1.2
   vue: ^3.5.47
-  vue-router: ^5.6.1
-  vue-sonner: ^2.0.9
+  vue-router: ^5.7.1
+  vue-sonner: ^2.1.0
   vue-tsc: ^3.4.1
   yaml: ^2.9.1
 
 neverBuiltDependencies: []
-
-# overrides MUST live only at the workspace root (pnpm 10/11). This is the
-# merge of OLD package.json#pnpm.overrides + the OLD workspace override.
-# CONFLICT RESOLUTION (see spec §2): the old package.json pinned
-# vite: 8.4.1 in BOTH dependencies and pnpm.overrides, but the old
-# pnpm-workspace.yaml override 'vite: npm:rolldown-vite@latest' WON at install
-# time — the project already runs on rolldown-vite. Keep ONLY rolldown-vite
-# here; drop the 8.0.16 pin. (The 8.0.16 entry survives in the catalog above
-# only as the plain `vite` dependency version for any package that lists it;
-# the override below remaps it to rolldown-vite at resolution time, exactly as
-# today.)
-overrides:
-  '@isaacs/brace-expansion': '>=5.0.1'
-  '@nuxt/devtools-kit': 3.2.4
-  'brace-expansion@^1': '>=1.1.15'
-  'brace-expansion@^2': '>=2.1.1'
-  defu: 6.1.7
-  diff: '>=9.0.0'
-  # Dependabot transitive-vuln patches. Scoped per major so the bump stays
-  # within the resolved line (no cross-major API breakage). esbuild's vuln
-  # range is 0.27.3–0.28.0; the unrelated 0.25.12 (< floor) is left untouched.
-  'esbuild@0.27': 0.28.1
-  'esbuild@0.28': 0.28.1
-  'js-yaml@4': ^4.2.0
-  koa: '>=3.2.1'
-  node-forge: '>=1.4.0'
-  picomatch: '>=4.0.4'
-  rollup: '>=4.60.4'
-  serialize-javascript: '>=7.0.5'
-  'srvx@0': '>=0.11.16 <1'
-  tar: '>=7.5.15'
-  'undici@6': ^6.27.0
-  'undici@7': ^7.28.0
-  # Pin the exact rolldown-vite version (was '@latest'). @latest is a moving
-  # target — only the lockfile kept a fresh install from pulling a newer pre-1.0
-  # rolldown-vite that could silently change electron-vite's main/helper
-  # bundling. Bump deliberately, as a reviewed change.
-  vite: 'npm:rolldown-vite@7.3.1'
-  yaml: '>=2.9.0'

@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.281.1](https://github.com/MetaCubeX/metacubexd/compare/v1.281.0...v1.281.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ui:** activate dashboard cache before reloading after upgrade ([#2325](https://github.com/MetaCubeX/metacubexd/issues/2325)) ([4220417](https://github.com/MetaCubeX/metacubexd/commit/4220417a54bd468a1f4a09aa91fd7320225de3cd))
+
+## [1.281.0](https://github.com/MetaCubeX/metacubexd/compare/v1.280.4...v1.281.0) (2026-12-21)
+
+
+### Features
+
+* **desktop:** opt into TUN route exclusions per profile ([#2322](https://github.com/MetaCubeX/metacubexd/issues/2322)) ([e31663b](https://github.com/MetaCubeX/metacubexd/commit/e31663b1baae40ba3a6d252a1aa3733220e1c755)), refs [#2321](https://github.com/MetaCubeX/metacubexd/issues/2321)
+
+
+### Bug Fixes
+
+* **desktop:** preserve saved TUN edits across kernel restarts ([#2319](https://github.com/MetaCubeX/metacubexd/issues/2319)) ([32f7387](https://github.com/MetaCubeX/metacubexd/commit/32f73873e1a91b40818c316d3a8908c5f7e0b0b1))
+* **desktop:** remember the active TUN stack on normal quit ([#2320](https://github.com/MetaCubeX/metacubexd/issues/2320)) ([72160ce](https://github.com/MetaCubeX/metacubexd/commit/72160ce512240dac4372d3bf21c5914a9b4cb240))
+
+## [1.280.4](https://github.com/MetaCubeX/metacubexd/compare/v1.280.3...v1.280.4) (2026-12-20)
+
+
+### Bug Fixes
+
+* **ui:** hide unset rule statistics timestamps ([#2317](https://github.com/MetaCubeX/metacubexd/issues/2317)) ([695477d](https://github.com/MetaCubeX/metacubexd/commit/695477d773ea5d140658da6f1cb0f9fccd74a614))
+
+## [1.280.3](https://github.com/MetaCubeX/metacubexd/compare/v1.280.2...v1.280.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **desktop:** restore Overview and Connections when the TUN helper owns Mihomo ([#2315](https://github.com/MetaCubeX/metacubexd/issues/2315)) ([40c759b](https://github.com/MetaCubeX/metacubexd/commit/40c759b05d606190da712c4a1de3b8ccc662ef1f))
+
 ## [1.280.2](https://github.com/MetaCubeX/metacubexd/compare/v1.280.1...v1.280.2) (2026-12-14)
 
 
