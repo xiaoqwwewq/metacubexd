@@ -12,7 +12,27 @@ import re
 import threading
 import time
 
-CF_NODE_RE = re.compile(r"^(cf456|cf789)-(.+?)-(\d+\.\d+\.\d+\.\d+)$")
+# 默认账户前缀；实际运行时由 cloudflare.accounts 的 name 动态生成。
+ACCOUNT_PREFIXES = ("cf456", "cf789")
+_CF_RE_CACHE = {}
+
+
+def cf_account_re(accounts=None):
+    """账户前缀正则，从 cloudflare.accounts 的 name 生成（无配置时用默认）。"""
+    names = tuple(str(a).strip() for a in (accounts or []) if str(a).strip())
+    if not names:
+        names = ACCOUNT_PREFIXES
+    rx = _CF_RE_CACHE.get(names)
+    if rx is None:
+        rx = re.compile(
+            r"^(%s)-(.+?)-(\d+\.\d+\.\d+\.\d+)$"
+            % "|".join(re.escape(n) for n in names)
+        )
+        _CF_RE_CACHE[names] = rx
+    return rx
+
+
+CF_NODE_RE = cf_account_re()
 BUILTIN_NODES = {
     "DIRECT",
     "REJECT",
@@ -23,8 +43,8 @@ BUILTIN_NODES = {
 }
 
 
-def parse_cf_node(node):
-    m = CF_NODE_RE.match(node or "")
+def parse_cf_node(node, accounts=None):
+    m = cf_account_re(accounts).match(node or "")
     if not m:
         return None
     return {"account": m.group(1), "domain": m.group(2), "ip": m.group(3)}

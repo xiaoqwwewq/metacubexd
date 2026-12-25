@@ -5,6 +5,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from . import access as access_mod
 from .config import DEFAULT_CONFIG, deep_merge
 from .configcenter import (
     ARRAY_TEMPLATES,
@@ -14,20 +15,156 @@ from .configcenter import (
     ConfigCenter,
 )
 from .rules import METRICS, OPERATORS, validate_rule
+from .version import AGENT_VERSION
+
+
+GET_ROUTES = {
+    "/api/cf/history": "_get_api_cf_history",
+    "/api/cf/status": "_get_api_cf_status",
+    "/api/config-center/diff": "_get_api_config_center_diff",
+    "/api/config-center/export": "_get_api_config_center_export",
+    "/api/config-center/file": "_get_api_config_center_file",
+    "/api/config-center/overview": "_get_api_config_center_overview",
+    "/api/config-center/profile": "_get_api_config_center_profile",
+    "/api/config-center/schema": "_get_api_config_center_schema",
+    "/api/config/export": "_get_api_config_export",
+    "/api/connections/stats": "_get_api_connections_stats",
+    "/api/db/stats": "_get_api_db_stats",
+    "/api/decisions": "_get_api_decisions",
+    "/api/diagnostic": "_get_api_diagnostic",
+    "/api/diagnostics/config": "_get_api_diagnostics_config",
+    "/api/egress/groups": "_get_api_egress_groups",
+    "/api/egress/history": "_get_api_egress_history",
+    "/api/egress/meta": "_get_api_egress_meta",
+    "/api/export/pack": "_get_api_export_pack",
+    "/api/groups": "_get_api_groups",
+    "/api/health": "_get_api_health",
+    "/api/health/overview": "_get_api_health_overview",
+    "/api/metrics": "_get_api_metrics",
+    "/api/node-stats/node": "_get_api_node_stats_node",
+    "/api/node-stats/overview": "_get_api_node_stats_overview",
+    "/api/nodes": "_get_api_nodes",
+    "/api/notify-log": "_get_api_notify_log",
+    "/api/overview": "_get_api_overview",
+    "/api/passive/live": "_get_api_passive_live",
+    "/api/passive/overview": "_get_api_passive_overview",
+    "/api/passive/series": "_get_api_passive_series",
+    "/api/providers": "_get_api_providers",
+    "/api/recommendations": "_get_api_recommendations",
+    "/api/resources": "_get_api_resources",
+    "/api/rules": "_get_api_rules",
+    "/api/samples": "_get_api_samples",
+    "/api/selections": "_get_api_selections",
+    "/api/sets": "_get_api_sets",
+    "/api/settings": "_get_api_settings",
+    "/api/status": "_get_api_status",
+    "/api/storage": "_get_api_storage",
+    "/api/traffic": "_get_api_traffic",
+}
+
+POST_ROUTES = {
+    "/api/cf/refresh": "_post_api_cf_refresh",
+    "/api/cf/test": "_post_api_cf_test",
+    "/api/config-center/apply": "_post_api_config_center_apply",
+    "/api/config-center/apply-restart": "_post_api_config_center_apply",
+    "/api/config-center/cleanup": "_post_api_config_center_cleanup",
+    "/api/config-center/create": "_post_api_config_center_create",
+    "/api/config-center/delete": "_post_api_config_center_delete",
+    "/api/config-center/import": "_post_api_config_center_import",
+    "/api/config-center/restore": "_post_api_config_center_restore",
+    "/api/config-center/save": "_post_api_config_center_save",
+    "/api/config-center/validate": "_post_api_config_center_validate",
+    "/api/config-center/workdraft": "_post_api_config_center_workdraft",
+    "/api/config-center/workdraft/discard": "_post_api_config_center_workdraft_discard",
+    "/api/config/import": "_post_api_config_import",
+    "/api/db/backup": "_post_api_db_backup",
+    "/api/db/prune": "_post_api_db_prune",
+    "/api/egress/switch": "_post_api_egress_switch",
+    "/api/manual-switch": "_post_api_manual_switch",
+    "/api/node-stats/export": "_post_api_node_stats_export",
+    "/api/node-stats/query": "_post_api_node_stats_query",
+    "/api/pool": "_post_api_pool",
+    "/api/pool/switch-best": "_post_api_pool_switch_best",
+    "/api/probe": "_post_api_probe",
+    "/api/research": "_post_api_research",
+    "/api/restart": "_post_api_restart",
+    "/api/resume": "_post_api_resume",
+    "/api/rules": "_post_api_rules",
+    "/api/rules/preview": "_post_api_rules_preview",
+    "/api/rules/preview-all": "_post_api_rules_preview_all",
+    "/api/rules/test": "_post_api_rules_test",
+    "/api/sets": "_post_api_sets",
+    "/api/sets/preview": "_post_api_sets_preview",
+    "/api/settings": "_post_api_settings",
+    "/api/telegram/test": "_post_api_telegram_test",
+    "/api/tick": "_post_api_tick",
+    "/api/unfreeze": "_post_api_unfreeze",
+}
 
 
 def make_handler(engine, static_dir):
     center = ConfigCenter(engine)
     class Handler(BaseHTTPRequestHandler):
-        server_version = "router-ui/0.1"
+        server_version = "router-ui/%s" % AGENT_VERSION
 
         def log_message(self, fmt, *args):
             return
 
         def _cors(self):
-            self.send_header("Access-Control-Allow-Origin", "*")
+            cfg = self._access_cfg()
+            origin = ""
+            try:
+                origin = self.headers.get("Origin") or ""
+            except Exception:
+                origin = ""
+            if cfg.get("cors_any_origin"):
+                self.send_header("Access-Control-Allow-Origin", "*")
+            elif origin and access_mod.origin_allowed(origin, cfg):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+
+        def _access_cfg(self):
+            router = (engine.cfg.data or {}).get("router") or {}
+            cfg = router.get("access")
+            return cfg if isinstance(cfg, dict) else {}
+
+        def _client_ip(self):
+            try:
+                return access_mod.parse_ip(self.client_address[0])
+            except Exception:
+                return None
+
+        def _guard(self):
+            """Application-level ACL: LAN + loopback only, plus Host allow-list."""
+            cfg = self._access_cfg()
+            ip = self._client_ip()
+            try:
+                local_nets = access_mod.local_networks()
+            except Exception:
+                local_nets = []
+            allowed, reason = access_mod.client_allowed(ip, cfg, local_nets=local_nets)
+            if not allowed:
+                print("router-ui: deny %s %s (%s)" % (ip, self.command, reason))
+                self._json({"error": reason, "source": str(ip or "")}, 403)
+                return False
+            host = ""
+            try:
+                host = self.headers.get("Host") or ""
+            except Exception:
+                host = ""
+            if not access_mod.host_allowed(host, cfg):
+                print("router-ui: deny host %r (%s)" % (self.path, host))
+                self._json(
+                    {
+                        "error": "拒绝访问：Host 头不是 IP 或内网名称（防 DNS 重绑定）",
+                        "host": host,
+                    },
+                    403,
+                )
+                return False
+            return True
 
         def _json(self, obj, status=200):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -144,6 +281,36 @@ def make_handler(engine, static_dir):
                 ("database", "connection_days", "连接统计保留（天）", 1, 60),
                 ("database", "passive_days", "被动流量统计保留（天）", 1, 90),
             ]
+            router = patch.get("router")
+            if isinstance(router, dict) and isinstance(router.get("access"), dict):
+                acc = router["access"]
+                for key, label in (
+                    ("allow_networks", "允许网段"),
+                    ("deny_networks", "拒绝网段"),
+                ):
+                    values = acc.get(key)
+                    if values is None:
+                        continue
+                    if not isinstance(values, list):
+                        return "访问控制 %s 必须是数组" % label
+                    for item in values:
+                        if not access_mod.valid_network(item):
+                            return "访问控制 %s 含非法网段：%s" % (label, item)
+                hosts = acc.get("allowed_hosts")
+                if hosts is not None:
+                    if not isinstance(hosts, list):
+                        return "访问控制 允许的 Host 必须是数组"
+                    for item in hosts:
+                        text = str(item or "").strip()
+                        if not text:
+                            continue
+                        if "/" in text or " " in text:
+                            return "访问控制 允许的 Host 只能填域名：%s" % text
+                if acc.get("allow_public"):
+                    return (
+                        "出于安全，设置接口不允许开启“允许公网访问”；"
+                        "如确需，请手工编辑 config.json 的 router.access.allow_public"
+                    )
             for section, key, label, low, high in checks:
                 block = patch.get(section)
                 if not isinstance(block, dict) or key not in block:
@@ -402,401 +569,22 @@ def make_handler(engine, static_dir):
             return None
 
         def do_OPTIONS(self):
+            if not self._guard():
+                return
             self.send_response(204)
             self._cors()
             self.end_headers()
 
         def do_GET(self):
+            if not self._guard():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
             try:
-                if path == "/api/health":
-                    return self._json({"ok": True, "ts": int(time.time())})
-                if path == "/api/status":
-                    with engine.lock:
-                        return self._json(engine.status())
-                if path == "/api/groups":
-                    with engine.lock:
-                        return self._json(engine.group_summary())
-                if path == "/api/nodes":
-                    recent = int((query.get("recent") or ["0"])[0] or 0)
-                    with engine.lock:
-                        return self._json(engine.node_summary(recent=recent))
-                if path == "/api/decisions":
-                    limit = int((query.get("limit") or ["200"])[0])
-                    group_name = (query.get("group") or [None])[0]
-                    return self._json(engine.db.list_decisions(limit, group_name))
-                if path == "/api/samples":
-                    node = (query.get("node") or [None])[0]
-                    nodes_raw = (query.get("nodes") or [None])[0]
-                    since = int((query.get("since") or ["0"])[0])
-                    limit = int((query.get("limit") or ["5000"])[0])
-                    if nodes_raw:
-                        nodes = [n for n in nodes_raw.split(",") if n]
-                        return self._json(
-                            engine.db.samples_series_multi(
-                                nodes=nodes, since=since, limit=limit
-                            )
-                        )
-                    return self._json(
-                        engine.db.samples_series(node=node, since=since, limit=limit)
-                    )
-                if path == "/api/settings":
-                    return self._json(self._sanitize(engine.cfg.data))
-                if path == "/api/health/overview":
-                    with engine.lock:
-                        return self._json(engine.health_summary())
-                if path == "/api/cf/status":
-                    with engine.lock:
-                        return self._json(engine.cf_status())
-                if path == "/api/cf/history":
-                    account = (query.get("account") or [""])[0]
-                    hours = int((query.get("hours") or ["26"])[0] or 26)
-                    since = int(time.time()) - max(1, min(24 * 90, hours)) * 3600
-                    with engine.lock:
-                        rows = engine.db.cf_history(
-                            account, since=since, limit=20000
-                        )
-                    return self._json(
-                        {"account": account, "since": since, "history": rows}
-                    )
-                if path == "/api/passive/live":
-                    return self._json(engine.passive_live())
-                if path == "/api/passive/overview":
-                    hours = int((query.get("hours") or ["24"])[0] or 24)
-                    with engine.lock:
-                        payload = engine.passive_overview(hours=hours)
-                    return self._json(payload)
-                if path == "/api/passive/series":
-                    node = (query.get("node") or [""])[0]
-                    hours = int((query.get("hours") or ["6"])[0] or 6)
-                    return self._json(engine.passive_series(node, hours=hours))
-                if path == "/api/connections/stats":
-                    scope_type = (query.get("scope_type") or ["provider"])[0]
-                    scope_name = (query.get("scope_name") or [""])[0]
-                    hours = int((query.get("hours") or ["1"])[0] or 1)
-                    with engine.lock:
-                        data = engine.connection_series(
-                            scope_type, scope_name, hours
-                        )
-                    return self._json(data)
-                if path == "/api/diagnostic":
-                    with engine.lock:
-                        payload = {
-                            "health": engine.health_summary(),
-                            "resources": engine.resource_status(),
-                            "storage": engine.storage_info(),
-                            "config": self._sanitize(engine.cfg.data),
-                            "decisions": engine.db.list_decisions(100),
-                            "notify_log": engine.db.list_notify_log(50),
-                            "groups": engine.group_summary(),
-                        }
-                    return self._json(payload)
-                if path == "/api/config/export":
-                    with engine.lock:
-                        include = (query.get("include_secrets") or ["0"])[0] == "1"
-                        data = json.loads(
-                            json.dumps(engine.cfg.data, ensure_ascii=False)
-                        )
-                        if not include:
-                            data.pop("_secrets_configured", None)
-                            tel = data.get("telegram")
-                            if isinstance(tel, dict):
-                                tel["token"] = ""
-                            mih = data.get("mihomo")
-                            if isinstance(mih, dict):
-                                mih["secret"] = ""
-                            cloud_out = data.get("cloudflare")
-                            if isinstance(cloud_out, dict):
-                                for acc in cloud_out.get("accounts") or []:
-                                    if isinstance(acc, dict):
-                                        acc["api_token"] = "" ""
-                        wrapper = {
-                            "exported_at": int(time.time()),
-                            "app": "router-ui",
-                            "config_version": data.get("config_version", 1),
-                            "include_secrets": include,
-                            "config": data,
-                        }
-                    raw = json.dumps(
-                        wrapper, ensure_ascii=False, indent=2
-                    ).encode("utf-8")
-                    return self._bytes(
-                        raw,
-                        "application/json; charset=utf-8",
-                        "router-ui-config.json",
-                    )
-                if path == "/api/db/stats":
-                    with engine.lock:
-                        last_prune = None
-                        try:
-                            raw_prune = engine.db.get_meta("last_prune")
-                            if raw_prune:
-                                last_prune = json.loads(raw_prune)
-                        except Exception:
-                            last_prune = None
-                        return self._json(
-                            {
-                                "tables": engine.db.table_stats(),
-                                "size_mb": round(engine._db_size_mb(), 2),
-                                "limits": engine.cfg.data.get("database"),
-                                "last_prune": last_prune,
-                            }
-                        )
-                if path == "/api/export/pack":
-                    groups_raw = (query.get("groups") or [""])[0]
-                    providers_raw = (query.get("providers") or [""])[0]
-                    groups = [g for g in groups_raw.split(",") if g]
-                    providers = [p for p in providers_raw.split(",") if p]
-                    with engine.lock:
-                        data, meta = engine.export_data_pack(groups, providers)
-                    filename = "router-node-data-%s.zip" % time.strftime(
-                        "%Y%m%d-%H%M%S"
-                    )
-                    return self._bytes(data, "application/zip", filename)
-                if path == "/api/sets":
-                    with engine.lock:
-                        return self._json(
-                            {
-                                "sets": engine.cfg.data.get("sets") or [],
-                                "summary": engine.sets_summary(),
-                            }
-                        )
-                if path == "/api/overview":
-                    with engine.lock:
-                        return self._json(
-                            {
-                                "groups": engine.group_summary(),
-                                "sets": engine.sets_summary(),
-                                "counts": {
-                                    "groups": len(engine.groups()),
-                                    "nodes": len(engine.all_node_map()),
-                                    "sets": len(engine.cfg.data.get("sets") or []),
-                                },
-                            }
-                        )
-                if path == "/api/recommendations":
-                    with engine.lock:
-                        return self._json(engine.recommendations())
-                if path == "/api/resources":
-                    with engine.lock:
-                        return self._json(engine.resource_status())
-                if path == "/api/storage":
-                    with engine.lock:
-                        return self._json(engine.storage_info())
-                if path == "/api/diagnostics/config":
-                    with engine.lock:
-                        return self._json(engine.config_diagnostics())
-                if path == "/api/traffic":
-                    scope_type = (query.get("scope_type") or ["kernel"])[0]
-                    scope_name = (query.get("scope_name") or [""])[0]
-                    period = (query.get("period") or ["today"])[0]
-                    with engine.lock:
-                        usage = engine.quota_usage(scope_type, scope_name, period)
-                        nodes = engine.scope_nodes(scope_type, scope_name)
-                        if period == "month":
-                            quota = (engine.cfg.data.get("traffic_quotas") or {}).get(
-                                engine.quota_key(scope_type, scope_name), {}
-                            )
-                            start, end = engine.month_window(
-                                quota.get("reset_day", 1)
-                            )
-                        else:
-                            import datetime as _dt
-
-                            start = end = _dt.date.today().isoformat()
-                        if scope_type == "provider":
-                            series = engine.db.traffic_series_by_provider(
-                                scope_name, start, end
-                            )
-                        else:
-                            series = engine.db.traffic_series(nodes, start, end)
-                        return self._json({"usage": usage, "series": series})
-                if path == "/api/metrics":
-                    keys = list(query.get("key") or [])
-                    for item in query.get("keys") or []:
-                        keys.extend([k for k in item.split(",") if k])
-                    since = int((query.get("since") or ["0"])[0])
-                    limit = int((query.get("limit") or ["5000"])[0])
-                    series = {
-                        key: engine.db.metrics_series(key, since, limit)
-                        for key in keys
-                    }
-                    return self._json({"series": series})
-                if path == "/api/selections":
-                    since = int((query.get("since") or ["0"])[0])
-                    group_name = (query.get("group") or [None])[0]
-                    limit = int((query.get("limit") or ["5000"])[0])
-                    return self._json(
-                        engine.db.selections_since(since, group_name, limit)
-                    )
-                if path == "/api/egress/history":
-                    group_name = (query.get("group") or [""])[0]
-                    ip = (query.get("ip") or [""])[0]
-                    hours = (query.get("hours") or ["6"])[0]
-                    try:
-                        with engine.lock:
-                            return self._json(
-                                engine.egress_ip_history(
-                                    group_name, ip, hours
-                                )
-                            )
-                    except ValueError as exc:
-                        return self._json({"error": str(exc)}, 400)
-                if path == "/api/egress/meta":
-                    with engine.lock:
-                        return self._json(engine.egress_meta())
-                if path == "/api/egress/groups":
-                    with engine.lock:
-                        return self._json(engine.egress_overview())
-                if path == "/api/rules":
-                    with engine.lock:
-                        return self._json(
-                            {
-                                "rules": engine.cfg.data.get("rules") or [],
-                                "metrics": METRICS,
-                                "operators": OPERATORS,
-                                "groups": sorted(
-                                    name
-                                    for name in engine.groups().keys()
-                                    if not name.startswith("__")
-                                ),
-                                "group_enabled": {
-                                    name: engine.group_enabled(name)
-                                    for name in sorted(engine.groups().keys())
-                                },
-                                "providers": sorted(
-                                    [
-                                        name
-                                        for name, provider in engine.providers.items()
-                                        if provider.get("vehicleType") != "Compatible"
-                                    ]
-                                ),
-                                "sets": [
-                                    {
-                                        "id": item.get("id"),
-                                        "name": item.get("name") or item.get("id"),
-                                    }
-                                    for item in engine.cfg.data.get("sets") or []
-                                ],
-                                "priority_mode": engine.cfg.data.get(
-                                    "rule_priority_mode", "per_target"
-                                ),
-                                "max_targets_per_round": engine.cfg.data.get(
-                                    "max_targets_per_round", 2
-                                ),
-                                "preview_refresh_sec": (engine.cfg.data.get("ui") or {}).get(
-                                    "rule_preview_refresh_sec", 15
-                                ),
-                            }
-                        )
-                if path == "/api/notify-log":
-                    limit = int((query.get("limit") or ["200"])[0])
-                    return self._json(engine.db.list_notify_log(limit))
-                if path == "/api/config-center/schema":
-                    return self._json(
-                        {
-                            "fields": FIELD_DOCS,
-                            "sections": SECTION_SPECS,
-                            "array_templates": ARRAY_TEMPLATES,
-                            "mask": MASK,
-                        }
-                    )
-                if path == "/api/node-stats/overview":
-                    provider = (query.get("provider") or [""])[0]
-                    group = (query.get("group") or [""])[0]
-                    rng = int((query.get("range") or ["86400"])[0] or 0)
-                    sort = (query.get("sort") or ["score"])[0]
-                    q = (query.get("q") or [""])[0]
-                    limit = int((query.get("limit") or ["500"])[0] or 500)
-                    with engine.lock:
-                        return self._json(
-                            engine.node_stats.overview(
-                                provider=provider,
-                                group=group,
-                                range_sec=rng,
-                                sort=sort,
-                                q=q,
-                                limit=limit,
-                            )
-                        )
-                if path == "/api/node-stats/node":
-                    uid = (query.get("uid") or [""])[0]
-                    if not uid:
-                        return self._json({"error": "uid required"}, 400)
-                    rng = int((query.get("range") or ["86400"])[0] or 0)
-                    start_ts = (query.get("start_ts") or [None])[0]
-                    end_ts = (query.get("end_ts") or [None])[0]
-                    with engine.lock:
-                        return self._json(
-                            engine.node_stats.node_detail(
-                                uid,
-                                range_sec=rng,
-                                start_ts=start_ts,
-                                end_ts=end_ts,
-                            )
-                        )
-                if path == "/api/config-center/overview":
-                    with engine.lock:
-                        disc = center.discover()
-                        profiles = center.list_profiles()
-                    disc["profiles"] = profiles
-                    disc["schema"] = {
-                        "fields": FIELD_DOCS,
-                        "sections": SECTION_SPECS,
-                        "array_templates": ARRAY_TEMPLATES,
-                        "mask": MASK,
-                    }
-                    return self._json(disc)
-                if path == "/api/config-center/file":
-                    p = (query.get("path") or [""])[0]
-                    if not p:
-                        return self._json({"error": "path required"}, 400)
-                    res = center.read_file(p)
-                    kv = (center.kernel_info() or {}).get("version") or ""
-                    res["audit"] = center.audit_data(res["data"], kv)
-                    return self._json(res)
-                if path == "/api/config-center/profile":
-                    pid = (query.get("id") or [""])[0]
-                    if not pid:
-                        return self._json({"error": "id required"}, 400)
-                    ver = (query.get("version") or [None])[0]
-                    res = center.get_version(pid, int(ver) if ver else None)
-                    kv = (center.kernel_info() or {}).get("version") or ""
-                    res["audit"] = center.audit_data(res["data"], kv)
-                    return self._json(res)
-                if path == "/api/config-center/diff":
-                    pid = (query.get("id") or [""])[0]
-                    if not pid:
-                        return self._json({"error": "id required"}, 400)
-                    ver = (query.get("version") or [None])[0]
-                    against = (query.get("against") or ["active"])[0]
-                    av = (query.get("against_version") or [None])[0]
-                    return self._json(
-                        center.diff_profile(
-                            pid,
-                            int(ver) if ver else None,
-                            against=against,
-                            against_version=int(av) if av else None,
-                        )
-                    )
-                if path == "/api/config-center/export":
-                    pid = (query.get("id") or [""])[0]
-                    if not pid:
-                        return self._json({"error": "id required"}, 400)
-                    ver = (query.get("version") or [None])[0]
-                    secrets = (query.get("secrets") or ["0"])[0] in ("1", "true", "yes")
-                    text = center.export_yaml(
-                        pid, int(ver) if ver else None, include_secrets=secrets
-                    )
-                    name = "mihomo-%s%s.yaml" % (
-                        pid,
-                        "-v%s" % ver if ver else "",
-                    )
-                    return self._bytes(text.encode("utf-8"), "text/yaml; charset=utf-8", name)
-                if path == "/api/providers":
-                    return self._json(self._providers())
+                handler = GET_ROUTES.get(path)
+                if handler is not None:
+                    return getattr(self, handler)(path, query)
                 if path in ("/", "/index.html"):
                     return self._static("index.html")
                 return self._json({"error": "not found"}, 404)
@@ -837,564 +625,1059 @@ def make_handler(engine, static_dir):
             self.wfile.write(body)
 
         def do_POST(self):
+            if not self._guard():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             body = self._read_json()
             try:
-                if path == "/api/settings":
-                    patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
-                    if not isinstance(patch, dict):
-                        return self._json({"error": "invalid patch"}, 400)
-                    patch = json.loads(json.dumps(patch, ensure_ascii=False))
-                    if "mode" in patch and patch["mode"] not in ("off", "recommend", "switch"):
-                        return self._json({"error": "invalid mode"}, 400)
-                    invalid = self._validate_settings_patch(patch)
-                    if invalid:
-                        return self._json({"error": invalid}, 400)
-                    if isinstance(patch.get("telegram"), dict):
-                        if not patch["telegram"].get("token"):
-                            patch["telegram"].pop("token", None)
-                    if isinstance(patch.get("mihomo"), dict):
-                        if not patch["mihomo"].get("secret"):
-                            patch["mihomo"].pop("secret", None)
-                    cf_patch = patch.get("cloudflare")
-                    if isinstance(cf_patch, dict) and isinstance(
-                        cf_patch.get("accounts"), list
-                    ):
-                        old_accounts = (
-                            (engine.cfg.data.get("cloudflare") or {}).get(
-                                "accounts"
-                            )
-                            or []
-                        )
-                        old_tokens = {}
-                        for item in old_accounts:
-                            if not isinstance(item, dict):
-                                continue
-                            if item.get("name"):
-                                old_tokens["name:" + str(item["name"])] = str(
-                                    item.get("api_token") or ""
-                                )
-                            if item.get("account_id"):
-                                old_tokens[
-                                    "id:" + str(item["account_id"])
-                                ] = str(item.get("api_token") or "")
-                        for acc in cf_patch["accounts"]:
-                            if not isinstance(acc, dict):
-                                continue
-                            acc.pop("api_token_configured", None)
-                            token = str(acc.get("api_token") or "").strip()
-                            if not token:
-                                token = old_tokens.get(
-                                    "name:" + str(acc.get("name") or ""), ""
-                                ) or old_tokens.get(
-                                    "id:" + str(acc.get("account_id") or ""), ""
-                                )
-                            if token:
-                                acc["api_token"] = token
-                    backup_info = None
-                    db_patch = patch.get("database")
-                    if isinstance(db_patch, dict) and db_patch.get("path"):
-                        target = str(db_patch["path"]).strip()
-                        parent = os.path.dirname(os.path.abspath(target))
-                        try:
-                            os.makedirs(parent, exist_ok=True)
-                        except Exception as exc:
-                            return self._json(
-                                {"error": "数据库目录不可用: %s" % exc}, 400
-                            )
-                        if not os.access(parent, os.W_OK):
-                            return self._json(
-                                {"error": "数据库目录不可写: %s" % parent}, 400
-                            )
-                    if patch.get("reset_dry_run"):
-                        patch = dict(patch)
-                        patch.pop("reset_dry_run", None)
-                        patch.setdefault("dry_run", {})["until"] = None
-                    old_cfg = json.loads(
-                        json.dumps(engine.cfg.data, ensure_ascii=False)
-                    )
-                    db_patch = patch.get("database")
-                    if (
-                        isinstance(db_patch, dict)
-                        and db_patch.get("path")
-                        and os.path.abspath(str(db_patch["path"]).strip())
-                        != engine.db_path
-                    ):
-                        try:
-                            backup_info = engine.db.backup()
-                        except Exception as exc:
-                            return self._json(
-                                {"error": "切换前备份旧数据库失败: %s" % exc},
-                                500,
-                            )
-                    engine.cfg.update(patch)
-                    engine.diag_cache = None
-                    engine.score_cache = {}
-                    if patch.get("mode") == "switch":
-                        dry = engine.cfg.data.get("dry_run") or {}
-                        if not dry.get("until") and int(dry.get("hours") or 0) > 0:
-                            engine.cfg.update(
-                                {
-                                    "dry_run": {
-                                        "until": int(time.time())
-                                        + int(dry["hours"]) * 3600
-                                    }
-                                }
-                            )
-                    changed = []
-                    for key in sorted(
-                        set(old_cfg.keys()) | set(engine.cfg.data.keys())
-                    ):
-                        if old_cfg.get(key) != engine.cfg.data.get(key):
-                            changed.append(key)
-                    detail = {"changed": changed}
-                    if backup_info:
-                        detail["db_backup"] = backup_info.get("path")
-                    engine.db.add_decision(
-                        "manual", "-", "", "", "settings_update", detail
-                    )
-                    resp = self._sanitize(engine.cfg.data)
-                    if backup_info:
-                        resp["_db_backup"] = backup_info
-                    return self._json(resp)
-                if path == "/api/config/import":
-                    incoming = body.get("config") if isinstance(body.get("config"), dict) else body
-                    if not isinstance(incoming, dict):
-                        return self._json({"error": "config 必须是对象"}, 400)
-                    incoming = json.loads(
-                        json.dumps(incoming, ensure_ascii=False)
-                    )
-                    incoming.pop("_secrets_configured", None)
-                    invalid = self._validate_settings_patch(incoming)
-                    if invalid:
-                        return self._json({"error": invalid}, 400)
-                    if isinstance(incoming.get("telegram"), dict):
-                        if not incoming["telegram"].get("token"):
-                            incoming["telegram"].pop("token", None)
-                    if isinstance(incoming.get("mihomo"), dict):
-                        if not incoming["mihomo"].get("secret"):
-                            incoming["mihomo"].pop("secret", None)
-                    backup_path = None
-                    if os.path.exists(engine.cfg.path):
-                        backup_path = "%s.bak-%s" % (
-                            engine.cfg.path,
-                            time.strftime("%Y%m%d-%H%M%S"),
-                        )
-                        try:
-                            with open(engine.cfg.path, "rb") as src, open(
-                                backup_path, "wb"
-                            ) as dst:
-                                dst.write(src.read())
-                        except Exception:
-                            backup_path = None
-                    merged = deep_merge(DEFAULT_CONFIG, incoming)
-                    engine.cfg.save(merged)
-                    engine.diag_cache = None
-                    engine.score_cache = {}
-                    engine.db.add_decision(
-                        "manual",
-                        "-",
-                        "",
-                        "",
-                        "config_import",
-                        {"backup": backup_path},
-                    )
-                    return self._json(
-                        {
-                            "ok": True,
-                            "backup": backup_path,
-                            "config": self._sanitize(engine.cfg.data),
-                        }
-                    )
-                if path == "/api/db/backup":
-                    with engine.lock:
-                        info = engine.db.backup()
-                    engine.db.add_decision(
-                        "manual", "-", "", "", "db_backup", info
-                    )
-                    return self._json({"ok": True, **info})
-                if path == "/api/db/prune":
-                    dbc = engine.cfg.data.get("database") or {}
-                    stats = engine.db.prune(
-                        samples_days=dbc.get("samples_days", 7),
-                        decisions_days=dbc.get("decisions_days", 30),
-                        max_mb=dbc.get("max_mb", 100),
-                        snapshots_days=dbc.get("snapshots_days", 3),
-                        cf_days=dbc.get("cf_days", 30),
-                        connection_days=dbc.get("connection_days", 3),
-                        passive_days=dbc.get("passive_days", 14),
-                    )
-                    if body.get("vacuum"):
-                        try:
-                            stats["vacuum"] = engine.db.vacuum()
-                            stats["vacuumed"] = True
-                            stats["size_mb"] = stats["vacuum"]["size_mb"]
-                        except Exception as exc:
-                            stats["vacuum_error"] = str(exc)
-                    engine.db.add_decision(
-                        "manual", "-", "", "", "db_prune", stats
-                    )
-                    return self._json({"ok": True, "stats": stats})
-                if path == "/api/manual-switch":
-                    name = body.get("group")
-                    if not name or name not in engine.groups():
-                        return self._json({"error": "unknown group"}, 400)
-                    now = int(time.time())
-                    state = engine.db.get_group_state(name)
-                    state["last_manual_switch_at"] = now
-                    freeze = engine.cfg.data.get("freeze") or {}
-                    profile = engine.group_profile(name)
-                    if freeze.get("enabled", True) and profile.get(
-                        "freeze_enabled", True
-                    ):
-                        state["frozen_until"] = now + int(freeze.get("hours", 6)) * 3600
-                    engine.db.save_group_state(state)
-                    engine.db.add_decision(
-                        "manual",
-                        name,
-                        engine.proxies.get(name, {}).get("now", ""),
-                        body.get("node", ""),
-                        "manual_switch_api",
-                        {},
-                    )
-                    engine.notifier.send(
-                        "freeze",
-                        "手动切换：%s，已冻结 %s 小时"
-                        % (name, freeze.get("hours", 6)),
-                    )
-                    return self._json({"ok": True, "frozen_until": state["frozen_until"]})
-                if path == "/api/egress/switch":
-                    group_name = str(body.get("group") or "").strip()
-                    if not group_name:
-                        return self._json({"error": "group required"}, 400)
-                    try:
-                        with engine.lock:
-                            result = engine.egress_switch(
-                                group_name,
-                                node=body.get("node"),
-                                ip=body.get("ip"),
-                            )
-                    except ValueError as exc:
-                        return self._json({"error": str(exc)}, 400)
-                    except RuntimeError as exc:
-                        return self._json({"error": str(exc)}, 502)
-                    return self._json(result)
-                if path == "/api/rules":
-                    rules = body.get("rules")
-                    if not isinstance(rules, list):
-                        return self._json({"error": "rules must be a list"}, 400)
-                    errors = []
-                    for rule in rules:
-                        if rule.get("actions"):
-                            errs, _warns = engine.validate_rule_v2(rule)
-                            errors.extend(errs)
-                        else:
-                            err = validate_rule(rule)
-                            if err:
-                                errors.append(err)
-                    if errors and not body.get("force"):
-                        return self._json({"error": "; ".join(errors)}, 400)
-                    if "mode" in body and body["mode"] not in ("off", "recommend", "switch"):
-                        return self._json({"error": "invalid mode"}, 400)
-                    engine.cfg.update({"rules": rules})
-                    engine.diag_cache = None
-                    return self._json({"ok": True, "rules": rules})
-                if path == "/api/rules/preview":
-                    rule = body.get("rule")
-                    if not isinstance(rule, dict):
-                        return self._json({"error": "rule required"}, 400)
-                    with engine.lock:
-                        return self._json(engine.preview_rule_v2(rule))
-                if path == "/api/rules/preview-all":
-                    rules = body.get("rules")
-                    if not isinstance(rules, list):
-                        return self._json({"error": "rules must be a list"}, 400)
-                    results = []
-                    with engine.lock:
-                        for rule in rules:
-                            if not isinstance(rule, dict):
-                                continue
-                            try:
-                                results.append(engine.preview_rule_v2(rule))
-                            except Exception as exc:
-                                results.append(
-                                    {
-                                        "name": rule.get("name") or rule.get("id"),
-                                        "ready": False,
-                                        "reason": "error",
-                                        "errors": [str(exc)],
-                                        "warnings": [],
-                                        "actions": [],
-                                        "targets": [],
-                                        "blocked_by": [],
-                                    }
-                                )
-                    return self._json({"results": results})
-                if path == "/api/sets":
-                    sets = body.get("sets")
-                    if not isinstance(sets, list):
-                        return self._json({"error": "sets must be a list"}, 400)
-                    ids = [s.get("id") for s in sets if isinstance(s, dict)]
-                    if len(ids) != len(set(ids)):
-                        return self._json({"error": "集合 id 重复"}, 400)
-                    errors = []
-                    known = set(ids)
-                    for item in sets:
-                        for operand in item.get("operands") or []:
-                            if operand not in known:
-                                errors.append(
-                                    "集合 %s 引用了不存在的集合 %s"
-                                    % (item.get("id"), operand)
-                                )
-                    if engine.proxies:
-                        for item in sets:
-                            try:
-                                engine.set_members(item)
-                            except Exception as exc:
-                                errors.append(str(exc))
-                    if errors and not body.get("force"):
-                        return self._json({"error": "; ".join(errors)}, 400)
-                    engine.cfg.update({"sets": sets})
-                    engine.diag_cache = None
-                    return self._json({"ok": True, "sets": sets})
-                if path == "/api/sets/preview":
-                    definition = body.get("definition")
-                    if not isinstance(definition, dict):
-                        return self._json({"error": "definition required"}, 400)
-                    definition = dict(definition)
-                    definition["id"] = "__preview__"
-                    with engine.lock:
-                        engine.set_cache.pop("__preview__", None)
-                        metrics = engine.set_metrics(definition)
-                        engine.set_cache.pop("__preview__", None)
-                    return self._json(metrics)
-                if path == "/api/resume":
-                    engine.paused = False
-                    return self._json(
-                        {"ok": True, "paused": engine.paused}
-                    )
-                if path == "/api/unfreeze":
-                    name = body.get("group")
-                    if not name or name not in engine.groups():
-                        return self._json({"error": "unknown group"}, 400)
-                    with engine.lock:
-                        result = engine.unfreeze_group(
-                            name,
-                            reset_anti_flap=bool(body.get("reset_anti_flap")),
-                            evaluate=bool(body.get("evaluate")),
-                        )
-                    return self._json(result)
-                if path == "/api/pool":
-                    try:
-                        with engine.lock:
-                            result = engine.pool_update(
-                                body.get("group") or "",
-                                body.get("op") or "",
-                                body.get("member"),
-                                body.get("fallback_group"),
-                            )
-                    except ValueError as exc:
-                        return self._json({"error": str(exc)}, 400)
-                    return self._json(result)
-                if path == "/api/pool/switch-best":
-                    name = body.get("group")
-                    if not name:
-                        return self._json({"error": "group required"}, 400)
-                    try:
-                        with engine.lock:
-                            result = engine.switch_pool_best(name)
-                    except ValueError as exc:
-                        return self._json({"error": str(exc)}, 400)
-                    return self._json(result, 200 if result.get("ok") else 400)
-                if path == "/api/research":
-                    groups = body.get("groups") or []
-                    nodes = body.get("nodes") or []
-                    if not isinstance(groups, list) or not isinstance(
-                        nodes, list
-                    ):
-                        return self._json(
-                            {"error": "groups/nodes must be lists"}, 400
-                        )
-                    hours = int(body.get("hours") or 6)
-                    if hours < 1 or hours > 72:
-                        return self._json({"error": "invalid hours"}, 400)
-                    override = body.get("override")
-                    if override is not None and not isinstance(override, dict):
-                        return self._json(
-                            {"error": "override must be object"}, 400
-                        )
-                    with engine.lock:
-                        return self._json(
-                            engine.research(
-                                groups, nodes, hours, override
-                            )
-                        )
-                if path == "/api/cf/test":
-                    result = engine.cf_test(
-                        body.get("account_id"),
-                        body.get("api_token"),
-                        body.get("account_key") or body.get("name"),
-                    )
-                    return self._json(result)
-                if path == "/api/cf/refresh":
-                    engine.refresh_cf_all()
-                    with engine.lock:
-                        return self._json(engine.cf_status())
-                if path == "/api/probe":
-                    return self._json(engine.active_probe(force=True))
-                if path == "/api/rules/test":
-                    rules = body.get("rules")
-                    if rules is None:
-                        rules = engine.cfg.data.get("rules") or []
-                    with engine.lock:
-                        results = engine.rules_test(rules)
-                    return self._json({"results": results})
-                if path == "/api/telegram/test":
-                    ok, err = engine.notifier.test()
-                    return self._json({"ok": ok, "error": err}, 200 if ok else 400)
-                if path == "/api/node-stats/query":
-                    with engine.lock:
-                        return self._json(
-                            engine.node_stats.overview(
-                                provider=body.get("provider") or "",
-                                group=body.get("group") or "",
-                                range_sec=int(body.get("range") or 0),
-                                sort=body.get("sort") or "score",
-                                q=body.get("q") or "",
-                                limit=int(body.get("limit") or 500),
-                                filters=body.get("filters") or [],
-                                logic=body.get("logic") or "and",
-                                start_ts=body.get("start_ts"),
-                                end_ts=body.get("end_ts"),
-                                point_ts=body.get("point_ts"),
-                                point_window_sec=body.get("point_window_sec") or 10,
-                            )
-                        )
-                if path == "/api/node-stats/export":
-                    res = engine.node_stats.export(body)
-                    if not res or not res[0]:
-                        return self._json(
-                            {"error": "节点长期统计未开启或没有可导出数据"}, 400
-                        )
-                    filename, ctype, data = res
-                    return self._bytes(data, ctype, filename)
-                if path == "/api/config-center/import":
-                    src = body.get("path")
-                    if not src:
-                        return self._json({"error": "path required"}, 400)
-                    prof = center.import_file(src, name=body.get("name"))
-                    return self._json({"ok": True, "profile": prof})
-                if path == "/api/config-center/create":
-                    prof = center.create_profile(
-                        body.get("name") or "新配置方案",
-                        data=body.get("data") if isinstance(body.get("data"), dict) else None,
-                    )
-                    return self._json({"ok": True, "profile": prof})
-                if path == "/api/config-center/save":
-                    pid = body.get("profile_id")
-                    data = body.get("data")
-                    if not pid or not isinstance(data, dict):
-                        return self._json({"error": "profile_id 和 data 必填"}, 400)
-                    res = center.save_version(pid, data, note=body.get("note") or "")
-                    return self._json({"ok": True, **res})
-                if path == "/api/config-center/workdraft":
-                    pid = body.get("profile_id")
-                    if not pid or not isinstance(body.get("data"), dict):
-                        return self._json({"error": "profile_id 和 data 必填"}, 400)
-                    res = center.save_workdraft(pid, body.get("version"), body["data"])
-                    return self._json(res)
-                if path == "/api/config-center/workdraft/discard":
-                    pid = body.get("profile_id")
-                    if not pid:
-                        return self._json({"error": "profile_id 必填"}, 400)
-                    return self._json(center.discard_workdraft(pid))
-                if path == "/api/config-center/delete":
-                    pid = body.get("profile_id")
-                    if not pid:
-                        return self._json({"error": "profile_id 必填"}, 400)
-                    return self._json(center.delete_profile(pid))
-                if path == "/api/config-center/cleanup":
-                    return self._json(center.cleanup_unedited())
-                if path == "/api/config-center/restore":
-                    pid = body.get("profile_id")
-                    ver = body.get("version")
-                    if not pid or ver is None:
-                        return self._json({"error": "profile_id 和 version 必填"}, 400)
-                    res = center.restore_version(
-                        pid, int(ver), note=body.get("note") or ""
-                    )
-                    return self._json({"ok": True, **res})
-                if path == "/api/config-center/validate":
-                    pid = body.get("profile_id")
-                    ver = body.get("version")
-                    data = body.get("data")
-                    target = body.get("target_path")
-                    run_kernel = bool(body.get("run_kernel", True))
-                    if isinstance(data, dict):
-                        base_raw = None
-                        if pid:
-                            try:
-                                _m, _v, base_raw = center._load_version_raw(
-                                    pid, int(ver) if ver is not None else None
-                                )
-                            except Exception:
-                                base_raw = None
-                        res = center.validate_data(
-                            data,
-                            base_data=base_raw,
-                            target_path=target,
-                            run_kernel=run_kernel,
-                            profile_id=pid,
-                            version=ver,
-                        )
-                        return self._json(res)
-                    if pid:
-                        _m, vmeta, raw = center._load_version_raw(
-                            pid, int(ver) if ver is not None else None
-                        )
-                        res = center.validate_data(
-                            raw,
-                            base_data=None,
-                            target_path=target,
-                            run_kernel=run_kernel,
-                            profile_id=pid,
-                            version=vmeta.get("version"),
-                        )
-                        return self._json(res)
-                    return self._json({"error": "需要 profile_id 或 data"}, 400)
-                if path in ("/api/config-center/apply", "/api/config-center/apply-restart"):
-                    pid = body.get("profile_id")
-                    ver = body.get("version")
-                    if not pid:
-                        return self._json({"error": "profile_id 必填"}, 400)
-                    res = center.apply(
-                        pid,
-                        int(ver) if ver is not None else None,
-                        target_path=body.get("target_path"),
-                        force=bool(body.get("force")),
-                        restart=path.endswith("apply-restart"),
-                        note=body.get("note") or "",
-                    )
-                    return self._json(res)
-                if path == "/api/tick":
-                    engine.tick()
-                    return self._json({"ok": True, "last_tick": engine.last_tick})
-                if path == "/api/restart":
-                    def _restart():
-                        time.sleep(0.8)
-                        os._exit(0)
-
-                    threading.Thread(target=_restart, daemon=True).start()
-                    return self._json(
-                        {
-                            "ok": True,
-                            "message": "调度程序将在约 1 秒后重启，procd 会自动拉起（约 5 秒）",
-                        }
-                    )
+                handler = POST_ROUTES.get(path)
+                if handler is not None:
+                    return getattr(self, handler)(path, body)
                 return self._json({"error": "not found"}, 404)
             except Exception as exc:
                 return self._json({"error": str(exc)}, 500)
+        def _get_api_cf_history(self, path, query):
+            account = (query.get("account") or [""])[0]
+            hours = int((query.get("hours") or ["26"])[0] or 26)
+            since = int(time.time()) - max(1, min(24 * 90, hours)) * 3600
+            with engine.lock:
+                rows = engine.db.cf_history(
+                    account, since=since, limit=20000
+                )
+            return self._json(
+                {"account": account, "since": since, "history": rows}
+            )
+
+        def _get_api_cf_status(self, path, query):
+            with engine.lock:
+                return self._json(engine.cf_status())
+
+        def _get_api_config_center_diff(self, path, query):
+            pid = (query.get("id") or [""])[0]
+            if not pid:
+                return self._json({"error": "id required"}, 400)
+            ver = (query.get("version") or [None])[0]
+            against = (query.get("against") or ["active"])[0]
+            av = (query.get("against_version") or [None])[0]
+            return self._json(
+                center.diff_profile(
+                    pid,
+                    int(ver) if ver else None,
+                    against=against,
+                    against_version=int(av) if av else None,
+                )
+            )
+
+        def _get_api_config_center_export(self, path, query):
+            pid = (query.get("id") or [""])[0]
+            if not pid:
+                return self._json({"error": "id required"}, 400)
+            ver = (query.get("version") or [None])[0]
+            secrets = (query.get("secrets") or ["0"])[0] in ("1", "true", "yes")
+            if secrets:
+                ok, why = access_mod.secret_export_allowed(
+                    self._client_ip(), self._access_cfg()
+                )
+                if not ok:
+                    return self._json({"error": why}, 403)
+            text = center.export_yaml(
+                pid, int(ver) if ver else None, include_secrets=secrets
+            )
+            name = "mihomo-%s%s.yaml" % (
+                pid,
+                "-v%s" % ver if ver else "",
+            )
+            return self._bytes(text.encode("utf-8"), "text/yaml; charset=utf-8", name)
+
+        def _get_api_config_center_file(self, path, query):
+            p = (query.get("path") or [""])[0]
+            if not p:
+                return self._json({"error": "path required"}, 400)
+            res = center.read_file(p)
+            kv = (center.kernel_info() or {}).get("version") or ""
+            res["audit"] = center.audit_data(res["data"], kv)
+            return self._json(res)
+
+        def _get_api_config_center_overview(self, path, query):
+            with engine.lock:
+                disc = center.discover()
+                profiles = center.list_profiles()
+            disc["profiles"] = profiles
+            disc["schema"] = {
+                "fields": FIELD_DOCS,
+                "sections": SECTION_SPECS,
+                "array_templates": ARRAY_TEMPLATES,
+                "mask": MASK,
+            }
+            return self._json(disc)
+
+        def _get_api_config_center_profile(self, path, query):
+            pid = (query.get("id") or [""])[0]
+            if not pid:
+                return self._json({"error": "id required"}, 400)
+            ver = (query.get("version") or [None])[0]
+            res = center.get_version(pid, int(ver) if ver else None)
+            kv = (center.kernel_info() or {}).get("version") or ""
+            res["audit"] = center.audit_data(res["data"], kv)
+            return self._json(res)
+
+        def _get_api_config_center_schema(self, path, query):
+            return self._json(
+                {
+                    "fields": FIELD_DOCS,
+                    "sections": SECTION_SPECS,
+                    "array_templates": ARRAY_TEMPLATES,
+                    "mask": MASK,
+                }
+            )
+
+        def _get_api_config_export(self, path, query):
+            include = (query.get("include_secrets") or ["0"])[0] == "1"
+            if include:
+                ok, why = access_mod.secret_export_allowed(
+                    self._client_ip(), self._access_cfg()
+                )
+                if not ok:
+                    return self._json({"error": why}, 403)
+            with engine.lock:
+                data = json.loads(
+                    json.dumps(engine.cfg.data, ensure_ascii=False)
+                )
+                if not include:
+                    data.pop("_secrets_configured", None)
+                    tel = data.get("telegram")
+                    if isinstance(tel, dict):
+                        tel["token"] = ""
+                    mih = data.get("mihomo")
+                    if isinstance(mih, dict):
+                        mih["secret"] = ""
+                    cloud_out = data.get("cloudflare")
+                    if isinstance(cloud_out, dict):
+                        for acc in cloud_out.get("accounts") or []:
+                            if isinstance(acc, dict):
+                                acc["api_token"] = "" ""
+                wrapper = {
+                    "exported_at": int(time.time()),
+                    "app": "router-ui",
+                    "config_version": data.get("config_version", 1),
+                    "include_secrets": include,
+                    "config": data,
+                }
+            raw = json.dumps(
+                wrapper, ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            return self._bytes(
+                raw,
+                "application/json; charset=utf-8",
+                "router-ui-config.json",
+            )
+
+        def _get_api_connections_stats(self, path, query):
+            scope_type = (query.get("scope_type") or ["provider"])[0]
+            scope_name = (query.get("scope_name") or [""])[0]
+            hours = int((query.get("hours") or ["1"])[0] or 1)
+            with engine.lock:
+                data = engine.connection_series(
+                    scope_type, scope_name, hours
+                )
+            return self._json(data)
+
+        def _get_api_db_stats(self, path, query):
+            with engine.lock:
+                last_prune = None
+                try:
+                    raw_prune = engine.db.get_meta("last_prune")
+                    if raw_prune:
+                        last_prune = json.loads(raw_prune)
+                except Exception:
+                    last_prune = None
+                return self._json(
+                    {
+                        "tables": engine.db.table_stats(),
+                        "size_mb": round(engine._db_size_mb(), 2),
+                        "limits": engine.cfg.data.get("database"),
+                        "last_prune": last_prune,
+                    }
+                )
+
+        def _get_api_decisions(self, path, query):
+            limit = int((query.get("limit") or ["200"])[0])
+            group_name = (query.get("group") or [None])[0]
+            return self._json(engine.db.list_decisions(limit, group_name))
+
+        def _get_api_diagnostic(self, path, query):
+            with engine.lock:
+                payload = {
+                    "health": engine.health_summary(),
+                    "resources": engine.resource_status(),
+                    "storage": engine.storage_info(),
+                    "config": self._sanitize(engine.cfg.data),
+                    "decisions": engine.db.list_decisions(100),
+                    "notify_log": engine.db.list_notify_log(50),
+                    "groups": engine.group_summary(),
+                }
+            return self._json(payload)
+
+        def _get_api_diagnostics_config(self, path, query):
+            with engine.lock:
+                return self._json(engine.config_diagnostics())
+
+        def _get_api_egress_groups(self, path, query):
+            with engine.lock:
+                return self._json(engine.egress_overview())
+
+        def _get_api_egress_history(self, path, query):
+            group_name = (query.get("group") or [""])[0]
+            ip = (query.get("ip") or [""])[0]
+            hours = (query.get("hours") or ["6"])[0]
+            try:
+                with engine.lock:
+                    return self._json(
+                        engine.egress_ip_history(
+                            group_name, ip, hours
+                        )
+                    )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+
+        def _get_api_egress_meta(self, path, query):
+            with engine.lock:
+                return self._json(engine.egress_meta())
+
+        def _get_api_export_pack(self, path, query):
+            groups_raw = (query.get("groups") or [""])[0]
+            providers_raw = (query.get("providers") or [""])[0]
+            groups = [g for g in groups_raw.split(",") if g]
+            providers = [p for p in providers_raw.split(",") if p]
+            with engine.lock:
+                data, meta = engine.export_data_pack(groups, providers)
+            filename = "router-node-data-%s.zip" % time.strftime(
+                "%Y%m%d-%H%M%S"
+            )
+            return self._bytes(data, "application/zip", filename)
+
+        def _get_api_groups(self, path, query):
+            with engine.lock:
+                return self._json(engine.group_summary())
+
+        def _get_api_health(self, path, query):
+            cfg = self._access_cfg()
+            ip = self._client_ip()
+            secret_ok, secret_why = access_mod.secret_export_allowed(ip, cfg)
+            return self._json(
+                {
+                    "ok": True,
+                    "ts": int(time.time()),
+                    "access": {
+                        "source": str(ip or ""),
+                        "loopback": access_mod.is_local_ip(ip),
+                        "lan": access_mod.is_lan_ip(ip),
+                        "secret_export": bool(secret_ok),
+                        "secret_export_reason": "" if secret_ok else secret_why,
+                        "allow_public": bool(cfg.get("allow_public")),
+                        "host_check": cfg.get("host_check", True) is not False,
+                    },
+                }
+            )
+
+        def _get_api_health_overview(self, path, query):
+            with engine.lock:
+                return self._json(engine.health_summary())
+
+        def _get_api_metrics(self, path, query):
+            keys = list(query.get("key") or [])
+            for item in query.get("keys") or []:
+                keys.extend([k for k in item.split(",") if k])
+            since = int((query.get("since") or ["0"])[0])
+            limit = int((query.get("limit") or ["5000"])[0])
+            series = {
+                key: engine.db.metrics_series(key, since, limit)
+                for key in keys
+            }
+            return self._json({"series": series})
+
+        def _get_api_node_stats_node(self, path, query):
+            uid = (query.get("uid") or [""])[0]
+            if not uid:
+                return self._json({"error": "uid required"}, 400)
+            rng = int((query.get("range") or ["86400"])[0] or 0)
+            start_ts = (query.get("start_ts") or [None])[0]
+            end_ts = (query.get("end_ts") or [None])[0]
+            with engine.lock:
+                return self._json(
+                    engine.node_stats.node_detail(
+                        uid,
+                        range_sec=rng,
+                        start_ts=start_ts,
+                        end_ts=end_ts,
+                    )
+                )
+
+        def _get_api_node_stats_overview(self, path, query):
+            provider = (query.get("provider") or [""])[0]
+            group = (query.get("group") or [""])[0]
+            rng = int((query.get("range") or ["86400"])[0] or 0)
+            sort = (query.get("sort") or ["score"])[0]
+            q = (query.get("q") or [""])[0]
+            limit = int((query.get("limit") or ["500"])[0] or 500)
+            with engine.lock:
+                return self._json(
+                    engine.node_stats.overview(
+                        provider=provider,
+                        group=group,
+                        range_sec=rng,
+                        sort=sort,
+                        q=q,
+                        limit=limit,
+                    )
+                )
+
+        def _get_api_nodes(self, path, query):
+            recent = int((query.get("recent") or ["0"])[0] or 0)
+            with engine.lock:
+                return self._json(engine.node_summary(recent=recent))
+
+        def _get_api_notify_log(self, path, query):
+            limit = int((query.get("limit") or ["200"])[0])
+            return self._json(engine.db.list_notify_log(limit))
+
+        def _get_api_overview(self, path, query):
+            with engine.lock:
+                return self._json(
+                    {
+                        "groups": engine.group_summary(),
+                        "sets": engine.sets_summary(),
+                        "counts": {
+                            "groups": len(engine.groups()),
+                            "nodes": len(engine.all_node_map()),
+                            "sets": len(engine.cfg.data.get("sets") or []),
+                        },
+                    }
+                )
+
+        def _get_api_passive_live(self, path, query):
+            return self._json(engine.passive_live())
+
+        def _get_api_passive_overview(self, path, query):
+            hours = int((query.get("hours") or ["24"])[0] or 24)
+            # 只读数据库聚合，不持 engine.lock，避免拖住调度线程
+            return self._json(engine.passive_overview(hours=hours))
+
+        def _get_api_passive_series(self, path, query):
+            node = (query.get("node") or [""])[0]
+            hours = int((query.get("hours") or ["6"])[0] or 6)
+            return self._json(engine.passive_series(node, hours=hours))
+
+        def _get_api_providers(self, path, query):
+            return self._json(self._providers())
+
+        def _get_api_recommendations(self, path, query):
+            with engine.lock:
+                return self._json(engine.recommendations())
+
+        def _get_api_resources(self, path, query):
+            with engine.lock:
+                return self._json(engine.resource_status())
+
+        def _get_api_rules(self, path, query):
+            with engine.lock:
+                return self._json(
+                    {
+                        "rules": engine.cfg.data.get("rules") or [],
+                        "metrics": METRICS,
+                        "operators": OPERATORS,
+                        "groups": sorted(
+                            name
+                            for name in engine.groups().keys()
+                            if not name.startswith("__")
+                        ),
+                        "group_enabled": {
+                            name: engine.group_enabled(name)
+                            for name in sorted(engine.groups().keys())
+                        },
+                        "providers": sorted(
+                            [
+                                name
+                                for name, provider in engine.providers.items()
+                                if provider.get("vehicleType") != "Compatible"
+                            ]
+                        ),
+                        "sets": [
+                            {
+                                "id": item.get("id"),
+                                "name": item.get("name") or item.get("id"),
+                            }
+                            for item in engine.cfg.data.get("sets") or []
+                        ],
+                        "priority_mode": engine.cfg.data.get(
+                            "rule_priority_mode", "per_target"
+                        ),
+                        "max_targets_per_round": engine.cfg.data.get(
+                            "max_targets_per_round", 2
+                        ),
+                        "preview_refresh_sec": (engine.cfg.data.get("ui") or {}).get(
+                            "rule_preview_refresh_sec", 15
+                        ),
+                    }
+                )
+
+        def _get_api_samples(self, path, query):
+            node = (query.get("node") or [None])[0]
+            nodes_raw = (query.get("nodes") or [None])[0]
+            since = int((query.get("since") or ["0"])[0])
+            limit = int((query.get("limit") or ["5000"])[0])
+            if nodes_raw:
+                nodes = [n for n in nodes_raw.split(",") if n]
+                return self._json(
+                    engine.db.samples_series_multi(
+                        nodes=nodes, since=since, limit=limit
+                    )
+                )
+            return self._json(
+                engine.db.samples_series(node=node, since=since, limit=limit)
+            )
+
+        def _get_api_selections(self, path, query):
+            since = int((query.get("since") or ["0"])[0])
+            group_name = (query.get("group") or [None])[0]
+            limit = int((query.get("limit") or ["5000"])[0])
+            return self._json(
+                engine.db.selections_since(since, group_name, limit)
+            )
+
+        def _get_api_sets(self, path, query):
+            with engine.lock:
+                return self._json(
+                    {
+                        "sets": engine.cfg.data.get("sets") or [],
+                        "summary": engine.sets_summary(),
+                    }
+                )
+
+        def _get_api_settings(self, path, query):
+            return self._json(self._sanitize(engine.cfg.data))
+
+        def _get_api_status(self, path, query):
+            with engine.lock:
+                return self._json(engine.status())
+
+        def _get_api_storage(self, path, query):
+            with engine.lock:
+                return self._json(engine.storage_info())
+
+        def _get_api_traffic(self, path, query):
+            scope_type = (query.get("scope_type") or ["kernel"])[0]
+            scope_name = (query.get("scope_name") or [""])[0]
+            period = (query.get("period") or ["today"])[0]
+            with engine.lock:
+                usage = engine.quota_usage(scope_type, scope_name, period)
+                nodes = engine.scope_nodes(scope_type, scope_name)
+                if period == "month":
+                    quota = (engine.cfg.data.get("traffic_quotas") or {}).get(
+                        engine.quota_key(scope_type, scope_name), {}
+                    )
+                    start, end = engine.month_window(
+                        quota.get("reset_day", 1)
+                    )
+                else:
+                    import datetime as _dt
+
+                    start = end = _dt.date.today().isoformat()
+                if scope_type == "provider":
+                    series = engine.db.traffic_series_by_provider(
+                        scope_name, start, end
+                    )
+                else:
+                    series = engine.db.traffic_series(nodes, start, end)
+                return self._json({"usage": usage, "series": series})
+
+        def _post_api_cf_refresh(self, path, body):
+            engine.refresh_cf_all()
+            with engine.lock:
+                return self._json(engine.cf_status())
+
+        def _post_api_cf_test(self, path, body):
+            result = engine.cf_test(
+                body.get("account_id"),
+                body.get("api_token"),
+                body.get("account_key") or body.get("name"),
+            )
+            return self._json(result)
+
+        def _post_api_config_center_apply(self, path, body):
+            pid = body.get("profile_id")
+            ver = body.get("version")
+            if not pid:
+                return self._json({"error": "profile_id 必填"}, 400)
+            res = center.apply(
+                pid,
+                int(ver) if ver is not None else None,
+                target_path=body.get("target_path"),
+                force=bool(body.get("force")),
+                restart=path.endswith("apply-restart"),
+                note=body.get("note") or "",
+            )
+            return self._json(res)
+
+        def _post_api_config_center_cleanup(self, path, body):
+            return self._json(center.cleanup_unedited())
+
+        def _post_api_config_center_create(self, path, body):
+            prof = center.create_profile(
+                body.get("name") or "新配置方案",
+                data=body.get("data") if isinstance(body.get("data"), dict) else None,
+            )
+            return self._json({"ok": True, "profile": prof})
+
+        def _post_api_config_center_delete(self, path, body):
+            pid = body.get("profile_id")
+            if not pid:
+                return self._json({"error": "profile_id 必填"}, 400)
+            return self._json(center.delete_profile(pid))
+
+        def _post_api_config_center_import(self, path, body):
+            src = body.get("path")
+            if not src:
+                return self._json({"error": "path required"}, 400)
+            prof = center.import_file(src, name=body.get("name"))
+            return self._json({"ok": True, "profile": prof})
+
+        def _post_api_config_center_restore(self, path, body):
+            pid = body.get("profile_id")
+            ver = body.get("version")
+            if not pid or ver is None:
+                return self._json({"error": "profile_id 和 version 必填"}, 400)
+            res = center.restore_version(
+                pid, int(ver), note=body.get("note") or ""
+            )
+            return self._json({"ok": True, **res})
+
+        def _post_api_config_center_save(self, path, body):
+            pid = body.get("profile_id")
+            data = body.get("data")
+            if not pid or not isinstance(data, dict):
+                return self._json({"error": "profile_id 和 data 必填"}, 400)
+            res = center.save_version(pid, data, note=body.get("note") or "")
+            return self._json({"ok": True, **res})
+
+        def _post_api_config_center_validate(self, path, body):
+            pid = body.get("profile_id")
+            ver = body.get("version")
+            data = body.get("data")
+            target = body.get("target_path")
+            run_kernel = bool(body.get("run_kernel", True))
+            if isinstance(data, dict):
+                base_raw = None
+                if pid:
+                    try:
+                        _m, _v, base_raw = center._load_version_raw(
+                            pid, int(ver) if ver is not None else None
+                        )
+                    except Exception:
+                        base_raw = None
+                res = center.validate_data(
+                    data,
+                    base_data=base_raw,
+                    target_path=target,
+                    run_kernel=run_kernel,
+                    profile_id=pid,
+                    version=ver,
+                )
+                return self._json(res)
+            if pid:
+                _m, vmeta, raw = center._load_version_raw(
+                    pid, int(ver) if ver is not None else None
+                )
+                res = center.validate_data(
+                    raw,
+                    base_data=None,
+                    target_path=target,
+                    run_kernel=run_kernel,
+                    profile_id=pid,
+                    version=vmeta.get("version"),
+                )
+                return self._json(res)
+            return self._json({"error": "需要 profile_id 或 data"}, 400)
+
+        def _post_api_config_center_workdraft(self, path, body):
+            pid = body.get("profile_id")
+            if not pid or not isinstance(body.get("data"), dict):
+                return self._json({"error": "profile_id 和 data 必填"}, 400)
+            res = center.save_workdraft(pid, body.get("version"), body["data"])
+            return self._json(res)
+
+        def _post_api_config_center_workdraft_discard(self, path, body):
+            pid = body.get("profile_id")
+            if not pid:
+                return self._json({"error": "profile_id 必填"}, 400)
+            return self._json(center.discard_workdraft(pid))
+
+        def _post_api_config_import(self, path, body):
+            incoming = body.get("config") if isinstance(body.get("config"), dict) else body
+            if not isinstance(incoming, dict):
+                return self._json({"error": "config 必须是对象"}, 400)
+            incoming = json.loads(
+                json.dumps(incoming, ensure_ascii=False)
+            )
+            incoming.pop("_secrets_configured", None)
+            invalid = self._validate_settings_patch(incoming)
+            if invalid:
+                return self._json({"error": invalid}, 400)
+            if isinstance(incoming.get("telegram"), dict):
+                if not incoming["telegram"].get("token"):
+                    incoming["telegram"].pop("token", None)
+            if isinstance(incoming.get("mihomo"), dict):
+                if not incoming["mihomo"].get("secret"):
+                    incoming["mihomo"].pop("secret", None)
+            backup_path = None
+            if os.path.exists(engine.cfg.path):
+                backup_path = "%s.bak-%s" % (
+                    engine.cfg.path,
+                    time.strftime("%Y%m%d-%H%M%S"),
+                )
+                try:
+                    with open(engine.cfg.path, "rb") as src, open(
+                        backup_path, "wb"
+                    ) as dst:
+                        dst.write(src.read())
+                except Exception:
+                    backup_path = None
+            merged = deep_merge(DEFAULT_CONFIG, incoming)
+            engine.cfg.save(merged)
+            engine.diag_cache = None
+            engine.score_cache = {}
+            engine.db.add_decision(
+                "manual",
+                "-",
+                "",
+                "",
+                "config_import",
+                {"backup": backup_path},
+            )
+            return self._json(
+                {
+                    "ok": True,
+                    "backup": backup_path,
+                    "config": self._sanitize(engine.cfg.data),
+                }
+            )
+
+        def _post_api_db_backup(self, path, body):
+            with engine.lock:
+                info = engine.db.backup()
+            engine.db.add_decision(
+                "manual", "-", "", "", "db_backup", info
+            )
+            return self._json({"ok": True, **info})
+
+        def _post_api_db_prune(self, path, body):
+            dbc = engine.cfg.data.get("database") or {}
+            stats = engine.db.prune(
+                samples_days=dbc.get("samples_days", 7),
+                decisions_days=dbc.get("decisions_days", 30),
+                max_mb=dbc.get("max_mb", 100),
+                snapshots_days=dbc.get("snapshots_days", 3),
+                cf_days=dbc.get("cf_days", 30),
+                connection_days=dbc.get("connection_days", 3),
+                passive_days=dbc.get("passive_days", 14),
+            )
+            if body.get("vacuum"):
+                try:
+                    stats["vacuum"] = engine.db.vacuum()
+                    stats["vacuumed"] = True
+                    stats["size_mb"] = stats["vacuum"]["size_mb"]
+                except Exception as exc:
+                    stats["vacuum_error"] = str(exc)
+            engine.db.add_decision(
+                "manual", "-", "", "", "db_prune", stats
+            )
+            return self._json({"ok": True, "stats": stats})
+
+        def _post_api_egress_switch(self, path, body):
+            group_name = str(body.get("group") or "").strip()
+            if not group_name:
+                return self._json({"error": "group required"}, 400)
+            try:
+                with engine.lock:
+                    result = engine.egress_switch(
+                        group_name,
+                        node=body.get("node"),
+                        ip=body.get("ip"),
+                    )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            except RuntimeError as exc:
+                return self._json({"error": str(exc)}, 502)
+            return self._json(result)
+
+        def _post_api_manual_switch(self, path, body):
+            name = body.get("group")
+            if not name or name not in engine.groups():
+                return self._json({"error": "unknown group"}, 400)
+            now = int(time.time())
+            state = engine.db.get_group_state(name)
+            state["last_manual_switch_at"] = now
+            freeze = engine.cfg.data.get("freeze") or {}
+            profile = engine.group_profile(name)
+            if freeze.get("enabled", True) and profile.get(
+                "freeze_enabled", True
+            ):
+                state["frozen_until"] = now + int(freeze.get("hours", 6)) * 3600
+            engine.db.save_group_state(state)
+            engine.db.add_decision(
+                "manual",
+                name,
+                engine.proxies.get(name, {}).get("now", ""),
+                body.get("node", ""),
+                "manual_switch_api",
+                {},
+            )
+            engine.notifier.send(
+                "freeze",
+                "手动切换：%s，已冻结 %s 小时"
+                % (name, freeze.get("hours", 6)),
+            )
+            return self._json({"ok": True, "frozen_until": state["frozen_until"]})
+
+        def _post_api_node_stats_export(self, path, body):
+            res = engine.node_stats.export(body)
+            if not res or not res[0]:
+                return self._json(
+                    {"error": "节点长期统计未开启或没有可导出数据"}, 400
+                )
+            filename, ctype, data = res
+            return self._bytes(data, ctype, filename)
+
+        def _post_api_node_stats_query(self, path, body):
+            with engine.lock:
+                return self._json(
+                    engine.node_stats.overview(
+                        provider=body.get("provider") or "",
+                        group=body.get("group") or "",
+                        range_sec=int(body.get("range") or 0),
+                        sort=body.get("sort") or "score",
+                        q=body.get("q") or "",
+                        limit=int(body.get("limit") or 500),
+                        filters=body.get("filters") or [],
+                        logic=body.get("logic") or "and",
+                        start_ts=body.get("start_ts"),
+                        end_ts=body.get("end_ts"),
+                        point_ts=body.get("point_ts"),
+                        point_window_sec=body.get("point_window_sec") or 10,
+                    )
+                )
+
+        def _post_api_pool(self, path, body):
+            try:
+                with engine.lock:
+                    result = engine.pool_update(
+                        body.get("group") or "",
+                        body.get("op") or "",
+                        body.get("member"),
+                        body.get("fallback_group"),
+                    )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json(result)
+
+        def _post_api_pool_switch_best(self, path, body):
+            name = body.get("group")
+            if not name:
+                return self._json({"error": "group required"}, 400)
+            try:
+                with engine.lock:
+                    result = engine.switch_pool_best(name)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json(result, 200 if result.get("ok") else 400)
+
+        def _post_api_probe(self, path, body):
+            return self._json(engine.active_probe(force=True))
+
+        def _post_api_research(self, path, body):
+            groups = body.get("groups") or []
+            nodes = body.get("nodes") or []
+            if not isinstance(groups, list) or not isinstance(
+                nodes, list
+            ):
+                return self._json(
+                    {"error": "groups/nodes must be lists"}, 400
+                )
+            hours = int(body.get("hours") or 6)
+            if hours < 1 or hours > 72:
+                return self._json({"error": "invalid hours"}, 400)
+            override = body.get("override")
+            if override is not None and not isinstance(override, dict):
+                return self._json(
+                    {"error": "override must be object"}, 400
+                )
+            with engine.lock:
+                return self._json(
+                    engine.research(
+                        groups, nodes, hours, override
+                    )
+                )
+
+        def _post_api_restart(self, path, body):
+            def _restart():
+                time.sleep(0.8)
+                os._exit(0)
+
+            threading.Thread(target=_restart, daemon=True).start()
+            return self._json(
+                {
+                    "ok": True,
+                    "message": "调度程序将在约 1 秒后重启，procd 会自动拉起（约 5 秒）",
+                }
+            )
+
+        def _post_api_resume(self, path, body):
+            engine.paused = False
+            return self._json(
+                {"ok": True, "paused": engine.paused}
+            )
+
+        def _post_api_rules(self, path, body):
+            rules = body.get("rules")
+            if not isinstance(rules, list):
+                return self._json({"error": "rules must be a list"}, 400)
+            errors = []
+            for rule in rules:
+                if rule.get("actions"):
+                    errs, _warns = engine.validate_rule_v2(rule)
+                    errors.extend(errs)
+                else:
+                    err = validate_rule(rule)
+                    if err:
+                        errors.append(err)
+            if errors and not body.get("force"):
+                return self._json({"error": "; ".join(errors)}, 400)
+            if "mode" in body and body["mode"] not in ("off", "recommend", "switch"):
+                return self._json({"error": "invalid mode"}, 400)
+            engine.cfg.update({"rules": rules})
+            engine.diag_cache = None
+            return self._json({"ok": True, "rules": rules})
+
+        def _post_api_rules_preview(self, path, body):
+            rule = body.get("rule")
+            if not isinstance(rule, dict):
+                return self._json({"error": "rule required"}, 400)
+            with engine.lock:
+                return self._json(engine.preview_rule_v2(rule))
+
+        def _post_api_rules_preview_all(self, path, body):
+            rules = body.get("rules")
+            if not isinstance(rules, list):
+                return self._json({"error": "rules must be a list"}, 400)
+            results = []
+            with engine.lock:
+                for rule in rules:
+                    if not isinstance(rule, dict):
+                        continue
+                    try:
+                        results.append(engine.preview_rule_v2(rule))
+                    except Exception as exc:
+                        results.append(
+                            {
+                                "name": rule.get("name") or rule.get("id"),
+                                "ready": False,
+                                "reason": "error",
+                                "errors": [str(exc)],
+                                "warnings": [],
+                                "actions": [],
+                                "targets": [],
+                                "blocked_by": [],
+                            }
+                        )
+            return self._json({"results": results})
+
+        def _post_api_rules_test(self, path, body):
+            rules = body.get("rules")
+            if rules is None:
+                rules = engine.cfg.data.get("rules") or []
+            with engine.lock:
+                results = engine.rules_test(rules)
+            return self._json({"results": results})
+
+        def _post_api_sets(self, path, body):
+            sets = body.get("sets")
+            if not isinstance(sets, list):
+                return self._json({"error": "sets must be a list"}, 400)
+            ids = [s.get("id") for s in sets if isinstance(s, dict)]
+            if len(ids) != len(set(ids)):
+                return self._json({"error": "集合 id 重复"}, 400)
+            errors = []
+            known = set(ids)
+            for item in sets:
+                for operand in item.get("operands") or []:
+                    if operand not in known:
+                        errors.append(
+                            "集合 %s 引用了不存在的集合 %s"
+                            % (item.get("id"), operand)
+                        )
+            if engine.proxies:
+                for item in sets:
+                    try:
+                        engine.set_members(item)
+                    except Exception as exc:
+                        errors.append(str(exc))
+            if errors and not body.get("force"):
+                return self._json({"error": "; ".join(errors)}, 400)
+            engine.cfg.update({"sets": sets})
+            engine.diag_cache = None
+            return self._json({"ok": True, "sets": sets})
+
+        def _post_api_sets_preview(self, path, body):
+            definition = body.get("definition")
+            if not isinstance(definition, dict):
+                return self._json({"error": "definition required"}, 400)
+            definition = dict(definition)
+            definition["id"] = "__preview__"
+            with engine.lock:
+                engine.set_cache.pop("__preview__", None)
+                metrics = engine.set_metrics(definition)
+                engine.set_cache.pop("__preview__", None)
+            return self._json(metrics)
+
+        def _post_api_settings(self, path, body):
+            patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
+            if not isinstance(patch, dict):
+                return self._json({"error": "invalid patch"}, 400)
+            patch = json.loads(json.dumps(patch, ensure_ascii=False))
+            if "mode" in patch and patch["mode"] not in ("off", "recommend", "switch"):
+                return self._json({"error": "invalid mode"}, 400)
+            invalid = self._validate_settings_patch(patch)
+            if invalid:
+                return self._json({"error": invalid}, 400)
+            if isinstance(patch.get("telegram"), dict):
+                if not patch["telegram"].get("token"):
+                    patch["telegram"].pop("token", None)
+            if isinstance(patch.get("mihomo"), dict):
+                if not patch["mihomo"].get("secret"):
+                    patch["mihomo"].pop("secret", None)
+            cf_patch = patch.get("cloudflare")
+            if isinstance(cf_patch, dict) and isinstance(
+                cf_patch.get("accounts"), list
+            ):
+                old_accounts = (
+                    (engine.cfg.data.get("cloudflare") or {}).get(
+                        "accounts"
+                    )
+                    or []
+                )
+                old_tokens = {}
+                for item in old_accounts:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("name"):
+                        old_tokens["name:" + str(item["name"])] = str(
+                            item.get("api_token") or ""
+                        )
+                    if item.get("account_id"):
+                        old_tokens[
+                            "id:" + str(item["account_id"])
+                        ] = str(item.get("api_token") or "")
+                for acc in cf_patch["accounts"]:
+                    if not isinstance(acc, dict):
+                        continue
+                    acc.pop("api_token_configured", None)
+                    token = str(acc.get("api_token") or "").strip()
+                    if not token:
+                        token = old_tokens.get(
+                            "name:" + str(acc.get("name") or ""), ""
+                        ) or old_tokens.get(
+                            "id:" + str(acc.get("account_id") or ""), ""
+                        )
+                    if token:
+                        acc["api_token"] = token
+            backup_info = None
+            db_patch = patch.get("database")
+            if isinstance(db_patch, dict) and db_patch.get("path"):
+                target = str(db_patch["path"]).strip()
+                parent = os.path.dirname(os.path.abspath(target))
+                try:
+                    os.makedirs(parent, exist_ok=True)
+                except Exception as exc:
+                    return self._json(
+                        {"error": "数据库目录不可用: %s" % exc}, 400
+                    )
+                if not os.access(parent, os.W_OK):
+                    return self._json(
+                        {"error": "数据库目录不可写: %s" % parent}, 400
+                    )
+            if patch.get("reset_dry_run"):
+                patch = dict(patch)
+                patch.pop("reset_dry_run", None)
+                patch.setdefault("dry_run", {})["until"] = None
+            old_cfg = json.loads(
+                json.dumps(engine.cfg.data, ensure_ascii=False)
+            )
+            db_patch = patch.get("database")
+            if (
+                isinstance(db_patch, dict)
+                and db_patch.get("path")
+                and os.path.abspath(str(db_patch["path"]).strip())
+                != engine.db_path
+            ):
+                try:
+                    backup_info = engine.db.backup()
+                except Exception as exc:
+                    return self._json(
+                        {"error": "切换前备份旧数据库失败: %s" % exc},
+                        500,
+                    )
+            engine.cfg.update(patch)
+            engine.diag_cache = None
+            engine.score_cache = {}
+            if patch.get("mode") == "switch":
+                dry = engine.cfg.data.get("dry_run") or {}
+                if not dry.get("until") and int(dry.get("hours") or 0) > 0:
+                    engine.cfg.update(
+                        {
+                            "dry_run": {
+                                "until": int(time.time())
+                                + int(dry["hours"]) * 3600
+                            }
+                        }
+                    )
+            changed = []
+            for key in sorted(
+                set(old_cfg.keys()) | set(engine.cfg.data.keys())
+            ):
+                if old_cfg.get(key) != engine.cfg.data.get(key):
+                    changed.append(key)
+            detail = {"changed": changed}
+            if backup_info:
+                detail["db_backup"] = backup_info.get("path")
+            engine.db.add_decision(
+                "manual", "-", "", "", "settings_update", detail
+            )
+            resp = self._sanitize(engine.cfg.data)
+            if backup_info:
+                resp["_db_backup"] = backup_info
+            return self._json(resp)
+
+        def _post_api_telegram_test(self, path, body):
+            ok, err = engine.notifier.test()
+            return self._json({"ok": ok, "error": err}, 200 if ok else 400)
+
+        def _post_api_tick(self, path, body):
+            engine.tick()
+            return self._json({"ok": True, "last_tick": engine.last_tick})
+
+        def _post_api_unfreeze(self, path, body):
+            name = body.get("group")
+            if not name or name not in engine.groups():
+                return self._json({"error": "unknown group"}, 400)
+            with engine.lock:
+                result = engine.unfreeze_group(
+                    name,
+                    reset_anti_flap=bool(body.get("reset_anti_flap")),
+                    evaluate=bool(body.get("evaluate")),
+                )
+            return self._json(result)
+
 
     return Handler
 

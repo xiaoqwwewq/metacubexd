@@ -148,6 +148,10 @@ async function api(path: string, options: RequestInit = {}) {
 }
 
 const status = ref<Status | null>(null)
+const accessInfo = ref<any>(null)
+const secretExportAllowed = computed(
+  () => accessInfo.value?.access?.secret_export !== false,
+)
 const groups = ref<GroupInfo[]>([])
 const decisions = ref<Decision[]>([])
 const logScope = ref<'all' | 'enabled' | 'disabled' | 'selected'>('all')
@@ -268,6 +272,20 @@ const tabs = [
 ] as const
 let timer: ReturnType<typeof setInterval> | null = null
 
+function setAccessList(
+  key: 'allow_networks' | 'deny_networks' | 'allowed_hosts',
+  event: Event,
+) {
+  const raw = (event.target as HTMLInputElement).value || ''
+  const items = raw
+    .split(/[\s,;]+/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+  if (settings.value?.router?.access) {
+    settings.value.router.access[key] = items
+  }
+}
+
 function setTab(key: (typeof tabs)[number]['key']) {
   activeTab.value = key
   saveUiPrefs({ active_tab: key })
@@ -354,6 +372,14 @@ const targetGroupNames = computed(() =>
 
 async function loadStatus() {
   status.value = await api('/api/status')
+}
+
+async function loadAccess() {
+  try {
+    accessInfo.value = await api('/api/health')
+  } catch {
+    // 访问被拒时由 error 横幅提示，这里不覆盖已有信息
+  }
 }
 
 async function loadGroups() {
@@ -923,6 +949,12 @@ async function pruneDb() {
 }
 
 function downloadConfig(includeSecrets = false) {
+  if (includeSecrets && !secretExportAllowed.value) {
+    toast.error(
+      '含密钥导出只允许在路由器本机（127.0.0.1:51890）执行；如需在内网导出，请在“设置 → 访问控制”里开启“允许内网导出密钥”',
+    )
+    return
+  }
   if (
     includeSecrets &&
     !confirm('导出内容将包含 Telegram Token 和 mihomo Secret，继续？')
@@ -1034,6 +1066,7 @@ async function refreshLive() {
   try {
     await Promise.all([
       loadStatus(),
+      loadAccess(),
       loadGroups(),
       loadDecisions(),
       loadNotify(),
@@ -1141,6 +1174,27 @@ function ensureForms() {
   if (settings.value.database.passive_days === undefined) {
     settings.value.database.passive_days = 14
   }
+  if (!settings.value.router) settings.value.router = {}
+  if (!settings.value.router.access) {
+    settings.value.router.access = {
+      enabled: true,
+      allow_loopback: true,
+      allow_private: true,
+      allow_local_subnets: true,
+      allow_networks: [],
+      deny_networks: [],
+      allow_public: false,
+      host_check: true,
+      allowed_hosts: [],
+      cors_any_origin: false,
+      secret_export_local_only: true,
+      allow_secret_export_private: false,
+    }
+  }
+  const acc = settings.value.router.access
+  if (!Array.isArray(acc.allow_networks)) acc.allow_networks = []
+  if (!Array.isArray(acc.deny_networks)) acc.deny_networks = []
+  if (!Array.isArray(acc.allowed_hosts)) acc.allowed_hosts = []
   if (!settings.value.ui) {
     settings.value.ui = { rule_preview_refresh_sec: 15 }
   }
@@ -1229,6 +1283,7 @@ async function loadAll() {
   try {
     await Promise.all([
       loadSettings(),
+      loadAccess(),
       loadEgressMeta(),
       loadRules(),
       loadProviders(),
@@ -1414,6 +1469,30 @@ async function saveSettings() {
       raw_days: Number(s.node_stats?.raw_days ?? 7),
       snapshot_days: Number(s.node_stats?.snapshot_days ?? 30),
       hourly_days: Number(s.node_stats?.hourly_days ?? 365),
+    },
+    router: {
+      access: {
+        enabled: s.router?.access?.enabled !== false,
+        allow_loopback: s.router?.access?.allow_loopback !== false,
+        allow_private: s.router?.access?.allow_private !== false,
+        allow_local_subnets: s.router?.access?.allow_local_subnets !== false,
+        allow_public: false,
+        host_check: s.router?.access?.host_check !== false,
+        cors_any_origin: !!s.router?.access?.cors_any_origin,
+        secret_export_local_only:
+          s.router?.access?.secret_export_local_only !== false,
+        allow_secret_export_private:
+          !!s.router?.access?.allow_secret_export_private,
+        allow_networks: (s.router?.access?.allow_networks || [])
+          .map((x: string) => String(x).trim())
+          .filter(Boolean),
+        deny_networks: (s.router?.access?.deny_networks || [])
+          .map((x: string) => String(x).trim())
+          .filter(Boolean),
+        allowed_hosts: (s.router?.access?.allowed_hosts || [])
+          .map((x: string) => String(x).trim())
+          .filter(Boolean),
+      },
     },
     ui: {
       rule_preview_refresh_sec: Number(s.ui?.rule_preview_refresh_sec ?? 15),
@@ -2219,6 +2298,20 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="flex items-center gap-2">
+        <span
+          v-if="accessInfo?.access"
+          class="badge badge-ghost badge-sm"
+          :title="`来源 ${accessInfo.access.source || '--'}｜${accessInfo.access.secret_export ? '可在本机导出密钥' : '含密钥导出仅限路由器本机'}`"
+        >
+          {{
+            accessInfo.access.loopback
+              ? '本机'
+              : accessInfo.access.lan
+                ? '局域网'
+                : '非局域网'
+          }}
+          · {{ accessInfo.access.source || '--' }}
+        </span>
         <span
           class="badge"
           :class="status?.mode === 'switch' ? 'badge-success' : 'badge-ghost'"
@@ -5143,6 +5236,211 @@ onBeforeUnmount(() => {
                 <span class="text-[11px] text-base-content/40">
                   7–3650；用于 30 天/半年/全部时间范围的走势图与长期排行
                 </span>
+              </label>
+            </div>
+          </details>
+        </section>
+
+        <!-- 15. access control -->
+        <section
+          class="rounded-2xl border border-base-content/10 bg-base-200 p-4 text-xs lg:col-span-2"
+        >
+          <div class="mb-1 flex flex-wrap items-center gap-2">
+            <span class="font-medium">⑮ 访问控制（仅局域网）</span>
+            <span class="badge badge-ghost badge-xs">
+              当前来源 {{ accessInfo?.access?.source || '--' }}
+            </span>
+            <span
+              v-if="accessInfo?.access"
+              class="badge badge-xs"
+              :class="
+                accessInfo.access.loopback || accessInfo.access.lan
+                  ? 'badge-success'
+                  : 'badge-warning'
+              "
+            >
+              {{
+                accessInfo.access.loopback
+                  ? '本机'
+                  : accessInfo.access.lan
+                    ? '局域网'
+                    : '非局域网'
+              }}
+            </span>
+            <span
+              v-if="accessInfo?.access"
+              class="badge badge-xs"
+              :class="
+                accessInfo.access.secret_export
+                  ? 'badge-success'
+                  : 'badge-warning'
+              "
+            >
+              {{
+                accessInfo.access.secret_export
+                  ? '可导出密钥'
+                  : '密钥导出已限制'
+              }}
+            </span>
+          </div>
+          <details class="settings-body mt-2">
+            <summary
+              class="settings-toggle flex cursor-pointer items-center gap-1 text-[11px] text-base-content/50 select-none"
+            >
+              <span class="when-closed">▸ 展开详细设置</span>
+              <span class="when-open">▾ 收起详细设置</span>
+            </summary>
+            <p class="mb-3 text-base-content/50">
+              51890 只对「本机 + 局域网」开放：公网来源一律
+              403，公网域名解析回内网的 Host 头也会被拒绝（防 DNS
+              重绑定）。含密钥的配置导出默认只能在路由器本机执行。保存后即时生效，不需要重启调度程序。
+            </p>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.enabled"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">启用访问控制</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >关闭后不再限制（不建议）</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.allow_private"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">允许局域网访问</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >10/8、172.16/12、192.168/16、169.254、100.64、fc00::/7、fe80::/10</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.allow_loopback"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">允许本机访问</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >127.0.0.1 / ::1；本机脚本依赖它</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.allow_local_subnets"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">允许路由器自身网段</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >手机/电脑用路由器全局 IPv6 地址访问时也能通过</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.host_check"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">校验 Host 头</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >只接受 IP、单段主机名、.lan/.local/.home.arpa 等</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.secret_export_local_only"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">含密钥导出仅限本机</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >Telegram Token / mihomo Secret / CF API Token</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.allow_secret_export_private"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">允许内网导出密钥</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >开启后局域网设备也能导出明文密钥，请谨慎</span
+                  >
+                </span>
+              </label>
+              <label class="flex items-center gap-2">
+                <input
+                  v-model="settings.router.access.cors_any_origin"
+                  type="checkbox"
+                  class="toggle toggle-sm"
+                />
+                <span>
+                  <span class="block font-medium">CORS 允许任意来源</span>
+                  <span class="text-[11px] text-base-content/40"
+                    >默认关闭，只回显内网来源；一般不要开启</span
+                  >
+                </span>
+              </label>
+              <label class="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
+                额外允许网段（逗号或空格分隔，可留空）
+                <input
+                  :value="
+                    (settings.router.access.allow_networks || []).join(' ')
+                  "
+                  placeholder="例如 2408:8266:b321:1950::/64"
+                  class="input-bordered input input-sm"
+                  @change="setAccessList('allow_networks', $event)"
+                />
+                <span class="text-[11px] text-base-content/40"
+                  >用于非 RFC1918 的自定义网段；优先级高于默认判断</span
+                >
+              </label>
+              <label class="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
+                拒绝网段（逗号或空格分隔，可留空）
+                <input
+                  :value="
+                    (settings.router.access.deny_networks || []).join(' ')
+                  "
+                  placeholder="例如 10.10.10.66/32"
+                  class="input-bordered input input-sm"
+                  @change="setAccessList('deny_networks', $event)"
+                />
+                <span class="text-[11px] text-base-content/40"
+                  >优先级最高，命中即拒绝；可用于封禁某台 LAN 设备</span
+                >
+              </label>
+              <label class="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
+                允许的 Host（逗号或空格分隔，可留空）
+                <input
+                  :value="
+                    (settings.router.access.allowed_hosts || []).join(' ')
+                  "
+                  placeholder="例如 router.example.com"
+                  class="input-bordered input input-sm"
+                  @change="setAccessList('allowed_hosts', $event)"
+                />
+                <span class="text-[11px] text-base-content/40"
+                  >用域名访问面板时填这里；IP 与内网后缀无需填写</span
+                >
               </label>
             </div>
           </details>

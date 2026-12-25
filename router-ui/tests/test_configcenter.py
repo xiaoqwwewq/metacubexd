@@ -222,8 +222,8 @@ class ConfigCenterTest(unittest.TestCase):
     def test_workdraft_delete_and_cleanup(self):
         engine, center, tmp, cfg_dir, active = self._engine()
         p1 = center.import_file(active)
-        p2 = center.import_file(active)
-        pid1, pid2 = p1["id"], p2["id"]
+        center.import_file(active)
+        pid1 = p1["id"]
         # unedited profiles are cleanup candidates
         self.assertTrue(p1["unedited"])
         res = center.save_workdraft(pid1, 1, {"mode": "global"})

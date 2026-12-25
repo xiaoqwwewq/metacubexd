@@ -8,6 +8,7 @@ import { useSchedulerApi } from '~/composables/useSchedulerApi'
 defineOptions({ name: 'ConfigCenter' })
 
 const { api, agentBase } = useSchedulerApi()
+const secretExportAllowed = ref(true)
 
 type Selection =
   | { kind: 'sub'; section: string; sub: string }
@@ -1345,6 +1346,12 @@ async function restoreVersion() {
 
 function exportYaml(includeSecrets = false) {
   if (!current.value) return
+  if (includeSecrets && !secretExportAllowed.value) {
+    toast.error(
+      '含凭据导出只允许在路由器本机（127.0.0.1:51890）执行；如需内网导出，请在“设置 → 访问控制”开启“允许内网导出密钥”',
+    )
+    return
+  }
   if (
     includeSecrets &&
     !confirm('包含明文密码/订阅链接等凭据，确认导出吗？请妥善保管导出的文件。')
@@ -1550,6 +1557,12 @@ const selectedFileInfo = computed(() =>
 )
 
 onMounted(async () => {
+  try {
+    const health = await api('/api/health')
+    secretExportAllowed.value = health?.access?.secret_export !== false
+  } catch {
+    // 访问被拒时后端会返回 403，这里只是提前提示
+  }
   await refreshOverview()
   if (profiles.value.length) {
     const p = profiles.value[0]

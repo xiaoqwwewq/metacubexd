@@ -2,8 +2,20 @@ import copy
 import json
 import os
 
+from .access import DEFAULT_ACCESS
+
+# 配置结构版本：改动 DEFAULT_CONFIG 的键语义时 +1，并在 migrate() 里补迁移。
+CONFIG_VERSION = 2
+
+# 曾经存在、但代码从未读取的键；留在旧 config.json 里只会误导使用者。
+DEAD_KEYS = (
+    ("sampling", "active_concurrency"),
+    ("sampling", "active_max_nodes"),
+    ("passive_traffic", "store_days"),
+)
+
 DEFAULT_CONFIG = {
-    "config_version": 1,
+    "config_version": CONFIG_VERSION,
     "mode": "off",  # off | recommend | switch
     "manage_all_groups": False,  # true: manage every selector; false: only groups.{name}.enabled
     "mihomo": {
@@ -11,7 +23,12 @@ DEFAULT_CONFIG = {
         "secret": "",
         "config_path": "/cus/mihomo/config.yaml",
     },
-    "router": {"listen": "0.0.0.0", "port": 51890},
+    "router": {
+        "listen": "0.0.0.0",
+        "port": 51890,
+        # 访问控制：只允许本机 + 局域网，公网来源直接 403（见 agent/access.py）
+        "access": dict(DEFAULT_ACCESS),
+    },
     "data_dir": "/opt/router-ui/data",
     "provider_dir": "/cus/mihomo/proxy_providers",
     "scoring": {
@@ -63,8 +80,6 @@ DEFAULT_CONFIG = {
         "poll_seconds": 60,
         "connections_poll_seconds": 15,
         "min_test_interval_sec": 60,
-        "active_concurrency": 4,
-        "active_max_nodes": 10,
         "stale_minutes": 10,
         "hot_stale_minutes": 3,
         "snapshot_interval_sec": 300,
@@ -153,7 +168,6 @@ DEFAULT_CONFIG = {
         "stall_mbps": 0.2,
         "max_connections": 4000,
         "recent_seconds": 180,
-        "store_days": 14,
         "exclude_hosts": [
             "www.gstatic.com",
             "connectivitycheck.gstatic.com",
@@ -213,6 +227,29 @@ def deep_merge(base, override):
     return out
 
 
+def migrate(data):
+    """Bring a merged config dict up to CONFIG_VERSION, in place.
+
+    Only removes keys that the code never read (DEAD_KEYS) and bumps
+    ``config_version``. Everything else is left untouched so unknown or
+    future keys survive a downgrade/upgrade cycle.
+
+    Returns True when something changed and the caller should persist it.
+    """
+    if not isinstance(data, dict):
+        return False
+    changed = False
+    for section, key in DEAD_KEYS:
+        block = data.get(section)
+        if isinstance(block, dict) and key in block:
+            block.pop(key, None)
+            changed = True
+    if data.get("config_version") != CONFIG_VERSION:
+        data["config_version"] = CONFIG_VERSION
+        changed = True
+    return changed
+
+
 class Config:
     def __init__(self, path):
         self.path = path
@@ -224,6 +261,11 @@ class Config:
             with open(self.path, "r", encoding="utf-8") as f:
                 user = json.load(f)
             self.data = deep_merge(DEFAULT_CONFIG, user)
+            if migrate(self.data):
+                try:
+                    self.save()
+                except OSError:
+                    pass
         return self.data
 
     def save(self, data=None):

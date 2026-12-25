@@ -733,6 +733,71 @@ const diagTips = computed(() => {
   return tips
 })
 
+const phaseLabels: Record<string, string> = {
+  refresh: '刷新内核节点',
+  connections: '连接采样',
+  active_probe: '主动补测',
+  hot_probe: '当前节点热探测',
+  egress_probe: '出口代表探测',
+  evaluate: '评分汇总',
+  rules: '规则评估',
+  snapshots: '快照/分组指标',
+}
+
+const phaseRows = computed(() => {
+  const phases = res.value?.tick_phases || {}
+  return Object.keys(phaseLabels)
+    .filter((key) => phases[key])
+    .map((key) => ({
+      key,
+      label: phaseLabels[key],
+      last: Math.round(Number(phases[key].last_ms || 0)),
+      avg: Math.round(Number(phases[key].avg_ms || 0)),
+      max: Math.round(Number(phases[key].max_ms || 0)),
+      count: Number(phases[key].count || 0),
+    }))
+})
+
+const jobDefs = [
+  { key: 'maintenance', label: '维护（清理/压缩）', interval: 300 },
+  { key: 'egress_probe', label: '出口代表探测', interval: 420 },
+  { key: 'hot_probe', label: '当前节点热探测', interval: 60 },
+  { key: 'active_probe', label: '主动补测', interval: 60 },
+  { key: 'snapshots', label: '节点评分快照', interval: 300 },
+  { key: 'provider_sync', label: 'provider 全量同步', interval: 1800 },
+  { key: 'group_metrics', label: '分组指标记录', interval: 300 },
+]
+
+const jobRows = computed(() =>
+  jobDefs.map((def) => {
+    const raw = res.value?.[def.key] || {}
+    const running = !!raw.running
+    const failed = raw.ok === false
+    return {
+      key: def.key,
+      label: def.label,
+      interval: def.interval,
+      last_ms: raw.last_ms ?? null,
+      last_ts: raw.last_ts ?? 0,
+      error: raw.error || '',
+      stateLabel: running
+        ? '运行中'
+        : failed
+          ? '失败'
+          : raw.last_ts
+            ? '正常'
+            : '未运行',
+      badgeClass: running
+        ? 'badge-info'
+        : failed
+          ? 'badge-error'
+          : raw.last_ts
+            ? 'badge-success'
+            : 'badge-ghost',
+    }
+  }),
+)
+
 async function saveResourceSettings() {
   if (!settings.value) return
   if (dangerCount.value > 0) {
@@ -1117,6 +1182,70 @@ onBeforeUnmount(() => {
                   : '资源保护未触发'
               }}
             </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-2xl border border-base-content/10 bg-base-200 p-4">
+        <div class="mb-2 flex items-center justify-between text-sm font-medium">
+          <span>调度分段耗时（最近 2 小时）</span>
+          <span class="text-xs text-base-content/50">单位 ms</span>
+        </div>
+        <div v-if="phaseRows.length" class="overflow-x-auto">
+          <table class="table table-xs">
+            <thead>
+              <tr>
+                <th>阶段</th>
+                <th>最近</th>
+                <th>平均</th>
+                <th>最大</th>
+                <th>样本</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="p in phaseRows" :key="p.key">
+                <td>{{ p.label }}</td>
+                <td>{{ p.last }} ms</td>
+                <td>{{ p.avg }} ms</td>
+                <td>{{ p.max }} ms</td>
+                <td>{{ p.count }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="text-xs text-base-content/50">
+          暂无可用的分段数据（需要至少一轮 tick）。
+        </div>
+      </div>
+
+      <div class="rounded-2xl border border-base-content/10 bg-base-200 p-4">
+        <div class="mb-2 flex items-center justify-between text-sm font-medium">
+          <span>后台任务状态</span>
+          <span class="text-xs text-base-content/50">
+            已移出 tick 的重动作，单飞运行
+          </span>
+        </div>
+        <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <div
+            v-for="job in jobRows"
+            :key="job.key"
+            class="rounded-xl bg-base-100/50 p-3 text-xs"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium">{{ job.label }}</span>
+              <span class="badge badge-xs" :class="job.badgeClass">
+                {{ job.stateLabel }}
+              </span>
+            </div>
+            <div class="mt-1 text-base-content/60">
+              最近耗时 {{ job.last_ms ?? '--' }} ms · 约每 {{ job.interval }} 秒
+            </div>
+            <div class="text-base-content/50">
+              最近运行 {{ job.last_ts ? fmtTime(job.last_ts) : '--' }}
+            </div>
+            <div v-if="job.error" class="mt-1 break-all text-error">
+              {{ job.error }}
+            </div>
           </div>
         </div>
       </div>

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
     paths-ignore:
       - 'docs/**'
       - '**.md'
@@ -83,3 +84,26 @@ jobs:
           verbose: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # router-ui 后端：路由器运行时是 Python 3.9，本地是 3.14；
+  # 必须在 3.9 上跑，否则 3.10+ 语法（match / X | None）会在部署时才炸。
+  router-ui-python:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Install ruff
+        run: pip install ruff==0.15.15
+
+      - name: Lint (target py39)
+        working-directory: router-ui
+        run: ruff check .
+
+      - name: Unit tests on Python 3.9
+        working-directory: router-ui
+        run: python -m unittest discover -s tests -v

@@ -120,6 +120,8 @@ const nav = computed<any[]>(() => {
     .filter((p: any) => p.nodes.length)
 })
 const info = computed(() => overview.value?.info || {})
+const dbPath = computed(() => String(info.value?.path || ''))
+const sharedDb = computed(() => dbPath.value.endsWith('agent.db'))
 const selectedNavNode = computed(() => {
   for (const p of overview.value?.nav || []) {
     for (const n of p.nodes || []) {
@@ -862,7 +864,7 @@ watch(range, () => {
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-sm font-medium">节点统计</span>
         <span class="text-base-content/50">
-          长期节点档案（独立数据库）：只记录“按组管理”启用策略组涉及的当前节点；节点连接参数变化会重新统计，消失会自动删除。
+          长期节点档案：只记录“按组管理”启用策略组涉及的当前节点；节点连接参数变化会重新统计，消失会自动删除。
         </span>
         <span
           v-if="info.size_mb !== undefined"
@@ -870,6 +872,14 @@ watch(range, () => {
         >
           库 {{ info.size_mb }} / {{ info.max_mb }} MB
         </span>
+        <span
+          class="badge badge-xs"
+          :class="sharedDb ? 'badge-success' : 'badge-warning'"
+          :title="dbPath"
+        >
+          {{ sharedDb ? '与调度库共用 agent.db' : '独立库' }}
+        </span>
+        <span v-if="dbPath" class="text-base-content/40">{{ dbPath }}</span>
         <button
           v-if="navCollapsed"
           class="btn btn-ghost btn-xs"

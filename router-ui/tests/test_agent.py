@@ -7,7 +7,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent.config import Config, DEFAULT_CONFIG, deep_merge
+from agent.config import (
+    CONFIG_VERSION,
+    Config,
+    DEFAULT_CONFIG,
+    deep_merge,
+    migrate,
+)
 from agent.db import DB
 from agent.engine import (
     KERNEL_TOTAL_KEY,
@@ -413,6 +419,59 @@ class StorageTest(unittest.TestCase):
         cfg2 = Config(path)
         self.assertEqual(cfg2.data["mode"], "switch")
         self.assertEqual(cfg2.data["database"]["max_mb"], 150)
+
+    def test_subsystem_errors_recorded_and_cleared(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine._record_subsystem_error("node_stats", RuntimeError("boom"))
+        engine._record_subsystem_error("node_stats", RuntimeError("boom2"))
+        errs = engine.health_summary().get("subsystem_errors") or {}
+        self.assertEqual(errs["node_stats"]["count"], 2)
+        self.assertEqual(errs["node_stats"]["message"], "boom2")
+        engine.subsystem_errors.pop("node_stats", None)
+        self.assertNotIn(
+            "node_stats", engine.health_summary()["subsystem_errors"]
+        )
+        engine.stop()
+        engine.db.close()
+
+    def test_config_migrate_drops_dead_keys(self):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "config.json")
+        raw = {
+            "config_version": 1,
+            "mode": "switch",
+            "sampling": {
+                "active_concurrency": 4,
+                "active_max_nodes": 10,
+                "active": {"max_nodes": 20, "keep": True},
+            },
+            "passive_traffic": {"enabled": True, "store_days": 14},
+            "custom_future_key": {"x": 1},
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(raw, f)
+
+        cfg = Config(path)
+        self.assertEqual(cfg.data["config_version"], CONFIG_VERSION)
+        self.assertNotIn("active_concurrency", cfg.data["sampling"])
+        self.assertNotIn("active_max_nodes", cfg.data["sampling"])
+        self.assertNotIn("store_days", cfg.data["passive_traffic"])
+        self.assertEqual(cfg.data["sampling"]["active"]["max_nodes"], 20)
+        self.assertTrue(cfg.data["sampling"]["active"]["keep"])
+        self.assertTrue(cfg.data["passive_traffic"]["enabled"])
+        self.assertEqual(cfg.data["custom_future_key"], {"x": 1})
+
+        # Migration is persisted so the file stops carrying misleading keys.
+        with open(path, encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk["config_version"], CONFIG_VERSION)
+        self.assertNotIn("store_days", on_disk["passive_traffic"])
+
+        # Second pass is a no-op.
+        self.assertFalse(migrate(json.loads(json.dumps(cfg.data))))
 
 
 class ColorScoringTest(unittest.TestCase):
@@ -1373,6 +1432,791 @@ class DiagnosticsTest(unittest.TestCase):
         )
         engine.db.close()
 
+
+class MaintenanceTest(unittest.TestCase):
+    """prune + long-term stats compaction must not block the scheduler tick."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def _stub_tick_body(self, engine):
+        """Remove network/eval steps so tick() only exercises maintenance."""
+        engine.refresh = lambda: None
+        engine.refresh_connections = lambda: None
+        engine.active_probe = lambda force=False: {}
+        engine.hot_probe = lambda: {}
+        engine.egress_rep_probe = lambda: {}
+        engine.evaluate_all = lambda: None
+        engine.evaluate_rules_v2 = lambda: None
+        engine.evaluate_rules = lambda: None
+        engine.record_group_metrics = lambda now: None
+        engine.record_node_snapshots = lambda now: None
+        engine._resource_state = lambda: (True, {})
+
+    def test_tick_does_not_wait_for_prune(self):
+        engine = self._engine()
+        self._stub_tick_body(engine)
+        calls = []
+
+        def slow_prune(**kwargs):
+            calls.append(kwargs)
+            time.sleep(0.6)
+            return {"size_mb": 1.0}
+
+        engine.db.prune = slow_prune
+        engine.node_stats.maintain = lambda now: None
+
+        started = time.time()
+        engine.tick()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "tick must not block on prune")
+        self.assertTrue(engine.maint_state.get("running") or calls)
+        self.assertTrue(engine.wait_for_maintenance(5.0))
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(engine.maint_state.get("ok"))
+        self.assertGreaterEqual(engine.maint_state.get("last_ms") or 0, 500)
+
+        series = engine.db.metrics_series("tick_ms", 0, 50)
+        self.assertTrue(series, "tick_ms metric should be recorded")
+        self.assertLess(series[-1][1], 500, "tick_ms must not include prune time")
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_maintenance_once_records_subsystem_error(self):
+        engine = self._engine()
+
+        def boom(**kwargs):
+            raise RuntimeError("prune failed")
+
+        engine.db.prune = boom
+        engine.node_stats.maintain = lambda now: None
+        engine.maintenance_once(int(time.time()))
+
+        errs = engine.subsystem_errors or {}
+        self.assertIn("db_prune", errs)
+        self.assertEqual(errs["db_prune"]["count"], 1)
+        self.assertIn("prune failed", errs["db_prune"]["message"])
+
+        def _raise(now):
+            raise RuntimeError("maintain failed")
+
+        engine.node_stats.maintain = _raise
+        engine.db.prune = lambda **kwargs: {"size_mb": 1.0}
+        engine.maintenance_once(int(time.time()))
+        self.assertIn("node_stats_maintain", engine.subsystem_errors)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_maintenance_is_single_flight(self):
+        engine = self._engine()
+
+        def slow_prune(**kwargs):
+            time.sleep(0.5)
+            return {"size_mb": 1.0}
+
+        engine.db.prune = slow_prune
+        engine.node_stats.maintain = lambda now: None
+
+        self.assertTrue(engine._spawn_maintenance(int(time.time())))
+        self.assertFalse(engine._spawn_maintenance(int(time.time())))
+        self.assertTrue(engine.wait_for_maintenance(5.0))
+        self.assertTrue(engine._spawn_maintenance(int(time.time())))
+        self.assertTrue(engine.wait_for_maintenance(5.0))
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_resource_status_exposes_maintenance(self):
+        engine = self._engine()
+        info = engine.resource_status()
+        self.assertIn("maintenance", info)
+        self.assertIn("running", info["maintenance"])
+        self.assertIn("due", info["maintenance"])
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+
+    def test_tick_records_phase_breakdown(self):
+        engine = self._engine()
+        self._stub_tick_body(engine)
+        engine.cfg.data["mode"] = "switch"
+        engine.db.prune = lambda **kwargs: {"size_mb": 1.0}
+        engine.node_stats.maintain = lambda now: None
+
+        engine.tick()
+        engine.wait_for_maintenance(5.0)
+
+        for name in (
+            "refresh",
+            "connections",
+            "active_probe",
+            "hot_probe",
+            "egress_probe",
+            "evaluate",
+            "rules",
+            "snapshots",
+        ):
+            self.assertIn(name, engine.tick_phases, name)
+            self.assertGreaterEqual(engine.tick_phases[name], 0)
+            series = engine.db.metrics_series("tick_phase:" + name, 0, 20)
+            self.assertTrue(series, name)
+
+        info = engine.resource_status()
+        phases = info.get("tick_phases") or {}
+        for name in ("refresh", "evaluate", "rules"):
+            self.assertIn(name, phases)
+            self.assertIn("avg_ms", phases[name])
+            self.assertGreaterEqual(phases[name]["count"], 1)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class MetricLazyScoreTest(unittest.TestCase):
+    """Rule metrics that never look at a score must not score any node."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "g1": {"all": ["n1", "n2"], "now": "n1", "type": "Selector"},
+            "n1": {"type": "Vmess"},
+            "n2": {"type": "Vmess"},
+        }
+        calls = []
+        real = engine.compute_node_score
+
+        def spy(node, cfg=None, group=None):
+            calls.append(node)
+            return real(node, cfg=cfg, group=group)
+
+        engine.compute_node_score = spy
+        return engine, calls
+
+    def test_traffic_and_cf_metrics_skip_scoring(self):
+        engine, calls = self._engine()
+        for metric in (
+            "traffic_used_gb",
+            "traffic_remaining_gb",
+            "cf_data_fresh",
+            "cf_used_pct",
+            "connections",
+            "node_count",
+        ):
+            engine.metric_value_v2(metric, {"type": "provider", "name": "cf456"})
+        self.assertEqual(calls, [], "no node should be scored for these metrics")
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_score_metrics_still_score_but_only_once(self):
+        engine, calls = self._engine()
+        engine.metric_value_v2(
+            "group_qualified_count", {"type": "group", "name": "g1"}
+        )
+        self.assertTrue(calls, "score metric must score its scope nodes")
+        first = len(calls)
+        # node_score keeps a TTL cache, so a second read must not rescore.
+        engine.metric_value_v2("best_score", {"type": "group", "name": "g1"})
+        self.assertEqual(len(calls), first)
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class MetricLeafLazyTest(unittest.TestCase):
+    """group_usable_count must not trigger a full leaf_scores pass."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "g1": {"all": ["n1", "n2"], "now": "n1", "type": "Selector"},
+            "n1": {"type": "Vmess"},
+            "n2": {"type": "Vmess"},
+        }
+        calls = []
+        real = engine.leaf_scores
+
+        def spy(name, depth=0):
+            calls.append(name)
+            return real(name, depth=depth)
+
+        engine.leaf_scores = spy
+        return engine, calls
+
+    def test_usable_count_skips_leaf_scores(self):
+        engine, calls = self._engine()
+        value = engine.metric_value_v2(
+            "group_usable_count", {"type": "group", "name": "g1"}
+        )
+        self.assertEqual(value, 0)
+        self.assertEqual(calls, [], "group_usable_count must not call leaf_scores")
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_healthy_count_still_uses_leaf_scores(self):
+        engine, calls = self._engine()
+        engine.metric_value_v2(
+            "group_healthy_count", {"type": "group", "name": "g1"}
+        )
+        self.assertEqual(calls, ["g1"])
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class MetricMemoTest(unittest.TestCase):
+    """A rule round must compute each (metric, scope) pair only once."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "g1": {"all": ["n1", "n2"], "now": "n1", "type": "Selector"},
+            "n1": {"type": "Vmess"},
+            "n2": {"type": "Vmess"},
+        }
+        calls = []
+        real = engine._metric_value_v2_uncached
+
+        def spy(metric, scope, period="today", window_minutes=None, compare_scope=None):
+            calls.append((metric, (scope or {}).get("name")))
+            return real(metric, scope, period, window_minutes, compare_scope)
+
+        engine._metric_value_v2_uncached = spy
+        return engine, calls
+
+    def test_same_pair_computed_once_per_round(self):
+        engine, calls = self._engine()
+        scope = {"type": "group", "name": "g1"}
+        engine._metric_memo = {}
+        try:
+            engine.metric_value_v2("group_qualified_count", scope)
+            engine.metric_value_v2("group_qualified_count", scope)
+            engine.metric_value_v2("group_usable_count", scope)
+            engine.metric_value_v2("group_qualified_count", scope)
+        finally:
+            engine._metric_memo = None
+        self.assertEqual(
+            calls,
+            [
+                ("group_qualified_count", "g1"),
+                ("group_usable_count", "g1"),
+            ],
+        )
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_memo_is_dropped_outside_a_round(self):
+        engine, calls = self._engine()
+        scope = {"type": "group", "name": "g1"}
+        engine.metric_value_v2("group_qualified_count", scope)
+        engine.metric_value_v2("group_qualified_count", scope)
+        self.assertEqual(len(calls), 2, "no memo outside a rule round")
+        self.assertIsNone(engine._metric_memo)
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_round_clears_memo_when_scores_change(self):
+        engine, calls = self._engine()
+        scope = {"type": "group", "name": "g1"}
+        engine._metric_memo = {}
+        try:
+            engine.metric_value_v2("group_qualified_count", scope)
+            engine._invalidate_score_caches()
+            self.assertEqual(engine._metric_memo, {})
+            engine.metric_value_v2("group_qualified_count", scope)
+        finally:
+            engine._metric_memo = None
+        self.assertEqual(len(calls), 2)
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class EgressBackgroundTest(unittest.TestCase):
+    """The egress representative probe must not block the scheduler tick."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def _stub_tick_body(self, engine):
+        engine.refresh = lambda: None
+        engine.refresh_connections = lambda: None
+        engine.active_probe = lambda force=False: {}
+        engine.hot_probe = lambda: {}
+        engine.evaluate_all = lambda: None
+        engine.evaluate_rules_v2 = lambda: None
+        engine.evaluate_rules = lambda: None
+        engine.record_group_metrics = lambda now: None
+        engine.record_node_snapshots = lambda now: None
+        engine._resource_state = lambda: (True, {})
+
+    def test_tick_does_not_wait_for_egress_probe(self):
+        engine = self._engine()
+        self._stub_tick_body(engine)
+        engine.cfg.data["mode"] = "switch"
+        engine.db.prune = lambda **kw: {"size_mb": 1.0}
+        engine.node_stats.maintain = lambda now: None
+        calls = []
+
+        def slow_probe():
+            calls.append(1)
+            time.sleep(0.6)
+            return {"ok": True, "tested": [{"group": "G"}], "skipped": []}
+
+        engine.egress_rep_probe = slow_probe
+
+        started = time.time()
+        engine.tick()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "tick must not block on egress probing")
+        self.assertTrue(engine.wait_for_egress_probe(5.0))
+        self.assertEqual(len(calls), 1)
+        state = engine.egress_probe_run
+        self.assertFalse(state.get("running"))
+        self.assertTrue(state.get("ok"))
+        self.assertEqual(state.get("tested"), 1)
+        self.assertGreaterEqual(state.get("last_ms") or 0, 500)
+
+        info = engine.resource_status()
+        self.assertIn("egress_probe", info)
+        self.assertFalse(info["egress_probe"].get("running"))
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_egress_probe_is_single_flight(self):
+        engine = self._engine()
+
+        def slow_probe():
+            time.sleep(0.5)
+            return {"ok": True, "tested": [], "skipped": []}
+
+        engine.egress_rep_probe = slow_probe
+        self.assertTrue(engine._spawn_egress_probe())
+        self.assertFalse(engine._spawn_egress_probe())
+        self.assertTrue(engine.wait_for_egress_probe(5.0))
+        self.assertTrue(engine._spawn_egress_probe())
+        self.assertTrue(engine.wait_for_egress_probe(5.0))
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_egress_probe_error_is_recorded(self):
+        engine = self._engine()
+
+        def boom():
+            raise RuntimeError("probe exploded")
+
+        engine.egress_rep_probe = boom
+        self.assertTrue(engine._spawn_egress_probe())
+        self.assertTrue(engine.wait_for_egress_probe(5.0))
+        state = engine.egress_probe_run
+        self.assertFalse(state.get("ok"))
+        self.assertIn("probe exploded", state.get("error") or "")
+        self.assertIn("egress_probe", engine.subsystem_errors or {})
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class HotProbeBackgroundTest(unittest.TestCase):
+    """hot_probe must not block the scheduler tick."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def _stub_tick_body(self, engine):
+        engine.refresh = lambda: None
+        engine.refresh_connections = lambda: None
+        engine.active_probe = lambda force=False: {}
+        engine.egress_rep_probe = lambda: {"ok": True, "tested": [], "skipped": []}
+        engine.evaluate_all = lambda: None
+        engine.evaluate_rules_v2 = lambda: None
+        engine.evaluate_rules = lambda: None
+        engine.record_group_metrics = lambda now: None
+        engine.record_node_snapshots = lambda now: None
+        engine._resource_state = lambda: (True, {})
+
+    def test_tick_does_not_wait_for_hot_probe(self):
+        engine = self._engine()
+        self._stub_tick_body(engine)
+        engine.cfg.data["mode"] = "switch"
+        engine.db.prune = lambda **kw: {"size_mb": 1.0}
+        engine.node_stats.maintain = lambda now: None
+        calls = []
+
+        def slow_hot():
+            calls.append(1)
+            time.sleep(0.6)
+            return {"ok": True, "tested": 2, "failed": []}
+
+        engine.hot_probe = slow_hot
+
+        started = time.time()
+        engine.tick()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "tick must not block on hot_probe")
+        self.assertTrue(engine.wait_for_hot_probe(5.0))
+        self.assertEqual(len(calls), 1)
+        state = engine.hot_probe_run
+        self.assertFalse(state.get("running"))
+        self.assertTrue(state.get("ok"))
+        self.assertEqual(state.get("tested"), 2)
+        self.assertGreaterEqual(state.get("last_ms") or 0, 500)
+
+        info = engine.resource_status()
+        self.assertIn("hot_probe", info)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_hot_probe_is_single_flight_and_records_errors(self):
+        engine = self._engine()
+
+        def slow_hot():
+            time.sleep(0.4)
+            return {"ok": True, "tested": 0}
+
+        engine.hot_probe = slow_hot
+        self.assertTrue(engine._spawn_hot_probe())
+        self.assertFalse(engine._spawn_hot_probe())
+        self.assertTrue(engine.wait_for_hot_probe(5.0))
+
+        def boom():
+            raise RuntimeError("hot probe exploded")
+
+        engine.hot_probe = boom
+        self.assertTrue(engine._spawn_hot_probe())
+        self.assertTrue(engine.wait_for_hot_probe(5.0))
+        state = engine.hot_probe_run
+        self.assertFalse(state.get("ok"))
+        self.assertIn("hot probe exploded", state.get("error") or "")
+        self.assertIn("hot_probe", engine.subsystem_errors or {})
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class ActiveProbeBackgroundTest(unittest.TestCase):
+    """active_probe must not block the tick; the sync API stays available."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def _stub_tick_body(self, engine):
+        engine.refresh = lambda: None
+        engine.refresh_connections = lambda: None
+        engine.hot_probe = lambda: {}
+        engine.egress_rep_probe = lambda: {"ok": True, "tested": [], "skipped": []}
+        engine.evaluate_all = lambda: None
+        engine.evaluate_rules_v2 = lambda: None
+        engine.evaluate_rules = lambda: None
+        engine.record_group_metrics = lambda now: None
+        engine.record_node_snapshots = lambda now: None
+        engine._resource_state = lambda: (True, {})
+
+    def test_tick_does_not_wait_for_active_probe(self):
+        engine = self._engine()
+        self._stub_tick_body(engine)
+        engine.cfg.data["mode"] = "switch"
+        engine.db.prune = lambda **kw: {"size_mb": 1.0}
+        engine.node_stats.maintain = lambda now: None
+        calls = []
+
+        def slow_probe(force=False):
+            calls.append(force)
+            time.sleep(0.6)
+            return {"ok": True, "count": 3}
+
+        engine.active_probe = slow_probe
+
+        started = time.time()
+        engine.tick()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "tick must not block on active probing")
+        self.assertTrue(engine.wait_for_active_probe(5.0))
+        self.assertEqual(len(calls), 1)
+        state = engine.active_probe_run
+        self.assertFalse(state.get("running"))
+        self.assertTrue(state.get("ok"))
+        self.assertEqual(state.get("tested"), 3)
+        self.assertGreaterEqual(state.get("last_ms") or 0, 500)
+
+        info = engine.resource_status()
+        self.assertIn("active_probe", info)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_active_probe_single_flight_and_error(self):
+        engine = self._engine()
+
+        def slow_probe(force=False):
+            time.sleep(0.4)
+            return {"ok": True, "count": 0}
+
+        engine.active_probe = slow_probe
+        self.assertTrue(engine._spawn_active_probe())
+        self.assertFalse(engine._spawn_active_probe())
+        self.assertTrue(engine.wait_for_active_probe(5.0))
+
+        def boom(force=False):
+            raise RuntimeError("active probe exploded")
+
+        engine.active_probe = boom
+        self.assertTrue(engine._spawn_active_probe())
+        self.assertTrue(engine.wait_for_active_probe(5.0))
+        self.assertFalse(engine.active_probe_run.get("ok"))
+        self.assertIn("active_probe", engine.subsystem_errors or {})
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+
+class SnapshotsBackgroundTest(unittest.TestCase):
+    """record_node_snapshots walks every node and must run off the tick."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def test_tick_does_not_wait_for_snapshots(self):
+        engine = self._engine()
+        engine.refresh = lambda: None
+        engine.refresh_connections = lambda: None
+        engine.active_probe = lambda force=False: {}
+        engine.hot_probe = lambda: {}
+        engine.egress_rep_probe = lambda: {"ok": True, "tested": [], "skipped": []}
+        engine.evaluate_all = lambda: None
+        engine.evaluate_rules_v2 = lambda: None
+        engine.evaluate_rules = lambda: None
+        engine.record_group_metrics = lambda now: None
+        engine._resource_state = lambda: (True, {})
+        engine.cfg.data["mode"] = "switch"
+        engine.db.prune = lambda **kw: {"size_mb": 1.0}
+        engine.node_stats.maintain = lambda now: None
+        calls = []
+
+        def slow_snaps(now):
+            calls.append(now)
+            time.sleep(0.6)
+
+        engine.record_node_snapshots = slow_snaps
+
+        started = time.time()
+        engine.tick()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "tick must not block on node snapshots")
+        self.assertTrue(engine.wait_for_snapshots(5.0))
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(engine.snapshots_run.get("running"))
+        self.assertTrue(engine.snapshots_run.get("ok"))
+        self.assertGreaterEqual(engine.snapshots_run.get("last_ms") or 0, 500)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_snapshots_single_flight_and_error(self):
+        engine = self._engine()
+
+        def slow_snaps(now):
+            time.sleep(0.4)
+
+        engine.record_node_snapshots = slow_snaps
+        self.assertTrue(engine._spawn_snapshots(int(time.time())))
+        self.assertFalse(engine._spawn_snapshots(int(time.time())))
+        self.assertTrue(engine.wait_for_snapshots(5.0))
+
+        def boom(now):
+            raise RuntimeError("snapshots exploded")
+
+        engine.record_node_snapshots = boom
+        self.assertTrue(engine._spawn_snapshots(int(time.time())))
+        self.assertTrue(engine.wait_for_snapshots(5.0))
+        self.assertFalse(engine.snapshots_run.get("ok"))
+        self.assertIn("snapshots", engine.subsystem_errors or {})
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+
+class ProviderSyncBackgroundTest(unittest.TestCase):
+    """Provider resync must be spawned by refresh(), not run inside tick."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+
+        class FakeClient:
+            def __init__(self):
+                self.provider_calls = 0
+                self.proxies = {
+                    "g": {"all": ["n1"], "now": "n1", "type": "Selector"},
+                    "n1": {"type": "Vmess"},
+                }
+
+            def get_proxies(self):
+                return self.proxies
+
+            def get_providers(self):
+                self.provider_calls += 1
+                time.sleep(0.5)
+                return {}
+
+            def version(self):
+                return {"version": "v1.19.33"}
+
+        engine.client = FakeClient()
+        return engine
+
+    def test_refresh_spawns_provider_sync(self):
+        engine = self._engine()
+        engine.node_stats.reconcile = lambda: None
+        engine.node_stats.record_samples = lambda rows: None
+
+        started = time.time()
+        engine.refresh()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.35, "refresh must not block on provider sync")
+        self.assertTrue(engine.provider_sync_run.get("running"))
+        self.assertTrue(engine.wait_for_provider_sync(5.0))
+        self.assertTrue(engine.provider_sync_run.get("ok"))
+        self.assertGreaterEqual(engine.provider_sync_run.get("last_ms") or 0, 400)
+        self.assertGreater(engine.last_provider_sync, 0)
+
+        # not due again right away
+        engine.client.provider_calls = 0
+        engine.providers = {"p": {"proxies": [{"name": "n1"}]}}
+        engine.node_provider_map = {"n1": "p"}
+        engine.refresh()
+        self.assertEqual(engine.client.provider_calls, 0)
+
+        info = engine.resource_status()
+        self.assertIn("provider_sync", info)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_provider_sync_error_recorded(self):
+        engine = self._engine()
+        engine.node_stats.reconcile = lambda: None
+
+        def boom():
+            raise RuntimeError("providers exploded")
+
+        engine.client.get_providers = boom
+        self.assertTrue(engine._spawn_provider_sync(engine.client.proxies, int(time.time())))
+        self.assertTrue(engine.wait_for_provider_sync(5.0))
+        self.assertFalse(engine.provider_sync_run.get("ok"))
+        self.assertIn("provider_sync", engine.subsystem_errors or {})
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+class GroupMetricsBackgroundTest(unittest.TestCase):
+    """record_group_metrics walks every group and must not block the tick."""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save({"data_dir": tmp})
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def _stub_tick(self, engine):
+        engine.refresh = lambda: None
+        engine.refresh_connections = lambda: None
+        engine.active_probe = lambda force=False: {}
+        engine.hot_probe = lambda: {}
+        engine.egress_rep_probe = lambda: {"ok": True, "tested": [], "skipped": []}
+        engine.evaluate_all = lambda: None
+        engine.evaluate_rules_v2 = lambda: None
+        engine.evaluate_rules = lambda: None
+        engine.record_node_snapshots = lambda now: None
+        engine._resource_state = lambda: (True, {})
+
+    def test_tick_does_not_wait_for_group_metrics(self):
+        engine = self._engine()
+        self._stub_tick(engine)
+        engine.cfg.data["mode"] = "switch"
+        engine.db.prune = lambda **kw: {"size_mb": 1.0}
+        engine.node_stats.maintain = lambda now: None
+        engine.last_group_metrics = 0  # force due
+        calls = []
+
+        def slow_metrics(now):
+            calls.append(now)
+            time.sleep(0.6)
+
+        engine.record_group_metrics = slow_metrics
+
+        started = time.time()
+        engine.tick()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "tick must not block on group metrics")
+        self.assertTrue(engine.wait_for_group_metrics(5.0))
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(engine.group_metrics_run.get("running"))
+        self.assertTrue(engine.group_metrics_run.get("ok"))
+        self.assertGreaterEqual(engine.group_metrics_run.get("last_ms") or 0, 500)
+
+        info = engine.resource_status()
+        self.assertIn("group_metrics", info)
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
+
+    def test_group_metrics_not_spawned_before_300s(self):
+        engine = self._engine()
+        engine.last_group_metrics = int(time.time())
+        self.assertFalse(engine._maybe_spawn_group_metrics(int(time.time())))
+        self.assertIsNone(engine._group_metrics_thread)
+
+    def test_group_metrics_single_flight_and_error(self):
+        engine = self._engine()
+
+        def slow_metrics(now):
+            time.sleep(0.4)
+
+        engine.record_group_metrics = slow_metrics
+        now = int(time.time())
+        self.assertTrue(engine._spawn_group_metrics(now))
+        self.assertFalse(engine._spawn_group_metrics(now))
+        self.assertTrue(engine.wait_for_group_metrics(5.0))
+
+        def boom(now):
+            raise RuntimeError("group metrics exploded")
+
+        engine.record_group_metrics = boom
+        self.assertTrue(engine._spawn_group_metrics(now))
+        self.assertTrue(engine.wait_for_group_metrics(5.0))
+        self.assertFalse(engine.group_metrics_run.get("ok"))
+        self.assertIn("group_metrics", engine.subsystem_errors or {})
+
+        engine.passive.stop(flush=False)
+        engine.db.close()
 
 if __name__ == "__main__":
     unittest.main()

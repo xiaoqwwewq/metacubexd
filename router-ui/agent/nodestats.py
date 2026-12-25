@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 
+from .identity import node_fingerprint, uid_from_fingerprint
 from .mihomo import provider_file_map
 from .vendor import yaml
 
@@ -34,7 +35,7 @@ SENSITIVE_NODE_KEYS = {
 
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS identities (
+CREATE TABLE IF NOT EXISTS ns_identities (
   uid TEXT PRIMARY KEY,
   provider TEXT NOT NULL DEFAULT '',
   name TEXT NOT NULL,
@@ -44,9 +45,9 @@ CREATE TABLE IF NOT EXISTS identities (
   last_seen INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_identities_provider ON identities(provider);
+CREATE INDEX IF NOT EXISTS idx_ns_identities_provider ON ns_identities(provider);
 
-CREATE TABLE IF NOT EXISTS samples (
+CREATE TABLE IF NOT EXISTS ns_samples (
   uid TEXT NOT NULL,
   ts INTEGER NOT NULL,
   delay INTEGER NOT NULL DEFAULT 0,
@@ -55,16 +56,16 @@ CREATE TABLE IF NOT EXISTS samples (
   color TEXT NOT NULL DEFAULT 'R',
   PRIMARY KEY (uid, ts, source, delay)
 );
-CREATE INDEX IF NOT EXISTS idx_ns_samples_uid_ts ON samples(uid, ts);
-CREATE INDEX IF NOT EXISTS idx_ns_samples_ts ON samples(ts);
+CREATE INDEX IF NOT EXISTS idx_ns_samples_uid_ts ON ns_samples(uid, ts);
+CREATE INDEX IF NOT EXISTS idx_ns_samples_ts ON ns_samples(ts);
 
-CREATE TABLE IF NOT EXISTS scoring_versions (
+CREATE TABLE IF NOT EXISTS ns_scoring_versions (
   hash TEXT PRIMARY KEY,
   created_at INTEGER NOT NULL,
   meta TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS snapshots (
+CREATE TABLE IF NOT EXISTS ns_snapshots (
   uid TEXT NOT NULL,
   ts INTEGER NOT NULL,
   score REAL,
@@ -85,10 +86,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
   scoring_hash TEXT DEFAULT '',
   PRIMARY KEY (uid, ts)
 );
-CREATE INDEX IF NOT EXISTS idx_ns_snapshots_uid_ts ON snapshots(uid, ts);
-CREATE INDEX IF NOT EXISTS idx_ns_snapshots_ts ON snapshots(ts);
+CREATE INDEX IF NOT EXISTS idx_ns_snapshots_uid_ts ON ns_snapshots(uid, ts);
+CREATE INDEX IF NOT EXISTS idx_ns_snapshots_ts ON ns_snapshots(ts);
 
-CREATE TABLE IF NOT EXISTS hourly (
+CREATE TABLE IF NOT EXISTS ns_hourly (
   uid TEXT NOT NULL,
   hour INTEGER NOT NULL,
   count INTEGER DEFAULT 0,
@@ -107,9 +108,9 @@ CREATE TABLE IF NOT EXISTS hourly (
   avg_success_score REAL,
   PRIMARY KEY (uid, hour)
 );
-CREATE INDEX IF NOT EXISTS idx_ns_hourly_hour ON hourly(hour);
+CREATE INDEX IF NOT EXISTS idx_ns_hourly_hour ON ns_hourly(hour);
 
-CREATE TABLE IF NOT EXISTS meta (
+CREATE TABLE IF NOT EXISTS ns_meta (
   key TEXT PRIMARY KEY,
   value TEXT
 );
@@ -145,19 +146,8 @@ def _sanitize_node(node):
 
 
 def _node_fingerprint(provider, node):
-    clean = {}
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if str(key) == "name":
-                continue
-            clean[str(key)] = value
-    raw = json.dumps(
-        [str(provider or ""), clean],
-        sort_keys=True,
-        ensure_ascii=False,
-        default=str,
-    )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+    """Kept as the module-level name; real work lives in agent.identity."""
+    return node_fingerprint(provider, node)
 
 
 def _fmt_ts(ts):
@@ -178,6 +168,7 @@ class NodeStats:
         self._universe = {}
         self._node_to_uid = {}
         self._last_maintain = 0
+        self._overview_cache = None
         self._conn = None
         self._db_path_used = None
         self._ensure_db()
@@ -186,13 +177,30 @@ class NodeStats:
     def cfg(self):
         return self.engine.cfg.data.get("node_stats") or {}
 
+    @staticmethod
+    def _ns_table(name):
+        if name.startswith("ns_"):
+            return name
+        return "ns_" + name
+
+    def agent_db_path(self):
+        path = getattr(self.engine, "db_path", "") or ""
+        if not path:
+            path = os.path.join(self.engine.data_dir, "agent.db")
+        return os.path.abspath(path)
+
+    def shared(self):
+        """True when node stats live inside the scheduler database."""
+        return self.db_path() == self.agent_db_path()
+
     def enabled(self):
         return bool(self.cfg().get("enabled", True))
 
     def db_path(self):
         path = (self.cfg().get("path") or "").strip()
         if not path:
-            path = os.path.join(self.engine.data_dir, "node_stats.db")
+            # One database: node stats live in the scheduler DB (ns_* tables).
+            path = self.agent_db_path()
         return os.path.abspath(path)
 
     def _ensure_db(self):
@@ -202,15 +210,65 @@ class NodeStats:
         if self._conn is not None:
             try:
                 self._conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats__ensure_db", exc)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.executescript(SCHEMA)
         conn.commit()
+        self._migrate_legacy(conn, path)
         self._conn = conn
         self._db_path_used = path
+
+    def _migrate_legacy(self, conn, path):
+        """One-time import of the old node_stats.db into the shared database."""
+        legacy = os.path.join(self.engine.data_dir, "node_stats.db")
+        legacy = os.path.abspath(legacy)
+        if legacy == path or not os.path.exists(legacy):
+            return 0
+        try:
+            have = conn.execute(
+                "SELECT COUNT(*) AS n FROM ns_identities"
+            ).fetchone()["n"]
+        except Exception as exc:
+            self.engine._record_subsystem_error("nodestats_migrate", exc)
+            return 0
+        if int(have or 0) > 0:
+            return 0
+        pairs = (
+            ("identities", "ns_identities"),
+            ("samples", "ns_samples"),
+            ("snapshots", "ns_snapshots"),
+            ("hourly", "ns_hourly"),
+            ("scoring_versions", "ns_scoring_versions"),
+            ("meta", "ns_meta"),
+        )
+        total = 0
+        try:
+            conn.execute("ATTACH DATABASE ? AS legacy", (legacy,))
+            for old, new in pairs:
+                try:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO %s SELECT * FROM legacy.%s"
+                        % (new, old)
+                    )
+                    total += cur.rowcount or 0
+                except Exception as exc:
+                    self.engine._record_subsystem_error("nodestats_migrate", exc)
+            conn.commit()
+            conn.execute("DETACH DATABASE legacy")
+        except Exception as exc:
+            self.engine._record_subsystem_error("nodestats_migrate", exc)
+        if total:
+            try:
+                os.rename(
+                    legacy,
+                    legacy + ".migrated-" + time.strftime("%Y%m%d-%H%M%S"),
+                )
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats_migrate", exc)
+        return total
 
     def info(self):
         self._ensure_db()
@@ -218,18 +276,18 @@ class NodeStats:
         size_mb = 0.0
         try:
             size_mb = round(os.path.getsize(path) / 1048576.0, 2)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.engine._record_subsystem_error("nodestats_info", exc)
         cfg = self.cfg()
         counts = {"identities": 0, "samples": 0, "snapshots": 0, "hourly": 0}
         try:
             for table in counts:
                 row = self._conn.execute(
-                    "SELECT COUNT(*) AS n FROM %s" % table
+                    "SELECT COUNT(*) AS n FROM %s" % self._ns_table(table)
                 ).fetchone()
                 counts[table] = int(row["n"] or 0)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.engine._record_subsystem_error("nodestats_info", exc)
         return {
             "enabled": self.enabled(),
             "path": path,
@@ -277,8 +335,8 @@ class NodeStats:
                             "provider": "",
                             "node": node,
                         }
-        except Exception:
-            pass
+        except Exception as exc:
+            self.engine._record_subsystem_error("nodestats__load_provider_nodes", exc)
         # provider files
         for pname, meta in files.items():
             path = meta.get("path") or os.path.join(provider_dir, pname + ".yaml")
@@ -377,9 +435,7 @@ class NodeStats:
                 proxy = proxies.get(name) or {}
                 node = {"name": name, "type": proxy.get("type", "")}
             fp = _node_fingerprint(provider, node)
-            uid = hashlib.sha1(
-                ("%s|%s" % (provider, fp)).encode("utf-8")
-            ).hexdigest()[:24]
+            uid = uid_from_fingerprint(provider, fp)
             universe[uid] = {
                 "uid": uid,
                 "provider": provider,
@@ -392,7 +448,6 @@ class NodeStats:
 
     def _current_nodes(self, enabled_only=True):
         proxies = self.engine.proxies or {}
-        groups = self.engine.groups()
         out = set()
         try:
             for gname, group in (proxies or {}).items():
@@ -403,11 +458,12 @@ class NodeStats:
                 now = group.get("now")
                 if now and not is_builtin(now):
                     out.add(now)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.engine._record_subsystem_error("nodestats__current_nodes", exc)
         return out
 
     def reconcile(self):
+        self._invalidate_overview()
         if not self.enabled():
             return {}
         self._ensure_db()
@@ -420,7 +476,7 @@ class NodeStats:
             try:
                 existing = {
                     row["uid"]: dict(row)
-                    for row in self._conn.execute("SELECT * FROM identities")
+                    for row in self._conn.execute("SELECT * FROM ns_identities")
                 }
             except Exception:
                 existing = {}
@@ -433,7 +489,7 @@ class NodeStats:
                         or old.get("node_info") != info_json
                     )
                     self._conn.execute(
-                        "UPDATE identities SET provider=?, name=?, node_info=?, last_seen=?, updated_at=CASE WHEN ? THEN ? ELSE updated_at END WHERE uid=?",
+                        "UPDATE ns_identities SET provider=?, name=?, node_info=?, last_seen=?, updated_at=CASE WHEN ? THEN ? ELSE updated_at END WHERE uid=?",
                         (
                             item["provider"],
                             item["name"],
@@ -446,7 +502,7 @@ class NodeStats:
                     )
                 else:
                     self._conn.execute(
-                        "INSERT INTO identities(uid,provider,name,config_fp,node_info,first_seen,last_seen,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                        "INSERT INTO ns_identities(uid,provider,name,config_fp,node_info,first_seen,last_seen,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                         (
                             uid,
                             item["provider"],
@@ -471,9 +527,12 @@ class NodeStats:
     def _delete_uid(self, uid):
         for table in ("samples", "snapshots", "hourly", "identities"):
             try:
-                self._conn.execute("DELETE FROM %s WHERE uid=?" % table, (uid,))
-            except Exception:
-                pass
+                self._conn.execute(
+                    "DELETE FROM %s WHERE uid=?" % self._ns_table(table),
+                    (uid,),
+                )
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats__delete_uid", exc)
 
     # ---------------- recording ----------------
     def _color_for(self, delay, ok):
@@ -496,6 +555,7 @@ class NodeStats:
         return "R"
 
     def record_samples(self, filled):
+        self._invalidate_overview()
         if not self.enabled():
             return 0
         self._ensure_db()
@@ -507,11 +567,11 @@ class NodeStats:
             existing = {}
             try:
                 for row in self._conn.execute(
-                    "SELECT uid, first_seen FROM identities"
+                    "SELECT uid, first_seen FROM ns_identities"
                 ):
                     existing[row["uid"]] = int(row["first_seen"] or 0)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats_record_samples", exc)
             inserted = 0
             for row in filled or []:
                 try:
@@ -533,7 +593,7 @@ class NodeStats:
                 color = self._color_for(delay, ok)
                 try:
                     cur = self._conn.execute(
-                        "INSERT OR IGNORE INTO samples(uid,ts,delay,ok,source,color) VALUES(?,?,?,?,?,?)",
+                        "INSERT OR IGNORE INTO ns_samples(uid,ts,delay,ok,source,color) VALUES(?,?,?,?,?,?)",
                         (uid, ts, delay, ok, str(source or ""), color),
                     )
                     inserted += cur.rowcount
@@ -560,6 +620,7 @@ class NodeStats:
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16], ctx
 
     def record_snapshots(self, now, rows):
+        self._invalidate_overview()
         if not self.enabled() or not rows:
             return 0
         self._ensure_db()
@@ -571,11 +632,11 @@ class NodeStats:
             version_hash, ctx = self.scoring_context()
             try:
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO scoring_versions(hash,created_at,meta) VALUES(?,?,?)",
+                    "INSERT OR IGNORE INTO ns_scoring_versions(hash,created_at,meta) VALUES(?,?,?)",
                     (version_hash, int(now), json.dumps(ctx, ensure_ascii=False)),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats_record_snapshots", exc)
             inserted = 0
             for row in rows or []:
                 node = row.get("node")
@@ -584,7 +645,7 @@ class NodeStats:
                     continue
                 try:
                     cur = self._conn.execute(
-                        """INSERT OR REPLACE INTO snapshots(
+                        """INSERT OR REPLACE INTO ns_snapshots(
                           uid,ts,score,base_score,latency_score,stability_score,success_score,
                           samples,recent_pass,color,color_adj,color_quality,only_fallback,
                           score_plan,median_ms,cv,success_pct,scoring_hash
@@ -619,6 +680,7 @@ class NodeStats:
 
     # ---------------- maintenance / cleanup ----------------
     def maintain(self, now=None, force=False):
+        self._invalidate_overview()
         now = int(now or time.time())
         if not force and now - self._last_maintain < 300:
             return {}
@@ -629,8 +691,8 @@ class NodeStats:
         with self.lock:
             try:
                 self._rollup_hourly(now)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats_maintain", exc)
             try:
                 return self._prune(now)
             except Exception:
@@ -648,7 +710,7 @@ class NodeStats:
                       AVG(CASE WHEN ok=1 AND delay>0 THEN delay END) AS avg_delay,
                       MIN(CASE WHEN ok=1 AND delay>0 THEN delay END) AS min_delay,
                       MAX(CASE WHEN ok=1 AND delay>0 THEN delay END) AS max_delay
-               FROM samples WHERE ts>=? GROUP BY uid, hour""",
+               FROM ns_samples WHERE ts>=? GROUP BY uid, hour""",
             (since,),
         ):
             key = (r["uid"], int(r["hour"]))
@@ -674,7 +736,7 @@ class NodeStats:
                       AVG(latency_score) AS avg_latency_score,
                       AVG(stability_score) AS avg_stability_score,
                       AVG(success_score) AS avg_success_score
-               FROM snapshots WHERE ts>=? GROUP BY uid, hour""",
+               FROM ns_snapshots WHERE ts>=? GROUP BY uid, hour""",
             (since,),
         ):
             key = (r["uid"], int(r["hour"]))
@@ -703,7 +765,7 @@ class NodeStats:
             )
         for (uid, hour), item in rows.items():
             self._conn.execute(
-                """INSERT OR REPLACE INTO hourly(
+                """INSERT OR REPLACE INTO ns_hourly(
                   uid,hour,count,ok_count,green,yellow,red,avg_delay,min_delay,max_delay,
                   avg_score,min_score,max_score,avg_latency_score,avg_stability_score,avg_success_score
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -729,28 +791,32 @@ class NodeStats:
         self._conn.commit()
 
     def _prune(self, now):
+        self._invalidate_overview()
         cfg = self.cfg()
+        # Shared database: the scheduler owns its size cap, we only apply
+        # retention. VACUUM-ing the shared file here would block the agent.
+        shared = self.shared()
         raw_days = max(1, int(cfg.get("raw_days") or 7))
         snap_days = max(1, int(cfg.get("snapshot_days") or 30))
         hourly_days = max(1, int(cfg.get("hourly_days") or 365))
         max_mb = max(10, int(cfg.get("max_mb") or 200))
         deleted = {"samples": 0, "snapshots": 0, "hourly": 0}
         cur = self._conn.execute(
-            "DELETE FROM samples WHERE ts < ?", (now - raw_days * 86400,)
+            "DELETE FROM ns_samples WHERE ts < ?", (now - raw_days * 86400,)
         )
         deleted["samples"] += cur.rowcount or 0
         cur = self._conn.execute(
-            "DELETE FROM snapshots WHERE ts < ?", (now - snap_days * 86400,)
+            "DELETE FROM ns_snapshots WHERE ts < ?", (now - snap_days * 86400,)
         )
         deleted["snapshots"] += cur.rowcount or 0
         cur = self._conn.execute(
-            "DELETE FROM hourly WHERE hour < ?", (now - hourly_days * 86400,)
+            "DELETE FROM ns_hourly WHERE hour < ?", (now - hourly_days * 86400,)
         )
         deleted["hourly"] += cur.rowcount or 0
         self._conn.commit()
         path = self.db_path()
         max_bytes = max_mb * 1024 * 1024
-        attempts = 0
+        attempts = 12 if shared else 0
         while attempts < 12:
             attempts += 1
             try:
@@ -766,15 +832,16 @@ class NodeStats:
                 ("hourly", "hour"),
             ):
                 try:
+                    ns = self._ns_table(table)
                     total = self._conn.execute(
-                        "SELECT COUNT(*) AS n FROM %s" % table
+                        "SELECT COUNT(*) AS n FROM %s" % ns
                     ).fetchone()["n"]
                     if total < 20:
                         continue
                     limit = max(10, int(total * 0.25))
                     cur = self._conn.execute(
                         "DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s ORDER BY %s ASC LIMIT ?)"
-                        % (table, table, col),
+                        % (ns, ns, col),
                         (limit,),
                     )
                     trimmed += cur.rowcount or 0
@@ -786,12 +853,13 @@ class NodeStats:
                 break
             try:
                 self._conn.execute("VACUUM")
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats__prune", exc)
         deleted["size_mb"] = round(
             (os.path.getsize(path) if os.path.exists(path) else 0) / 1048576.0,
             2,
         )
+        deleted["shared_db"] = shared
         return deleted
 
     # ---------------- queries ----------------
@@ -804,7 +872,7 @@ class NodeStats:
                       SUM(CASE WHEN color='Y' THEN 1 ELSE 0 END) AS yellow,
                       SUM(CASE WHEN color='R' THEN 1 ELSE 0 END) AS red,
                       MAX(ts) AS last_ts
-               FROM samples WHERE ts>=?"""
+               FROM ns_samples WHERE ts>=?"""
         args = [since]
         if until is not None:
             sql += " AND ts<=?"
@@ -822,7 +890,7 @@ class NodeStats:
                       SUM(avg_delay * ok_count) AS delay_sum,
                       SUM(green) AS green, SUM(yellow) AS yellow, SUM(red) AS red,
                       MAX(hour+3600) AS last_ts
-               FROM hourly WHERE hour>=?"""
+               FROM ns_hourly WHERE hour>=?"""
         args = [since_hour]
         if until_hour is not None:
             sql += " AND hour<=?"
@@ -846,7 +914,7 @@ class NodeStats:
                       AVG(stability_score) AS avg_stability_score,
                       AVG(success_score) AS avg_success_score,
                       COUNT(*) AS snap_count
-               FROM snapshots WHERE ts>=?"""
+               FROM ns_snapshots WHERE ts>=?"""
         args = [since]
         if until is not None:
             sql += " AND ts<=?"
@@ -861,14 +929,14 @@ class NodeStats:
         out = {}
         if asof is None:
             rows = self._conn.execute(
-                """SELECT s.* FROM snapshots s
-                   JOIN (SELECT uid, MAX(ts) AS mts FROM snapshots GROUP BY uid) t
+                """SELECT s.* FROM ns_snapshots s
+                   JOIN (SELECT uid, MAX(ts) AS mts FROM ns_snapshots GROUP BY uid) t
                    ON s.uid=t.uid AND s.ts=t.mts"""
             )
         else:
             rows = self._conn.execute(
-                """SELECT s.* FROM snapshots s
-                   JOIN (SELECT uid, MAX(ts) AS mts FROM snapshots WHERE ts<=? GROUP BY uid) t
+                """SELECT s.* FROM ns_snapshots s
+                   JOIN (SELECT uid, MAX(ts) AS mts FROM ns_snapshots WHERE ts<=? GROUP BY uid) t
                    ON s.uid=t.uid AND s.ts=t.mts""",
                 (int(asof),),
             )
@@ -879,7 +947,7 @@ class NodeStats:
     def _identity_map(self):
         return {
             row["uid"]: dict(row)
-            for row in self._conn.execute("SELECT * FROM identities")
+            for row in self._conn.execute("SELECT * FROM ns_identities")
         }
 
     FILTER_FIELDS = {
@@ -978,6 +1046,59 @@ class NodeStats:
         point_ts=None,
         point_window_sec=10,
     ):
+        """15 秒缓存，按入参做 key；写入时由 _invalidate_overview 清空。"""
+        key = (
+            provider,
+            group,
+            range_sec,
+            sort,
+            q,
+            limit,
+            logic,
+            start_ts,
+            end_ts,
+            point_ts,
+            point_window_sec,
+            json.dumps(filters, sort_keys=True) if filters else "",
+        )
+        cached = self._overview_cache
+        if cached and cached[0] == key and time.time() - cached[1] < 15:
+            return cached[2]
+        data = self._overview_uncached(
+            provider=provider,
+            group=group,
+            range_sec=range_sec,
+            sort=sort,
+            q=q,
+            limit=limit,
+            filters=filters,
+            logic=logic,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            point_ts=point_ts,
+            point_window_sec=point_window_sec,
+        )
+        self._overview_cache = (key, time.time(), data)
+        return data
+
+    def _invalidate_overview(self):
+        self._overview_cache = None
+
+    def _overview_uncached(
+        self,
+        provider="",
+        group="",
+        range_sec=86400,
+        sort="score",
+        q="",
+        limit=500,
+        filters=None,
+        logic="and",
+        start_ts=None,
+        end_ts=None,
+        point_ts=None,
+        point_window_sec=10,
+    ):
         if not self.enabled():
             return {
                 "enabled": False,
@@ -1047,8 +1168,8 @@ class NodeStats:
                         gname, self.engine.proxies or {}, self.engine.groups(), set()
                     )
                     group_items.append({"name": gname, "node_count": len(set(leaves))})
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("nodestats_overview", exc)
             provider_counts = {}
             for uid, item in universe.items():
                 if provider and item["provider"] != provider:
@@ -1137,7 +1258,6 @@ class NodeStats:
                     for row in rows
                     if self._match_filters(row, filters, logic)
                 ]
-            reverse = True
             if sort == "delay":
                 rows.sort(
                     key=lambda r: (
@@ -1235,7 +1355,7 @@ class NodeStats:
             rows = [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT * FROM hourly WHERE uid=? AND hour>=? AND hour<=? ORDER BY hour ASC",
+                    "SELECT * FROM ns_hourly WHERE uid=? AND hour>=? AND hour<=? ORDER BY hour ASC",
                     (uid, since_hour, until_hour),
                 )
             ]
@@ -1243,14 +1363,14 @@ class NodeStats:
         samples = [
             dict(r)
             for r in self._conn.execute(
-                "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                "SELECT ts,delay,ok,source,color FROM ns_samples WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
                 (uid, int(start), int(end)),
             )
         ]
         snapshots = [
             dict(r)
             for r in self._conn.execute(
-                "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM snapshots WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM ns_snapshots WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
                 (uid, int(start), int(end)),
             )
         ]
@@ -1423,7 +1543,7 @@ class NodeStats:
             if not universe:
                 universe = self.reconcile()
             ident = self._conn.execute(
-                "SELECT * FROM identities WHERE uid=?", (uid,)
+                "SELECT * FROM ns_identities WHERE uid=?", (uid,)
             ).fetchone()
             if not ident:
                 return {"error": "节点档案不存在或已被清理"}
@@ -1447,7 +1567,7 @@ class NodeStats:
                 q_end = now + 300
             use_hourly = q_start == 0 or (q_end - q_start) > raw_days * 86400
             latest = self._conn.execute(
-                "SELECT * FROM snapshots WHERE uid=? AND ts<=? ORDER BY ts DESC LIMIT 1",
+                "SELECT * FROM ns_snapshots WHERE uid=? AND ts<=? ORDER BY ts DESC LIMIT 1",
                 (uid, q_end),
             ).fetchone()
             latest = dict(latest) if latest else {}
@@ -1457,7 +1577,7 @@ class NodeStats:
                 hourly_rows = [
                     dict(r)
                     for r in self._conn.execute(
-                        "SELECT * FROM hourly WHERE uid=? AND hour>=? AND hour<=? ORDER BY hour ASC",
+                        "SELECT * FROM ns_hourly WHERE uid=? AND hour>=? AND hour<=? ORDER BY hour ASC",
                         (uid, since, until_hour),
                     )
                 ]
@@ -1497,14 +1617,14 @@ class NodeStats:
                 samples = [
                     dict(r)
                     for r in self._conn.execute(
-                        "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                        "SELECT ts,delay,ok,source,color FROM ns_samples WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
                         (uid, q_start, q_end),
                     )
                 ]
                 snapshots = [
                     dict(r)
                     for r in self._conn.execute(
-                        "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM snapshots WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
+                        "SELECT ts,score,base_score,latency_score,stability_score,success_score,samples,recent_pass,color,color_adj,color_quality,only_fallback,score_plan,median_ms,cv,success_pct,scoring_hash FROM ns_snapshots WHERE uid=? AND ts>=? AND ts<=? ORDER BY ts ASC",
                         (uid, q_start, q_end),
                     )
                 ]
@@ -1539,14 +1659,14 @@ class NodeStats:
             recent = [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT ts,delay,ok,source,color FROM samples WHERE uid=? ORDER BY ts DESC LIMIT 60",
+                    "SELECT ts,delay,ok,source,color FROM ns_samples WHERE uid=? ORDER BY ts DESC LIMIT 60",
                     (uid,),
                 )
             ]
             recent.reverse()
             versions = {}
             for row in self._conn.execute(
-                "SELECT hash,created_at,meta FROM scoring_versions ORDER BY created_at DESC LIMIT 50"
+                "SELECT hash,created_at,meta FROM ns_scoring_versions ORDER BY created_at DESC LIMIT 50"
             ):
                 try:
                     versions[row["hash"]] = {
@@ -1591,8 +1711,8 @@ class NodeStats:
                     )
                     if node_name in leaves:
                         groups.append(gname)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("nodestats_node_detail", exc)
             node_info = {}
             try:
                 node_info = json.loads(ident.get("node_info") or "{}")

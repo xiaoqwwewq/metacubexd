@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import os
 import sys
 import tempfile
@@ -91,6 +92,12 @@ class FakeEngine:
     def _node_provider_map(self):
         return {"cf-n1": "cf", "cf-n2": "cf"}
 
+    def _record_subsystem_error(self, name, exc):
+        errors = getattr(self, "errors", None)
+        if errors is None:
+            errors = self.errors = {}
+        errors[name] = str(exc)
+
 
 class NodeStatsTest(unittest.TestCase):
     def _setup(self):
@@ -135,9 +142,9 @@ class NodeStatsTest(unittest.TestCase):
         ]
         universe2 = stats.reconcile()
         self.assertEqual([x["name"] for x in universe2.values()], ["cf-n1"])
-        count = stats._conn.execute("SELECT COUNT(*) AS n FROM samples").fetchone()["n"]
+        count = stats._conn.execute("SELECT COUNT(*) AS n FROM ns_samples").fetchone()["n"]
         self.assertEqual(count, 1)
-        ident = stats._conn.execute("SELECT COUNT(*) AS n FROM identities").fetchone()["n"]
+        ident = stats._conn.execute("SELECT COUNT(*) AS n FROM ns_identities").fetchone()["n"]
         self.assertEqual(ident, 1)
         stats._conn.close()
 
@@ -158,7 +165,7 @@ class NodeStatsTest(unittest.TestCase):
         renamed = next(v for v in u2.values() if v["name"] == "cf-renamed")
         self.assertEqual(renamed["uid"], uid_n1)
         count = stats._conn.execute(
-            "SELECT COUNT(*) AS n FROM samples WHERE uid=?", (uid_n1,)
+            "SELECT COUNT(*) AS n FROM ns_samples WHERE uid=?", (uid_n1,)
         ).fetchone()["n"]
         self.assertEqual(count, 1)
         # change connection params -> new uid and old history deleted
@@ -172,7 +179,7 @@ class NodeStatsTest(unittest.TestCase):
         changed = next(v for v in u3.values() if v["name"] == "cf-renamed")
         self.assertNotEqual(changed["uid"], uid_n1)
         old_count = stats._conn.execute(
-            "SELECT COUNT(*) AS n FROM samples WHERE uid=?", (uid_n1,)
+            "SELECT COUNT(*) AS n FROM ns_samples WHERE uid=?", (uid_n1,)
         ).fetchone()["n"]
         self.assertEqual(old_count, 0)
         stats._conn.close()
@@ -181,7 +188,6 @@ class NodeStatsTest(unittest.TestCase):
         tmp, engine, stats = self._setup()
         universe = stats.reconcile()
         uid1 = next(uid for uid, v in universe.items() if v["name"] == "cf-n1")
-        uid2 = next(uid for uid, v in universe.items() if v["name"] == "cf-n2")
         now = int(time.time())
         stats.record_samples(
             [
@@ -217,7 +223,7 @@ class NodeStatsTest(unittest.TestCase):
         # force hourly rollup + detail in hourly mode
         stats.maintain(now=now + 5, force=True)
         hourly = stats._conn.execute(
-            "SELECT * FROM hourly WHERE uid=?", (uid1,)
+            "SELECT * FROM ns_hourly WHERE uid=?", (uid1,)
         ).fetchone()
         self.assertIsNotNone(hourly)
         self.assertEqual(hourly["count"], 2)
@@ -229,7 +235,7 @@ class NodeStatsTest(unittest.TestCase):
 
     def test_filters_time_window_and_export(self):
         tmp, engine, stats = self._setup()
-        universe = stats.reconcile()
+        stats.reconcile()
         now = int(time.time())
         stats.record_samples(
             [
@@ -297,6 +303,137 @@ class NodeStatsTest(unittest.TestCase):
         self.assertIn("timeline", payload["nodes"][0])
         stats._conn.close()
 
+
+LEGACY_SCHEMA = """
+CREATE TABLE identities (
+  uid TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  config_fp TEXT NOT NULL,
+  node_info TEXT NOT NULL DEFAULT '{}',
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE samples (
+  uid TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  delay INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT '',
+  color TEXT NOT NULL DEFAULT 'R',
+  PRIMARY KEY (uid, ts, source, delay)
+);
+"""
+
+
+class SharedDbTest(unittest.TestCase):
+    """node stats now live in the scheduler database (ns_* tables)."""
+
+    def _setup(self):
+        tmp = tempfile.mkdtemp()
+        with open(os.path.join(tmp, "cf.yaml"), "w", encoding="utf-8") as f:
+            f.write(PROVIDER_YAML)
+        with open(os.path.join(tmp, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write(CONFIG_YAML)
+        return tmp, FakeEngine(tmp)
+
+    def _count(self, path, sql):
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute(sql).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_node_stats_defaults_to_agent_db(self):
+        tmp, engine = self._setup()
+        stats = NodeStats(engine)
+        self.assertTrue(stats.shared())
+        self.assertEqual(
+            stats.db_path(), os.path.abspath(os.path.join(tmp, "agent.db"))
+        )
+        stats.reconcile()
+        self.assertEqual(
+            self._count(stats.db_path(), "SELECT COUNT(*) FROM ns_identities"), 2
+        )
+        stats._conn.close()
+
+    def test_explicit_path_keeps_standalone_file(self):
+        tmp, engine = self._setup()
+        other = os.path.join(tmp, "custom_stats.db")
+        engine.cfg.data["node_stats"]["path"] = other
+        stats = NodeStats(engine)
+        self.assertFalse(stats.shared())
+        self.assertEqual(stats.db_path(), os.path.abspath(other))
+        stats._conn.close()
+
+    def test_legacy_node_stats_db_is_migrated_once(self):
+        tmp, engine = self._setup()
+        legacy = os.path.join(tmp, "node_stats.db")
+        conn = sqlite3.connect(legacy)
+        conn.executescript(LEGACY_SCHEMA)
+        conn.execute(
+            "INSERT INTO identities(uid,provider,name,config_fp,node_info,"
+            "first_seen,last_seen,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            ("uid-1", "cf", "cf-n1", "fp-1", "{}", 1, 1, 1),
+        )
+        conn.execute(
+            "INSERT INTO samples(uid,ts,delay,ok,source,color)"
+            " VALUES(?,?,?,?,?,?)",
+            ("uid-1", 100, 120, 1, "kernel", "G"),
+        )
+        conn.commit()
+        conn.close()
+
+        stats = NodeStats(engine)
+        shared = stats.db_path()
+        self.assertEqual(
+            self._count(shared, "SELECT COUNT(*) FROM ns_identities"), 1
+        )
+        self.assertEqual(
+            self._count(shared, "SELECT COUNT(*) FROM ns_samples"), 1
+        )
+        self.assertFalse(os.path.exists(legacy))
+        self.assertTrue(
+            any(f.startswith("node_stats.db.migrated-") for f in os.listdir(tmp))
+        )
+        stats._conn.close()
+
+        # second open must not duplicate rows
+        stats2 = NodeStats(engine)
+        self.assertEqual(
+            self._count(shared, "SELECT COUNT(*) FROM ns_samples"), 1
+        )
+        stats2._conn.close()
+
+    def test_prune_does_not_vacuum_shared_db(self):
+        tmp, engine = self._setup()
+        stats = NodeStats(engine)
+        result = stats._prune(int(time.time()))
+        self.assertTrue(result.get("shared_db"))
+        stats._conn.close()
+
+
+class OverviewCacheTest(unittest.TestCase):
+    """overview() caches by args for 15s and is cleared by new writes."""
+
+    def test_overview_cache_hit_and_invalidation(self):
+        tmp = tempfile.mkdtemp()
+        with open(os.path.join(tmp, "cf.yaml"), "w", encoding="utf-8") as f:
+            f.write(PROVIDER_YAML)
+        with open(os.path.join(tmp, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write(CONFIG_YAML)
+        stats = NodeStats(FakeEngine(tmp))
+        stats.reconcile()
+        now = int(time.time())
+        stats.record_samples([("cf-n1", "", "cf", "u", now, 200, 1, "kernel")])
+        ov1 = stats.overview(range_sec=86400)
+        ov2 = stats.overview(range_sec=86400)
+        self.assertIs(ov1, ov2, "same args must hit the cache")
+        stats.record_samples([("cf-n1", "", "cf", "u", now + 1, 300, 1, "kernel")])
+        ov3 = stats.overview(range_sec=86400)
+        self.assertIsNot(ov1, ov3, "new samples must clear the cache")
+        stats._conn.close()
 
 if __name__ == "__main__":
     unittest.main()

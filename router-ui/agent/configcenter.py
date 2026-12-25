@@ -1941,7 +1941,6 @@ class ConfigCenter:
                 error = "顶层不是 YAML 对象"
             else:
                 summary = _config_summary(data)
-                info = _build_doc_audit(data, "")
         except Exception as exc:
             valid = False
             error = str(exc)
@@ -2159,8 +2158,8 @@ class ConfigCenter:
         try:
             if os.path.exists(path):
                 os.remove(path)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.engine._record_subsystem_error("configcenter_discard_workdraft", exc)
         return {"ok": True}
 
     def delete_profile(self, profile_id):
@@ -2192,8 +2191,8 @@ class ConfigCenter:
                 try:
                     shutil.rmtree(d)
                     removed.append(meta.get("name") or name)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("configcenter_cleanup_unedited", exc)
         return {"ok": True, "removed": removed, "count": len(removed)}
 
     def _public_meta(self, meta):
@@ -2657,8 +2656,8 @@ class ConfigCenter:
         finally:
             try:
                 os.remove(tmp_path)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("configcenter__kernel_test", exc)
 
     # ---------------- apply / rollback / restart ----------------
     def apply(
@@ -2752,14 +2751,14 @@ class ConfigCenter:
                 if os.path.exists(target):
                     try:
                         shutil.copymode(target, tmp_target)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self.engine._record_subsystem_error("configcenter_apply", exc)
                 os.replace(tmp_target, target)
             except Exception as exc:
                 try:
                     os.remove(tmp_target)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("configcenter_apply", exc)
                 return {
                     "ok": False,
                     "status": "write_failed",
@@ -2797,8 +2796,8 @@ class ConfigCenter:
                 try:
                     self.engine.score_cache = {}
                     self.engine.diag_cache = None
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("configcenter_apply", exc)
             return result
 
     def _reload_request(self, target):
@@ -2823,8 +2822,8 @@ class ConfigCenter:
             if restored:
                 try:
                     self._reload_request(target)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("configcenter__hot_reload", exc)
             return {
                 "ok": False,
                 "status": "reload_failed",
@@ -2841,8 +2840,8 @@ class ConfigCenter:
                     self.engine.client._request(
                         "PUT", "/configs?force=true", {"path": target}, timeout=20
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("configcenter__hot_reload", exc)
             return {
                 "ok": False,
                 "status": "reload_unhealthy",
@@ -2872,8 +2871,8 @@ class ConfigCenter:
                 data = self.engine.client._request("GET", "/version", timeout=5)
                 if isinstance(data, dict) and data.get("version"):
                     return True, "version=%s" % data.get("version")
-            except Exception:
-                pass
+            except Exception as exc:
+                self.engine._record_subsystem_error("configcenter__verify_mihomo", exc)
             time.sleep(1)
         return False, "mihomo API /version 无法连接"
 
@@ -2910,8 +2909,8 @@ class ConfigCenter:
             if restored:
                 try:
                     subprocess.run([script, "restart"], capture_output=True, text=True, timeout=90)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.engine._record_subsystem_error("configcenter__restart_and_check", exc)
             return {
                 "ok": False,
                 "status": "restart_unhealthy",

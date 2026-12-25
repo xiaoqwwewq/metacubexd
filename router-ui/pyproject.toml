@@ -1,0 +1,23 @@
+[project]
+name = "router-ui-agent"
+version = "0.3.0"
+description = "Router-side mihomo scheduler agent (Python 3.9 stdlib only)"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["ruff==0.15.15"]
+
+[tool.ruff]
+# 路由器运行时是 Python 3.9.18；本地开发用 3.14。
+# target-version 让 ruff 直接拦下 3.10+ 语法（match、X | None、removeprefix 等）。
+target-version = "py39"
+line-length = 100
+extend-exclude = ["agent/vendor", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# 测试里允许用长断言表达式
+"tests/*" = ["E501"]

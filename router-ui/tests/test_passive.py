@@ -49,6 +49,14 @@ class PassiveTest(unittest.TestCase):
         info2 = parse_cf_node("cf456-newsmarket.com.tw-166.1.160.221")
         self.assertEqual(info2["domain"], "newsmarket.com.tw")
 
+    def test_parse_cf_node_follows_configured_accounts(self):
+        info = parse_cf_node("cf999-edge.example-1.2.3.4", ["cf999"])
+        self.assertEqual(info["account"], "cf999")
+        self.assertEqual(info["domain"], "edge.example")
+        self.assertIsNone(parse_cf_node("cf456-x.example-1.2.3.4", ["cf999"]))
+        # 不传配置时沿用默认两个前缀
+        self.assertEqual(parse_cf_node("cf456-x.example-1.2.3.4")["account"], "cf456")
+
     def test_percentile_and_aggregate(self):
         self.assertEqual(percentile([1, 2, 3, 4], 0.5), 2.5)
         rows = [

@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS samples (
   delay INTEGER,
   ok INTEGER NOT NULL,
   source TEXT NOT NULL,
+  uid TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (node, url, ts, source)
 );
 CREATE INDEX IF NOT EXISTS idx_samples_node_ts ON samples(node, ts);
@@ -250,6 +251,23 @@ class DB:
                 )
         except Exception:
             pass
+        try:
+            scols = {
+                row[1]
+                for row in self.conn.execute(
+                    "PRAGMA table_info(samples)"
+                ).fetchall()
+            }
+            if "uid" not in scols:
+                self.conn.execute(
+                    "ALTER TABLE samples ADD COLUMN uid TEXT NOT NULL DEFAULT ''"
+                )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_samples_uid_ts"
+                " ON samples(uid, ts)"
+            )
+        except Exception:
+            pass
 
     def close(self):
         with self.lock:
@@ -257,15 +275,32 @@ class DB:
 
     # ---- samples -------------------------------------------------------
     def insert_samples(self, rows):
-        """rows: [(node, fp, provider, url, ts, delay, ok, source), ...]"""
+        """rows: [(node, fp, provider, url, ts, delay, ok, source[, uid]), ...].
+
+        Rows without a uid get one from self.uid_resolver (engine.uid_map), so
+        callers keep the historical 8-tuple shape.
+        """
         if not rows:
             return 0
+        normalised = []
+        resolver = getattr(self, "uid_resolver", None)
+        for row in rows:
+            if len(row) >= 9:
+                normalised.append(tuple(row[:9]))
+                continue
+            uid = ""
+            if resolver is not None:
+                try:
+                    uid = resolver(row[0]) or ""
+                except Exception:
+                    uid = ""
+            normalised.append(tuple(row) + (uid,))
         with self.lock:
             cur = self.conn.executemany(
                 "INSERT OR IGNORE INTO samples"
-                " (node, fp, provider, url, ts, delay, ok, source)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                rows,
+                " (node, fp, provider, url, ts, delay, ok, source, uid)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                normalised,
             )
             self.conn.commit()
             return cur.rowcount
@@ -273,7 +308,7 @@ class DB:
     def samples_since(self, node, url, since):
         with self.lock:
             cur = self.conn.execute(
-                "SELECT ts, delay, ok, source, fp FROM samples"
+                "SELECT ts, delay, ok, source, fp, uid FROM samples"
                 " WHERE node=? AND url=? AND ts>=? ORDER BY ts ASC",
                 (node, url, since),
             )
@@ -282,7 +317,7 @@ class DB:
     def latest_samples(self, node, url, limit=10):
         with self.lock:
             cur = self.conn.execute(
-                "SELECT ts, delay, ok, source, fp FROM samples"
+                "SELECT ts, delay, ok, source, fp, uid FROM samples"
                 " WHERE node=? AND url=? ORDER BY ts DESC LIMIT ?",
                 (node, url, int(limit)),
             )

@@ -35,3 +35,17 @@ coverage
 
 # impeccable working dir (critique snapshots, render sidecar)
 .impeccable/
+
+# Python (router-ui agent, stdlib only)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# router-ui 本地开发数据与打包产物
+router-ui/dev-data/
+router-ui/dev-*.log
+*.tar.gz
+
+# 部署标记（路由器侧生成，不入库）
+router-ui/DEPLOYED

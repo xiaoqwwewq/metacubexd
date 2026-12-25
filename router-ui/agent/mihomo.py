@@ -1,4 +1,4 @@
-import hashlib
+from .identity import endpoint_fp, node_uid
 import json
 import os
 import re
@@ -258,15 +258,8 @@ def parse_provider_file(path):
 
 
 def fingerprint(provider, node):
-    raw = "|".join(
-        [
-            str(provider),
-            str(node.get("type", "")),
-            str(node.get("server", "")),
-            str(node.get("port", "")),
-        ]
-    )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    """Endpoint fingerprint; delegates to the shared identity helper."""
+    return endpoint_fp(provider, node)
 
 
 def build_fingerprint_map(config_path, provider_dir):
@@ -285,4 +278,23 @@ def build_fingerprint_map(config_path, provider_dir):
             fp = fingerprint(provider, node)
             mapping[prefix + name] = fp
             mapping.setdefault(name, fp)
+    return mapping
+
+
+def build_uid_map(config_path, provider_dir):
+    """API node name -> canonical uid, matching nodestats identities."""
+    mapping = {}
+    providers = provider_file_map(config_path)
+    for provider, meta in providers.items():
+        path = meta.get("path") or os.path.join(provider_dir, provider + ".yaml")
+        if not os.path.exists(path):
+            continue
+        prefix = meta.get("prefix") or ""
+        for node in parse_provider_file(path):
+            name = node.get("name")
+            if not name:
+                continue
+            uid = node_uid(provider, node)
+            mapping[prefix + name] = uid
+            mapping.setdefault(name, uid)
     return mapping
