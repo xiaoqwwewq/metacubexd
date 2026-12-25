@@ -39,6 +39,15 @@ class Engine(CfMixin, EgressMixin, PassiveMixin, AdminMixin, RulesMixin, Scoring
 - 新增引擎方法时：先判断归属混入（规则→`engine_rules.py`，评分→`engine_scoring.py`，出口→`engine_egress.py`，健康/诊断→`engine_admin.py`，CF→`engine_cf.py`，被动→`engine_passive.py`），只有核心调度流程（tick/refresh/切换/连接）才放回 `engine.py`。
 - 混入之间不能反向 import `engine.py`（会造成循环）；共用原语放 `engine_common.py`。
 
+## 1.1 巨型类硬约束（测试即门禁）
+
+`tests/test_architecture.py` 在每次 `unittest discover` 时检查：
+
+- 单个 `agent/*.py` 模块 **≤ 3400 行**（当前最大：`engine.py` 3,113、`configcenter.py` 2,942）；
+- 单个类 **≤ 120 个方法**（当前最大：`Engine` 99、`DB` 59）。
+
+超限即测试失败，并提示按本文件拆到 mixin / helper。改动若想让门禁通过，先拆再改，不允许调高阈值绕过。
+
 ## 2. 数据模型（单库）
 
 数据目录：`/opt/router-ui/data/`（落在 `/opt` 分区，**不要放 overlay**，overlay 仅 1.9G）。
@@ -123,6 +132,6 @@ NUXT_APP_BASE_URL=./ node node_modules/nuxt/bin/nuxt.mjs generate
 
 ## 8. 测试与覆盖率（2026-12-25）
 
-- `router-ui/tests/`：`test_agent.py`、`test_configcenter.py`、`test_nodestats.py`、`test_passive.py`、`test_access.py`、`test_web.py`、`test_identity.py`，合计 **135** 条（见 `unittest` 输出为准）。
+- `router-ui/tests/`：`test_agent.py`、`test_configcenter.py`、`test_nodestats.py`、`test_passive.py`、`test_access.py`、`test_web.py`、`test_identity.py`，合计 **137** 条（见 `unittest` 输出为准）。
 - `test_web.py` 起真实 `ThreadingHTTPServer`（127.0.0.1 + 随机端口 + 桩 Engine），覆盖 guard/Host/CORS/密钥导出/设置校验。
 - `test_identity.py` 覆盖身份算法、uid 填充、旧库 `samples` 表迁移；`test_nodestats.py::SharedDbTest` 覆盖合库迁移与共享路径。

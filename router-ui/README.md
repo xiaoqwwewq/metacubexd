@@ -366,5 +366,6 @@ chmod +x /etc/init.d/router-ui
 - CF 节点前缀不再写死：`passive.cf_account_re(accounts)` 从 `cloudflare.accounts` 生成，默认仅作 fallback。
 - 部署脚本新增 `prune_backups()`：只保留最新 10 个 agent tar、10 个 config bak、3 个 ui 备份。
 - 旧库迁移回归测试（`test_identity.py::DbMigrationTest`）：旧 `samples` 无 `uid` 列时打开库可成功迁移并建索引。
+- 新增 `tests/test_architecture.py` 硬约束：单模块 ≤3400 行、单类 ≤120 方法（超限即测试失败），防止巨型类回归；测试总数 135 → 137。
 - 文档修正：`需求-v1.md` 旧“独立数据库”段落标注已过时；**两份副本合并为单一真源**：工作区 `router-ui` 现是指向 `metacubexd-src/router-ui` 的目录联接（junction），`sync-router-ui.py` 检测同源后直接报 OK。
 - 仓库：metacubexd-src 已提交 `6f70178`（37 文件）；根仓库首次提交 `e64dce6`（文档 + 根忽略规则，忽略 junction）。未推送远程。
