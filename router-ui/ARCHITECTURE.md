@@ -119,7 +119,7 @@ NUXT_APP_BASE_URL=./ node node_modules/nuxt/bin/nuxt.mjs generate
 - **运行环境**：路由器 Python 3.9.18，本地 3.14.5；不要用 3.10+ 语法（`match`、`X | None`）。ruff 已设 `target-version="py39"`，CI 有 `router-ui-python` 3.9 job。
 - **存储位置**：数据放 `/opt`（27G 可用），不要写到 `/overlay`（1.9G，只剩约 780MB）、不要把大库放 `/tmp`（内存盘）。
 - **重查询不要持 `engine.lock` 做长计算**：`/api/node-stats/overview`、`/api/recommendations`、`/api/egress/groups` 已加 8–15 s TTL 缓存（写入/切换时清）。
-- **两份副本**：`E:\节点统计切换\router-ui` 与 `metacubexd-src\router-ui` 必须一致，由 `scripts/sync-router-ui.py --check` 把关；改一份后要同步另一份。
+- **两份副本**：已合并为单一真源——工作区 `router-ui` 是指向 `metacubexd-src/router-ui` 的目录联接（Windows junction），改任何一边都是同一批文件；`sync-router-ui.py --check` 检测同源后直接报 OK。若在别的机器拉取仓库，需自行建联接或直接用仓库内路径。
 
 ## 8. 测试与覆盖率（2026-12-25）
 
