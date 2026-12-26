@@ -2218,5 +2218,159 @@ class GroupMetricsBackgroundTest(unittest.TestCase):
         engine.passive.stop(flush=False)
         engine.db.close()
 
+class EgressTopKTest(unittest.TestCase):
+    """Top-K 备选轮询：只测 K 个代表，失效/周期触发全量补齐。"""
+
+    def _engine(self, k=1, enabled=True):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save(
+            {
+                "data_dir": tmp,
+                "manage_all_groups": True,
+                "mode": "switch",
+                "egress": {
+                    "enabled": True,
+                    "groups": {
+                        "G": {
+                            "provider": "prov",
+                            "rep_group": "R",
+                            "probe_group": "P",
+                        }
+                    },
+                    "rep_probe_interval_sec": 60,
+                    "current_ip_sibling_probe": False,
+                    "rep_topk_enabled": enabled,
+                    "rep_topk_count": k,
+                    "rep_topk_candidate_min_score": 60,
+                    "rep_topk_candidate_max_age_sec": 840,
+                    "rep_topk_full_interval_sec": 21600,
+                    "rep_topk_full_cooldown_sec": 300,
+                    "rep_topk_full_max_per_hour": 6,
+                },
+            }
+        )
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "G": {
+                "name": "G",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2", "D-3.3.3.3"],
+                "now": "A-1.1.1.1",
+            },
+            "R": {
+                "name": "R",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2", "D-3.3.3.3"],
+                "now": "A-1.1.1.1",
+            },
+            "P": {
+                "name": "P",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2", "D-3.3.3.3"],
+                "now": "A-1.1.1.1",
+            },
+            "A-1.1.1.1": {"name": "A-1.1.1.1", "type": "Vless"},
+            "C-2.2.2.2": {"name": "C-2.2.2.2", "type": "Vless"},
+            "D-3.3.3.3": {"name": "D-3.3.3.3", "type": "Vless"},
+        }
+        engine.fp_map = {}
+        engine.node_provider_map = {}
+
+        class FakeClient:
+            def __init__(self):
+                self.selects = []
+                self.delays = []
+                self.group_delays = []
+
+            def select(self, group, target):
+                self.selects.append((group, target))
+
+            def delay(self, group, url, timeout_ms=5000):
+                self.delays.append((group, timeout_ms))
+                return 120
+
+            def group_delay(self, group, url, timeout_ms=5000):
+                self.group_delays.append((group, timeout_ms))
+                return {"A-1.1.1.1": 100, "C-2.2.2.2": 90, "D-3.3.3.3": 80}
+
+        engine.client = FakeClient()
+        scores = {"A-1.1.1.1": 90.0, "C-2.2.2.2": 85.0, "D-3.3.3.3": 70.0}
+        engine._test_scores = scores
+
+        def fake_score(node, group=None):
+            return {
+                "score": scores.get(node),
+                "stale": False,
+                "last_ts": int(time.time()),
+                "eligible": True,
+                "qualified": True,
+            }
+
+        engine.node_score = fake_score
+        return engine
+
+    def test_first_round_full_then_only_topk(self):
+        engine = self._engine(k=1)
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 1, "首轮应全量建候选")
+        self.assertEqual(engine.client.delays, [])
+        state = engine.rep_topk.get("G") or {}
+        items = state.get("items") or []
+        self.assertEqual([it["ip"] for it in items], ["2.2.2.2"])
+
+        engine.last_egress_rep_probe["G"] = 0
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 1, "次轮不应再全量")
+        self.assertEqual(len(engine.client.delays), 1, "只测 K=1 个代表")
+        self.assertEqual(engine.client.selects[-1][0], "P")
+        self.assertEqual(engine.client.selects[-1][1], "C-2.2.2.2")
+        engine.db.close()
+
+    def test_invalid_candidate_triggers_full_sweep(self):
+        engine = self._engine(k=1)
+        engine.egress_rep_probe()
+        engine.last_egress_rep_probe["G"] = 0
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 1)
+
+        engine._test_scores["C-2.2.2.2"] = 10.0
+        engine.rep_topk_full["G"] = {"ts": 0, "reason": "init"}
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 2, "候选失效应触发全量")
+        self.assertEqual(
+            (engine.rep_topk_full["G"] or {}).get("reason"), "candidate_invalid"
+        )
+        items = (engine.rep_topk.get("G") or {}).get("items") or []
+        self.assertEqual([it["ip"] for it in items], ["3.3.3.3"])
+        engine.db.close()
+
+    def test_disabled_falls_back_to_full_each_interval(self):
+        engine = self._engine(k=1, enabled=False)
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 1)
+        self.assertEqual(engine.rep_topk, {})
+        engine.last_egress_rep_probe["G"] = 0
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 2)
+        self.assertEqual(engine.client.delays, [])
+        engine.db.close()
+    def test_current_ip_moves_into_topk_is_dropped_when_cooldown_blocks(self):
+        engine = self._engine(k=1)
+        engine.egress_rep_probe()
+        self.assertEqual(
+            [it["ip"] for it in engine.rep_topk["G"]["items"]], ["2.2.2.2"]
+        )
+        # 当前节点切到原备选 C：C 变成当前 IP，必须立刻从备选里剔除
+        engine.proxies["G"]["now"] = "C-2.2.2.2"
+        engine.rep_topk_full["G"] = {"ts": int(time.time()), "reason": "init"}
+        before = len(engine.client.group_delays)
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), before, "冷却内不应全量")
+        ips = [it["ip"] for it in engine.rep_topk["G"]["items"]]
+        self.assertNotIn("2.2.2.2", ips)
+        self.assertIn("1.1.1.1", ips)
+        engine.db.close()
+
 if __name__ == "__main__":
     unittest.main()

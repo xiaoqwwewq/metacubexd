@@ -196,6 +196,10 @@ class Engine(
         self.last_egress_probe = 0
         self.egress_probe_stats = {}
         self.egress_probed = {}
+        # Top-K 备选轮询状态：group -> {"cur_ip","items":[{"ip","node","score"}],"ts"}
+        self.rep_topk = {}
+        self.rep_topk_full = {}
+        self.rep_topk_full_history = {}
         self.egress_note = ""
         self.need_probe = False
         self.rule_log_seen = {}

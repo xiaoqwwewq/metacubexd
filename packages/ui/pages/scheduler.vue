@@ -1119,8 +1119,28 @@ function ensureForms() {
       cf_pause_pct: 80,
       same_ip_recent_sec: 900,
       large_group_threshold: 150,
+      rep_topk_enabled: true,
+      rep_topk_count: 5,
+      rep_topk_candidate_min_score: 60,
+      rep_topk_candidate_max_age_sec: 840,
+      rep_topk_full_interval_sec: 21600,
+      rep_topk_full_cooldown_sec: 300,
+      rep_topk_full_max_per_hour: 6,
     }
   }
+  const egr = settings.value.egress
+  if (egr.rep_topk_enabled === undefined) egr.rep_topk_enabled = true
+  if (egr.rep_topk_count === undefined) egr.rep_topk_count = 5
+  if (egr.rep_topk_candidate_min_score === undefined)
+    egr.rep_topk_candidate_min_score = 60
+  if (egr.rep_topk_candidate_max_age_sec === undefined)
+    egr.rep_topk_candidate_max_age_sec = 840
+  if (egr.rep_topk_full_interval_sec === undefined)
+    egr.rep_topk_full_interval_sec = 21600
+  if (egr.rep_topk_full_cooldown_sec === undefined)
+    egr.rep_topk_full_cooldown_sec = 300
+  if (egr.rep_topk_full_max_per_hour === undefined)
+    egr.rep_topk_full_max_per_hour = 6
   if (!settings.value.groups) settings.value.groups = {}
   for (const name of targetGroupNames.value) {
     if (!settings.value.groups[name]) settings.value.groups[name] = {}
@@ -1433,6 +1453,23 @@ async function saveSettings() {
       cf_pause_pct: Number(s.egress?.cf_pause_pct ?? 80),
       same_ip_recent_sec: Number(s.egress?.same_ip_recent_sec ?? 900),
       large_group_threshold: Number(s.egress?.large_group_threshold ?? 150),
+      rep_topk_enabled: s.egress?.rep_topk_enabled !== false,
+      rep_topk_count: Number(s.egress?.rep_topk_count ?? 5),
+      rep_topk_candidate_min_score: Number(
+        s.egress?.rep_topk_candidate_min_score ?? 60,
+      ),
+      rep_topk_candidate_max_age_sec: Number(
+        s.egress?.rep_topk_candidate_max_age_sec ?? 840,
+      ),
+      rep_topk_full_interval_sec: Number(
+        s.egress?.rep_topk_full_interval_sec ?? 21600,
+      ),
+      rep_topk_full_cooldown_sec: Number(
+        s.egress?.rep_topk_full_cooldown_sec ?? 300,
+      ),
+      rep_topk_full_max_per_hour: Number(
+        s.egress?.rep_topk_full_max_per_hour ?? 6,
+      ),
     },
     freeze: {
       enabled: !!s.freeze.enabled,
@@ -3983,6 +4020,95 @@ onBeforeUnmount(() => {
                     个）；约增加 0.8% 日请求，故障时同 IP 备用节点已预热
                   </span>
                 </label>
+                <div
+                  class="rounded-xl border border-base-content/10 p-2 sm:col-span-2"
+                >
+                  <label class="flex items-center gap-2 text-xs">
+                    <input
+                      v-model="settings.egress.rep_topk_enabled"
+                      type="checkbox"
+                      class="toggle toggle-xs"
+                    />
+                    只轮询最优 K 个备选 IP 组（其余按需补测）
+                  </label>
+                  <div class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <label class="flex flex-col gap-1">
+                      备选 IP 组数量 K
+                      <input
+                        v-model.number="settings.egress.rep_topk_count"
+                        type="number"
+                        min="1"
+                        max="20"
+                        class="input-bordered input w-20 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      候选合规最低分
+                      <input
+                        v-model.number="
+                          settings.egress.rep_topk_candidate_min_score
+                        "
+                        type="number"
+                        min="0"
+                        max="100"
+                        class="input-bordered input w-20 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      周期全量刷新（秒）
+                      <input
+                        v-model.number="
+                          settings.egress.rep_topk_full_interval_sec
+                        "
+                        type="number"
+                        min="0"
+                        max="86400"
+                        class="input-bordered input w-24 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      全量补齐冷却（秒）
+                      <input
+                        v-model.number="
+                          settings.egress.rep_topk_full_cooldown_sec
+                        "
+                        type="number"
+                        min="0"
+                        max="3600"
+                        class="input-bordered input w-24 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      每小时全量上限
+                      <input
+                        v-model.number="
+                          settings.egress.rep_topk_full_max_per_hour
+                        "
+                        type="number"
+                        min="1"
+                        max="60"
+                        class="input-bordered input w-20 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      候选样本有效期（秒）
+                      <input
+                        v-model.number="
+                          settings.egress.rep_topk_candidate_max_age_sec
+                        "
+                        type="number"
+                        min="60"
+                        max="7200"
+                        class="input-bordered input w-24 input-xs"
+                      />
+                    </label>
+                  </div>
+                  <p class="mt-1 text-[11px] text-base-content/40">
+                    开启后每个间隔只测最优 K 个备选 IP
+                    组的代表；候选失败、过期或当前 IP
+                    变化时触发一次全量代表轮询并重新补满 K 个。关闭则每次全量。
+                  </p>
+                </div>
                 <label class="flex flex-col gap-1">
                   CF 用量暂停代表轮询（%）
                   <input

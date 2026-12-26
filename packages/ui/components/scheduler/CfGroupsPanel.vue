@@ -85,6 +85,11 @@ interface ProviderBlock {
   rep_probe_paused?: boolean
   rep_probe_interval_sec?: number
   rep_probe_mode?: string
+  rep_topk_enabled?: boolean
+  rep_topk_count?: number
+  rep_topk_ips?: string[]
+  rep_full_last_ts?: number
+  rep_full_last_reason?: string
   current_ip_sibling_probe?: boolean
   last_rep_probe_ts?: number
   last_sibling_probe_ts?: number
@@ -989,6 +994,12 @@ function colorBg(color?: string | null) {
   return 'bg-base-content/20'
 }
 
+function onDemandGroup(provider: ProviderBlock, ip: string) {
+  if (!provider?.rep_topk_enabled) return false
+  if (provider.current_ip === ip) return false
+  return !(provider.rep_topk_ips || []).includes(ip)
+}
+
 function nodeStatus(node: EgressNode) {
   if (node.is_current)
     return { text: '当前', cls: 'bg-primary/15 text-primary' }
@@ -1180,6 +1191,24 @@ onBeforeUnmount(() => {
             <span v-if="data">
               同 IP 优先最低分 {{ data.same_ip_min_score }}
             </span>
+            <span v-if="provider.rep_topk_enabled">
+              Top-K 备选 {{ provider.rep_topk_count ?? 5 }} 个（当前选了
+              {{ (provider.rep_topk_ips || []).length }} 个）
+            </span>
+          </div>
+          <div
+            v-if="
+              provider.rep_topk_enabled && (provider.rep_topk_ips || []).length
+            "
+            class="mt-1 text-[11px] break-all text-base-content/50"
+          >
+            备选 IP：{{ provider.rep_topk_ips?.join('、') }}
+            <span v-if="provider.rep_full_last_ts">
+              · 上次全量 {{ fmtTime(provider.rep_full_last_ts) }}
+              <template v-if="provider.rep_full_last_reason">
+                （{{ provider.rep_full_last_reason }}）
+              </template>
+            </span>
           </div>
           <div
             v-if="provider.rep_probe_mode === 'dynamic'"
@@ -1309,6 +1338,13 @@ onBeforeUnmount(() => {
                 class="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-primary"
               >
                 当前出口
+              </span>
+              <span
+                v-if="onDemandGroup(provider, group.ip)"
+                class="rounded-full bg-base-content/10 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-base-content/55"
+                title="Top-K 模式只常规轮询最优 K 个备选 IP 组；这一组按需补测（失效或周期全量时才测）"
+              >
+                按需补测
               </span>
               <span class="text-[11px] whitespace-nowrap text-base-content/55">
                 {{ group.node_count }} 节点 · 合格 {{ group.qualified_count }} ·
@@ -1513,36 +1549,32 @@ onBeforeUnmount(() => {
                     <span
                       class="bg-success"
                       :style="{
-                        width:
-                          `${nodeSummary(provider, group, node)?.green_pct || 0 
-                          }%`,
+                        width: `${
+                          nodeSummary(provider, group, node)?.green_pct || 0
+                        }%`,
                       }"
                     />
                     <span
                       class="bg-warning"
                       :style="{
-                        width:
-                          `${nodeSummary(provider, group, node)?.yellow_pct ||
-                            0 }%`,
+                        width: `${
+                          nodeSummary(provider, group, node)?.yellow_pct || 0
+                        }%`,
                       }"
                     />
                     <span
                       class="bg-error"
                       :style="{
-                        width:
-                          `${nodeSummary(provider, group, node)?.red_pct || 0 
-                          }%`,
+                        width: `${
+                          nodeSummary(provider, group, node)?.red_pct || 0
+                        }%`,
                       }"
                     />
                   </div>
                   <span class="shrink-0 font-mono">
-                    {{
-                      fmtPct(nodeSummary(provider, group, node)?.green_pct)
-                    }}
+                    {{ fmtPct(nodeSummary(provider, group, node)?.green_pct) }}
                     /
-                    {{
-                      fmtPct(nodeSummary(provider, group, node)?.yellow_pct)
-                    }}
+                    {{ fmtPct(nodeSummary(provider, group, node)?.yellow_pct) }}
                     /
                     {{ fmtPct(nodeSummary(provider, group, node)?.red_pct) }}
                   </span>

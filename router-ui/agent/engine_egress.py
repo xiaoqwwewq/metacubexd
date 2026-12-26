@@ -311,6 +311,198 @@ class EgressMixin:
         thread.join(timeout)
         return not thread.is_alive()
 
+    def _rep_topk_k(self, cfg):
+        try:
+            k = int(cfg.get("rep_topk_count") or 5)
+        except (TypeError, ValueError):
+            k = 5
+        return max(1, min(50, k))
+
+    def _rep_topk_active(self, group):
+        """Top-K 模式是否对该组生效（开关开、代表组完整、K 小于 IP 数）。"""
+        cfg = self._egress_cfg()
+        if not cfg.get("rep_topk_enabled", True):
+            return False
+        rep_group = (self._egress_groups().get(group) or {}).get("rep_group")
+        if not rep_group or rep_group not in (self.proxies or {}):
+            return False
+        reps = self._egress_ip_reps(group)
+        return 0 < self._rep_topk_k(cfg) < len(reps)
+
+    def _egress_ip_reps(self, group):
+        """ip -> 该 IP 组的代表节点。"""
+        out = {}
+        for node in self._egress_rep_nodes(group):
+            ip = self._proxy_ip_of(node)
+            if ip and ip not in out:
+                out[ip] = node
+        return out
+
+    def _egress_topk_select(self, group):
+        """按代表节点的有效分排序，取最优 K 个备选 IP 组（排除当前 IP 组）。"""
+        cfg = self._egress_cfg()
+        k = self._rep_topk_k(cfg)
+        try:
+            min_score = float(cfg.get("rep_topk_candidate_min_score") or 60)
+        except (TypeError, ValueError):
+            min_score = 60.0
+        try:
+            max_age = max(60, int(cfg.get("rep_topk_candidate_max_age_sec") or 840))
+        except (TypeError, ValueError):
+            max_age = 840
+        now = int(time.time())
+        cur = self._current_leaf_of_group(group)
+        cur_ip = self._proxy_ip_of(cur) if cur else None
+        rows = []
+        for ip, node in self._egress_ip_reps(group).items():
+            if ip == cur_ip:
+                continue
+            info = self.node_score(node) or {}
+            score = info.get("score")
+            if score is None or info.get("stale"):
+                continue
+            if float(score) < min_score:
+                continue
+            last_ts = int(info.get("last_ts") or 0)
+            if last_ts and now - last_ts > max_age:
+                continue
+            rows.append((float(score), ip, node))
+        rows.sort(key=lambda item: (-item[0], item[1]))
+        return [
+            {"ip": ip, "node": node, "score": round(score, 1)}
+            for score, ip, node in rows[:k]
+        ]
+
+    def _rep_full_allowed(self, group, now):
+        """全量补齐的冷却 + 每小时上限。"""
+        cfg = self._egress_cfg()
+        try:
+            cooldown = max(0, int(cfg.get("rep_topk_full_cooldown_sec") or 300))
+        except (TypeError, ValueError):
+            cooldown = 300
+        last = self.rep_topk_full.get(group) or {}
+        if last and now - int(last.get("ts") or 0) < cooldown:
+            return False
+        try:
+            limit = max(1, int(cfg.get("rep_topk_full_max_per_hour") or 6))
+        except (TypeError, ValueError):
+            limit = 6
+        hist = [
+            t
+            for t in (self.rep_topk_full_history.get(group) or [])
+            if now - int(t) < 3600
+        ]
+        self.rep_topk_full_history[group] = hist
+        return len(hist) < limit
+
+    def _rep_topk_full_sweep(self, group, rep_group, url, timeout_ms, now, reason):
+        """全量代表轮询一次，并记录触发原因/时间。"""
+        try:
+            result = self.client.group_delay(rep_group, url, timeout_ms)
+        except Exception as exc:
+            self.egress_note = "出口代表全量探测失败：%s %s" % (group, exc)
+            return None, 0
+        if result is None:
+            return None, 0
+        inserted, _rows = self._store_probe_result(
+            rep_group, result, url, "egress_probe"
+        )
+        for node in (result or {}).keys():
+            self.egress_probed.setdefault(group, {})[node] = now
+        self.rep_topk_full[group] = {"ts": now, "reason": reason}
+        hist = list(self.rep_topk_full_history.get(group) or [])
+        hist.append(now)
+        self.rep_topk_full_history[group] = hist[-20:]
+        return result, inserted
+
+    def _egress_rep_probe_topk(self, group, interval, timeout_ms, url, now):
+        """只测最优 K 个备选 IP 组的代表；失效/过期时全量补齐。"""
+        cfg = self._egress_cfg()
+        rep_group = (self._egress_groups().get(group) or {}).get("rep_group")
+        k = self._rep_topk_k(cfg)
+        try:
+            min_score = float(cfg.get("rep_topk_candidate_min_score") or 60)
+        except (TypeError, ValueError):
+            min_score = 60.0
+        try:
+            max_age = max(60, int(cfg.get("rep_topk_candidate_max_age_sec") or 840))
+        except (TypeError, ValueError):
+            max_age = 840
+        try:
+            full_interval = max(0, int(cfg.get("rep_topk_full_interval_sec") or 0))
+        except (TypeError, ValueError):
+            full_interval = 0
+        reps = self._egress_ip_reps(group)
+        cur = self._current_leaf_of_group(group)
+        cur_ip = self._proxy_ip_of(cur) if cur else None
+        state = self.rep_topk.get(group) or {}
+        items = [it for it in (state.get("items") or []) if it.get("ip") in reps]
+        last_full = int((self.rep_topk_full.get(group) or {}).get("ts") or 0)
+        reason = ""
+        if not state:
+            reason = "init"
+        elif state.get("cur_ip") != cur_ip:
+            reason = "current_changed"
+        elif len(items) < k:
+            reason = "candidate_lost"
+        else:
+            for it in items:
+                info = self.node_score(it.get("node")) or {}
+                score = info.get("score")
+                if info.get("stale") or score is None or float(score) < min_score:
+                    reason = "candidate_invalid"
+                    break
+                last_ts = int(info.get("last_ts") or 0)
+                if last_ts and now - last_ts > max_age:
+                    reason = "candidate_stale"
+                    break
+        if not reason and full_interval and last_full and now - last_full >= full_interval:
+            reason = "periodic"
+        ran = False
+        rep_count = 0
+        new_samples = 0
+        if reason and self._rep_full_allowed(group, now):
+            result, inserted = self._rep_topk_full_sweep(
+                group, rep_group, url, timeout_ms, now, reason
+            )
+            if result is not None:
+                rep_count = len(result or {})
+                new_samples = inserted
+                ran = True
+                self.last_egress_rep_probe[group] = now
+            state = {}
+            items = []
+        if not state:
+            items = self._egress_topk_select(group)
+            state = {"cur_ip": cur_ip, "items": items, "ts": now, "reason": reason}
+        else:
+            if reason:
+                # 全量被冷却挡住或未触发：按当前数据重筛（排除当前 IP / 失效候选）
+                items = self._egress_topk_select(group)
+            state["cur_ip"] = cur_ip
+            state["items"] = items
+        if not ran and now - int(self.last_egress_rep_probe.get(group, 0)) >= interval:
+            probed = 0
+            kept = []
+            for it in items:
+                delay = self._egress_probe_single(
+                    group, it.get("node"), url, timeout_ms
+                )
+                if delay is None:
+                    kept.append(it)
+                    continue
+                probed += 1
+                if int(delay) > 0:
+                    kept.append(it)
+            items = kept
+            state["items"] = items
+            rep_count = probed
+            new_samples = probed
+            self.last_egress_rep_probe[group] = now
+            ran = True
+        self.rep_topk[group] = state
+        return rep_count, new_samples, ran
+
     def egress_rep_probe(self):
         cfg = self._egress_cfg()
         if not cfg.get("enabled", True):
@@ -346,7 +538,12 @@ class EgressMixin:
             rep_count = 0
             new_samples = 0
             sibling_count = 0
-            if complete:
+            if complete and self._rep_topk_active(group):
+                mode = "topk"
+                rep_count, new_samples, ran = self._egress_rep_probe_topk(
+                    group, interval, timeout_ms, url, now
+                )
+            elif complete:
                 if now - int(self.last_egress_rep_probe.get(group, 0)) >= interval:
                     try:
                         result = self.client.group_delay(
@@ -760,6 +957,20 @@ class EgressMixin:
                         "group"
                         if self._egress_rep_group_complete(group)
                         else "dynamic"
+                    ),
+                    "rep_topk_enabled": bool(cfg.get("rep_topk_enabled", True)),
+                    "rep_topk_count": self._rep_topk_k(cfg),
+                    "rep_topk_ips": [
+                        it.get("ip")
+                        for it in (
+                            (self.rep_topk.get(group) or {}).get("items") or []
+                        )
+                    ],
+                    "rep_full_last_ts": int(
+                        (self.rep_topk_full.get(group) or {}).get("ts") or 0
+                    ),
+                    "rep_full_last_reason": (
+                        (self.rep_topk_full.get(group) or {}).get("reason") or ""
                     ),
                     "current_ip_sibling_probe": bool(
                         cfg.get("current_ip_sibling_probe", True)

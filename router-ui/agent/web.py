@@ -371,6 +371,12 @@ def make_handler(engine, static_dir):
             if isinstance(egress, dict):
                 for key, label, low, high in (
                     ("rep_probe_interval_sec", "出口代表节点轮询间隔（秒）", 60, 86400),
+                    ("rep_topk_count", "Top-K 备选 IP 组数量", 1, 20),
+                    ("rep_topk_candidate_min_score", "备选合规最低分", 0, 100),
+                    ("rep_topk_candidate_max_age_sec", "备选样本有效期（秒）", 60, 7200),
+                    ("rep_topk_full_interval_sec", "周期全量刷新间隔（秒）", 0, 86400),
+                    ("rep_topk_full_cooldown_sec", "全量补齐冷却（秒）", 0, 3600),
+                    ("rep_topk_full_max_per_hour", "每小时全量上限", 1, 60),
                     ("rep_timeout_ms", "出口代表节点超时（毫秒）", 1000, 15000),
                     ("same_ip_min_score", "同出口 IP 最低分", 0, 100),
                     ("same_ip_timeout_ms", "同 IP 候选探测超时（毫秒）", 1000, 15000),
@@ -387,6 +393,10 @@ def make_handler(engine, static_dir):
                         return "%s必须是数字" % label
                     if val < low or val > high:
                         return "%s必须在 %s–%s 之间" % (label, low, high)
+                if "rep_topk_enabled" in egress and not isinstance(
+                    egress.get("rep_topk_enabled"), bool
+                ):
+                    return "Top-K 备选轮询开关必须是布尔值"
                 if "groups" in egress and not isinstance(egress.get("groups"), dict):
                     return "出口 IP 分组配置必须是对象"
             anti = patch.get("anti_flap")

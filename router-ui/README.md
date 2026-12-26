@@ -369,3 +369,30 @@ chmod +x /etc/init.d/router-ui
 - 新增 `tests/test_architecture.py` 硬约束：单模块 ≤3400 行、单类 ≤120 方法（超限即测试失败），防止巨型类回归；测试总数 135 → 137。
 - 文档修正：`需求-v1.md` 旧“独立数据库”段落标注已过时；**两份副本合并为单一真源**：工作区 `router-ui` 现是指向 `metacubexd-src/router-ui` 的目录联接（junction），`sync-router-ui.py` 检测同源后直接报 OK。
 - 仓库：metacubexd-src 已提交 `6f70178`（37 文件）；根仓库首次提交 `e64dce6`（文档 + 根忽略规则，忽略 junction）。未推送远程。
+
+## 出口代表轮询 Top-K（v36）
+
+背景：出口代表轮询（每 420 s 对 `__rep_cf456`/`__rep_cf789` 整组 `group_delay`，50 个代表全测）两个组合计约 **20,571 次/天**，占 CF 相关延迟测试的 84%。
+
+改动（`egress.*` 新增配置，默认开启，关闭即回退现在的全量行为）：
+
+| 键                               | 默认  | 说明                                         |
+| -------------------------------- | ----- | -------------------------------------------- |
+| `rep_topk_enabled`               | true  | 开关；关掉回退全量                           |
+| `rep_topk_count`                 | 5     | 只轮询最优 K 个备选 IP 组（1–20）            |
+| `rep_topk_candidate_min_score`   | 60    | 备选合规最低分（独立于 `same_ip_min_score`） |
+| `rep_topk_candidate_max_age_sec` | 840   | 备选样本有效期（秒）                         |
+| `rep_topk_full_interval_sec`     | 21600 | 周期全量刷新（6 h，0=关）                    |
+| `rep_topk_full_cooldown_sec`     | 300   | 两次全量最小间隔                             |
+| `rep_topk_full_max_per_hour`     | 6     | 每小时全量上限                               |
+
+行为：
+
+- 每轮按代表节点有效分排序，排除当前 IP 组、低于分数线、stale/过期的，取前 K 个 IP 组，逐个 `_egress_probe_single`（走 `__probe_*` 组），不再调用 `group_delay(__rep_*)`；
+- 首轮/当前 IP 变化/候选丢失（<K）/候选失效（失败或分数低）/样本过期/周期到期 → 触发一次全量 `group_delay(__rep_*)` 并重新补满 K；
+- 全量受 cooldown 与每小时上限约束；全量后仍不足 K 则保留可用数量，下轮再试；
+- `egress_overview` 每个 provider 新增 `rep_topk_enabled`、`rep_topk_count`、`rep_topk_ips`、`rep_full_last_ts`、`rep_full_last_reason`；CF 同 IP 分组页显示“Top-K 备选 K 个（当前选了 n 个）”、备选 IP 列表和上次全量时间；
+- 设置页“同出口 IP 分组”新增开关 + K + 分数线 + 周期/冷却/上限/有效期字段。
+- 测试：新增 `EgressTopKTest` 3 条（首轮全量后只测 K、失效触发全量、关闭回退全量）；总数 137 → 140。
+
+注意：只测 Top-K 后，其它 IP 组代表的样本超过 `stale_minutes` 会变 stale，`group_usable_count` / `group_qualified_count` 对 cf456/cf789 的计数会从约 55 降到约 K+当前（现有规则阈值 ≥1/<1 仍成立）；`best_score`/`score_delta` 取最大值基本不变。
