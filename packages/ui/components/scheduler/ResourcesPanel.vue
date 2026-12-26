@@ -56,7 +56,7 @@ const controls: ControlDef[] = [
     desc: '路由器 1 分钟 loadavg 超过此值时，暂停主动补测、自动切换和规则执行（资源保护）。',
     impact:
       '调低更保守，能保护路由器但可能频繁暂停调度；调高更积极，但高负载时仍会继续测速/切换。',
-    bad: '禁止 <1.0；长期 >4.0 基本失去保护，建议不超过 3.0。',
+    bad: '建议 2.5–3.0；<1.0 会一直触发暂停（输入框下限就是 1），4 核机器上 >4.0 等于几乎不保护。',
   },
   {
     path: 'resource.min_mem_available_mb',
@@ -801,7 +801,7 @@ const jobRows = computed(() =>
 async function saveResourceSettings() {
   if (!settings.value) return
   if (dangerCount.value > 0) {
-    toast.error('存在“禁止”状态的参数，请先改成安全范围或点击“用建议值”')
+    toast.error('存在超出可设置范围的参数，请先改回范围内或点击“用建议值”')
     return
   }
   saving.value = true
@@ -1837,7 +1837,7 @@ onBeforeUnmount(() => {
                 />
                 <span class="text-base-content/60">{{ c.unit }}</span>
                 <span class="text-base-content/40">
-                  安全范围 {{ c.min }}–{{ c.max }}
+                  可设置范围 {{ c.min }}–{{ c.max }}（校验上下限）
                 </span>
               </template>
               <button class="btn btn-ghost btn-xs" @click="useRecommended(c)">
