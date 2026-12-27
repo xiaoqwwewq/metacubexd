@@ -1030,11 +1030,105 @@ function colorBg(color?: string | null) {
   return 'bg-base-content/20'
 }
 
+const COUNTRY_ZH: Record<string, string> = {
+  US: '美国',
+  JP: '日本',
+  SG: '新加坡',
+  HK: '中国香港',
+  TW: '中国台湾',
+  MO: '中国澳门',
+  CN: '中国',
+  GB: '英国',
+  UK: '英国',
+  DE: '德国',
+  FR: '法国',
+  CA: '加拿大',
+  AU: '澳大利亚',
+  NZ: '新西兰',
+  KR: '韩国',
+  NL: '荷兰',
+  RU: '俄罗斯',
+  IN: '印度',
+  BR: '巴西',
+  IT: '意大利',
+  ES: '西班牙',
+  SE: '瑞典',
+  CH: '瑞士',
+  FI: '芬兰',
+  NO: '挪威',
+  DK: '丹麦',
+  PL: '波兰',
+  TR: '土耳其',
+  AE: '阿联酋',
+  SA: '沙特',
+  MY: '马来西亚',
+  TH: '泰国',
+  VN: '越南',
+  PH: '菲律宾',
+  ID: '印度尼西亚',
+  MX: '墨西哥',
+  AR: '阿根廷',
+  ZA: '南非',
+  IE: '爱尔兰',
+  AT: '奥地利',
+  BE: '比利时',
+  CZ: '捷克',
+  PT: '葡萄牙',
+  RO: '罗马尼亚',
+  UA: '乌克兰',
+  IL: '以色列',
+  EG: '埃及',
+  NG: '尼日利亚',
+}
+const CITY_ZH: Record<string, string> = {
+  Miami: '迈阿密',
+  Chicago: '芝加哥',
+  Buffalo: '布法罗',
+  'Los Angeles': '洛杉矶',
+  'San Jose': '圣何塞',
+  Phoenix: '菲尼克斯',
+  Atlanta: '亚特兰大',
+  Secaucus: '锡考克斯',
+  Piscataway: '皮斯卡特维',
+  'Council Bluffs': '康瑟尔布拉夫斯',
+  'Santa Clara': '圣克拉拉',
+  'New York': '纽约',
+  Dallas: '达拉斯',
+  Washington: '华盛顿',
+  Seattle: '西雅图',
+  'San Francisco': '旧金山',
+  Houston: '休斯敦',
+  Boston: '波士顿',
+  Denver: '丹佛',
+  Portland: '波特兰',
+  'Las Vegas': '拉斯维加斯',
+  Tokyo: '东京',
+  Osaka: '大阪',
+  Singapore: '新加坡',
+  London: '伦敦',
+  Frankfurt: '法兰克福',
+  Amsterdam: '阿姆斯特丹',
+  Paris: '巴黎',
+  Sydney: '悉尼',
+  Toronto: '多伦多',
+  Vancouver: '温哥华',
+  'Hong Kong': '香港',
+}
+
 function geoText(geo: any) {
   if (!geo || typeof geo !== 'object') return ''
   const parts: string[] = []
-  if (geo.country) parts.push(String(geo.country))
-  if (geo.region || geo.city) parts.push(String(geo.city || geo.region))
+  const cc = String(geo.country || '').toUpperCase()
+  if (cc) {
+    const zh = COUNTRY_ZH[cc]
+    parts.push(zh ? `${zh}(${cc})` : cc)
+  }
+  const city = geo.city || geo.region
+  if (city) {
+    const name = String(city)
+    const zh = CITY_ZH[name]
+    parts.push(zh ? `${zh}(${name})` : name)
+  }
   if (geo.asn) parts.push(`AS${geo.asn}`)
   if (geo.org) parts.push(String(geo.org))
   return parts.join(' · ')
