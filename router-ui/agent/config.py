@@ -152,6 +152,7 @@ DEFAULT_CONFIG = {
         "emergency_enabled": True,
         "emergency_cooldown_sec": 60,
         "emergency_max_switches_per_hour": 15,
+        "emergency_respect_freeze": False,
     },
     "fallback": {"allow_direct": True},
     "resource": {"max_loadavg": 4.0, "min_mem_available_mb": 150},

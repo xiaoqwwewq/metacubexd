@@ -451,6 +451,10 @@ def make_handler(engine, static_dir):
                         return "%s必须是数字" % label
                     if val < low or val > high:
                         return "%s必须在 %s–%s 之间" % (label, low, high)
+                if "emergency_respect_freeze" in anti and not isinstance(
+                    anti["emergency_respect_freeze"], bool
+                ):
+                    return "紧急切换是否尊重手动冻结必须是布尔值"
             cloud = patch.get("cloudflare")
             if isinstance(cloud, dict):
                 cf_checks = [

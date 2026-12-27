@@ -1013,6 +1013,73 @@ class HotProbeAndEmergencyTest(unittest.TestCase):
         self.assertEqual(detail["target"], "b")
         engine.db.close()
 
+    def test_emergency_rule_ignores_rule_margin_keep_current(self):
+        engine = self._hot_engine()
+        engine.node_score = lambda node, group=None: {
+            "eligible": True,
+            "median_ms": 100,
+            "last_ts": 1,
+        }
+        scores = {"a": 96.0, "b": 97.0}
+        engine.effective_node_score = (
+            lambda node, group=None: (scores[node], 0.0, 0)
+        )
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "a")
+        self.assertTrue(detail.get("keep_current"))
+        detail = engine.resolve_action_target_detail(
+            "G", "best_leaf", emergency=True
+        )
+        self.assertEqual(detail["target"], "b")
+        self.assertFalse(detail.get("keep_current"))
+
+        engine.get_set = lambda sid: {"id": sid}
+        engine.set_members = lambda set_def: {"a", "b"}
+        engine._action_pool_entries = lambda group: [
+            ("a", "a", 96.0),
+            ("b", "b", 97.0),
+        ]
+        detail = engine.resolve_action_target_detail("G", "set:x")
+        self.assertEqual(detail["target"], "a")
+        self.assertTrue(detail.get("keep_current"))
+        detail = engine.resolve_action_target_detail(
+            "G", "set:x", emergency=True
+        )
+        self.assertEqual(detail["target"], "b")
+        self.assertFalse(detail.get("keep_current"))
+        engine.db.close()
+
+    def test_emergency_respect_freeze_switch(self):
+        engine = self._hot_engine()
+        state = engine.db.get_group_state("G")
+        state["frozen_until"] = int(time.time()) + 7200
+        engine.db.save_group_state(state)
+        box = {}
+        ok = engine.apply_switch(
+            "G", "b", "rule:emergency", {}, emergency=True,
+            ignore_freeze=True, status_out=box
+        )
+        self.assertTrue(ok)
+        self.assertEqual(box["result"], "switched")
+
+        engine2 = self._hot_engine()
+        state = engine2.db.get_group_state("G")
+        state["frozen_until"] = int(time.time()) + 7200
+        engine2.db.save_group_state(state)
+        engine2.cfg.data["anti_flap"]["emergency_respect_freeze"] = True
+        rule = {
+            "name": "紧急",
+            "emergency": True,
+            "actions": [
+                {"type": "switch_group", "group": "G", "to": "node:b"}
+            ],
+        }
+        results = engine2.execute_actions_v2(rule, {}, emergency=True)
+        self.assertEqual(results[0]["status"], "frozen")
+        self.assertFalse(results[0]["ok"])
+        engine.db.close()
+        engine2.db.close()
+
 
 class EgressAffinityTest(unittest.TestCase):
     def _engine(self):

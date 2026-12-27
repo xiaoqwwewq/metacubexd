@@ -775,7 +775,11 @@ class RulesMixin:
         ts = int(info.get("last_ts") or 0)
         return (-float(score), med, -ts, str(node))
 
-    def resolve_action_target_detail(self, group, to):
+    def _emergency_respect_freeze(self):
+        anti = self.cfg.data.get("anti_flap") or {}
+        return bool(anti.get("emergency_respect_freeze", False))
+
+    def resolve_action_target_detail(self, group, to, emergency=False):
         mode = to or "best_leaf"
         out = {"target": None, "mode": mode, "note": ""}
         if isinstance(to, dict):
@@ -842,7 +846,7 @@ class RulesMixin:
                     out["egress_ip"] = egress_ip
                     out["same_egress_preferred"] = True
             best_leaf = ranked[0]
-            margin = self._rule_margin()
+            margin = 0.0 if emergency else self._rule_margin()
             if (
                 margin > 0
                 and current in leaf_map
@@ -943,7 +947,7 @@ class RulesMixin:
             best_active = 0
             if eligible_items:
                 best, best_score, best_penalty, best_active = eligible_items[0]
-            margin = self._rule_margin()
+            margin = 0.0 if emergency else self._rule_margin()
             if margin > 0 and best and current in direct_leaves and current != best:
                 cinfo = self.node_score(current)
                 cscore, cpen, cact = self.effective_node_score(current)
@@ -1037,7 +1041,9 @@ class RulesMixin:
                         }
                     )
                     continue
-                detail = self.resolve_action_target_detail(group, action.get("to"))
+                detail = self.resolve_action_target_detail(
+                    group, action.get("to"), emergency=emergency
+                )
                 target = detail.get("target")
                 steps = detail.get("steps") or []
                 ok = False
@@ -1067,7 +1073,8 @@ class RulesMixin:
                                         "emergency": emergency,
                                         "path": detail.get("path"),
                                     },
-                                    ignore_freeze=emergency,
+                                    ignore_freeze=emergency
+                                    and not self._emergency_respect_freeze(),
                                     emergency=emergency,
                                     status_out=status_box,
                                 )
@@ -1136,7 +1143,8 @@ class RulesMixin:
                             target,
                             "rule:%s" % name,
                             switch_detail,
-                            ignore_freeze=emergency,
+                            ignore_freeze=emergency
+                            and not self._emergency_respect_freeze(),
                             emergency=emergency,
                             status_out=status_box,
                         )
