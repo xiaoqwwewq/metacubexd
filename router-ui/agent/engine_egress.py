@@ -1395,6 +1395,25 @@ class EgressMixin:
                             (self.rep_topk.get(group) or {}).get("items") or []
                         )
                     ],
+                    "rep_topk_items": [
+                        {
+                            "ip": it.get("ip"),
+                            "node": it.get("node"),
+                            "score": it.get("score"),
+                            "pending": bool(it.get("pending")),
+                            "site_rank": it.get("site_rank"),
+                        }
+                        for it in (
+                            (self.rep_topk.get(group) or {}).get("items") or []
+                        )
+                    ],
+                    "rep_topk_pending": [
+                        it.get("ip")
+                        for it in (
+                            (self.rep_topk.get(group) or {}).get("items") or []
+                        )
+                        if it.get("pending")
+                    ],
                     "rep_full_last_ts": int(
                         (self.rep_topk_full.get(group) or {}).get("ts") or 0
                     ),

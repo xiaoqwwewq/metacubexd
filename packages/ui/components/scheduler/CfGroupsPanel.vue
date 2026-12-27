@@ -93,6 +93,8 @@ interface ProviderBlock {
   rep_topk_enabled?: boolean
   rep_topk_count?: number
   rep_topk_ips?: string[]
+  rep_topk_items?: any[]
+  rep_topk_pending?: string[]
   rep_full_last_ts?: number
   rep_full_last_reason?: string
   current_ip_sibling_probe?: boolean
@@ -1033,7 +1035,7 @@ function geoText(geo: any) {
   const parts: string[] = []
   if (geo.country) parts.push(String(geo.country))
   if (geo.region || geo.city) parts.push(String(geo.city || geo.region))
-  if (geo.asn) parts.push(`AS${  geo.asn}`)
+  if (geo.asn) parts.push(`AS${geo.asn}`)
   if (geo.org) parts.push(String(geo.org))
   return parts.join(' · ')
 }
@@ -1248,7 +1250,12 @@ onBeforeUnmount(() => {
             </span>
             <span v-if="provider.rep_topk_enabled">
               Top-K 备选 {{ provider.rep_topk_count ?? 5 }} 个（当前选了
-              {{ (provider.rep_topk_ips || []).length }} 个）
+              {{ (provider.rep_topk_ips || []).length }} 个<template
+                v-if="(provider.rep_topk_pending || []).length"
+              >
+                ，补齐待测
+                {{ (provider.rep_topk_pending || []).length }} </template
+              >）
             </span>
           </div>
           <div
@@ -1258,6 +1265,12 @@ onBeforeUnmount(() => {
             class="mt-1 text-[11px] break-all text-base-content/50"
           >
             备选 IP：{{ provider.rep_topk_ips?.join('、') }}
+            <span
+              v-if="(provider.rep_topk_pending || []).length"
+              class="text-warning"
+            >
+              · 补齐待测：{{ provider.rep_topk_pending?.join('、') }}
+            </span>
             <span v-if="provider.rep_full_last_ts">
               · 上次全量 {{ fmtTime(provider.rep_full_last_ts) }}
               <template v-if="provider.rep_full_last_reason">
@@ -1425,6 +1438,13 @@ onBeforeUnmount(() => {
                 title="Top-K 模式只常规轮询最优 K 个备选 IP 组；这一组按需补测（失效或周期全量时才测）"
               >
                 按需补测
+              </span>
+              <span
+                v-if="(provider.rep_topk_pending || []).includes(group.ip)"
+                class="rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-warning"
+                title="候选不足 K，按站点合格 + 旧分数高优先补入 Top-K 待测；下一轮代表轮询会测它"
+              >
+                补齐待测
               </span>
               <span class="text-[11px] whitespace-nowrap text-base-content/55">
                 {{ group.node_count }} 节点 · 合格 {{ group.qualified_count }} ·
