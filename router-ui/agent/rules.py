@@ -106,6 +106,22 @@ METRICS = [
         "example": "= 0",
     },
     {
+        "key": "current_site_ok",
+        "label": "当前 IP 组站点体检是否合格（1/0）",
+        "unit": "",
+        "scope": "策略组",
+        "desc": "出口大组当前节点所在 IP 组的站点可达性体检：1=合格或未知，0=已知不合格（超期视为未知）。",
+        "example": "= 0",
+    },
+    {
+        "key": "group_site_ok_count",
+        "label": "组内站点合格候选数",
+        "unit": "个",
+        "scope": "策略组",
+        "desc": "出口大组里通过站点体检（或未知）且健康门槛通过的活跃叶子节点数。",
+        "example": ">= 1",
+    },
+    {
         "key": "current_fail_streak",
         "label": "当前节点连续失败次数",
         "unit": "次",

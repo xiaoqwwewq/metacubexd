@@ -298,6 +298,16 @@ class RulesMixin:
                     else 0
                 )
             return 1 if self.node_score(current).get("eligible") else 0
+        if metric == "current_site_ok":
+            if not self._is_egress_group(scope_name):
+                return None
+            leaf = self._current_leaf_path(scope_name)
+            if not leaf or not self._site_gate_enabled():
+                return None
+            ip = self._proxy_ip_of(leaf)
+            if not ip:
+                return None
+            return 0 if self._site_gate_fail(scope_name, ip) else 1
         leaf = self._current_leaf_path(scope_name)
         if not leaf:
             return None
@@ -373,6 +383,7 @@ class RulesMixin:
             "current_fail_streak",
             "current_latest_ok",
             "current_latest_age_sec",
+            "current_site_ok",
         ):
             return self.current_health_metric(scope_type, scope_name, metric)
         nodes = self.scope_nodes(scope_type, scope_name)
@@ -585,6 +596,19 @@ class RulesMixin:
                     if resolved and resolved.get("score") is not None:
                         usable_children += 1
                 return len(usable_leaves) + usable_children
+            if metric == "group_site_ok_count":
+                if not self._is_egress_group(scope_name):
+                    return None
+                if not self._site_gate_enabled():
+                    return None
+                count = 0
+                for node in direct_leaves:
+                    if not self.node_score(node).get("eligible"):
+                        continue
+                    if self._site_gate_fail(scope_name, self._proxy_ip_of(node)):
+                        continue
+                    count += 1
+                return count
         if metric in ("group_usable_count", "set_usable_count"):
             return len([i for i in scored()[0] if i.get("eligible")])
         if metric in ("group_healthy_count", "set_healthy_count"):
@@ -791,6 +815,14 @@ class RulesMixin:
             ranked = sorted(
                 in_set, key=lambda n: self._node_rank_key(n, leaf_map[n][1])
             )
+            if self._is_egress_group(group):
+                gated = [
+                    leaf
+                    for leaf in ranked
+                    if not self._site_gate_fail(group, self._proxy_ip_of(leaf))
+                ]
+                if gated:
+                    ranked = gated
             current = (self.proxies.get(group) or {}).get("now")
             egress_ip = self._proxy_ip_of(current)
             same_preferred = False
@@ -802,6 +834,8 @@ class RulesMixin:
                     if self._proxy_ip_of(leaf) == egress_ip
                     and float(leaf_map[leaf][1]) >= threshold
                 ]
+                if same and self._site_gate_fail(group, egress_ip):
+                    same = []
                 if same:
                     ranked = same
                     same_preferred = True
@@ -814,6 +848,7 @@ class RulesMixin:
                 and current in leaf_map
                 and current in in_set
                 and best_leaf != current
+                and not self._site_gate_fail(group, egress_ip)
                 and float(leaf_map[best_leaf][1])
                 - float(leaf_map[current][1])
                 < margin
@@ -879,6 +914,14 @@ class RulesMixin:
             eligible_items.sort(
                 key=lambda item: self._node_rank_key(item[0], item[1])
             )
+            if self._is_egress_group(group):
+                gated_items = [
+                    it
+                    for it in eligible_items
+                    if not self._site_gate_fail(group, self._proxy_ip_of(it[0]))
+                ]
+                if gated_items:
+                    eligible_items = gated_items
             egress_ip = self._proxy_ip_of(current)
             same_preferred = False
             if self._is_egress_group(group) and egress_ip and eligible_items:
@@ -889,6 +932,8 @@ class RulesMixin:
                     if self._proxy_ip_of(item[0]) == egress_ip
                     and float(item[1]) >= threshold
                 ]
+                if same_items and self._site_gate_fail(group, egress_ip):
+                    same_items = []
                 if same_items:
                     eligible_items = same_items
                     same_preferred = True
@@ -906,6 +951,7 @@ class RulesMixin:
                     cinfo.get("eligible")
                     and cscore is not None
                     and float(best_score) - float(cscore) < margin
+                    and not self._site_gate_fail(group, egress_ip)
                 ):
                     best, best_score = current, cscore
                     best_penalty, best_active = cpen, cact

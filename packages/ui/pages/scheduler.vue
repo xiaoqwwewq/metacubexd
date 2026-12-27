@@ -307,6 +307,19 @@ const scoreClass = (score?: number | null) => {
   return 'text-error'
 }
 
+const siteSitesText = computed(() =>
+  (settings.value?.egress?.site_check_sites || []).join('\n'),
+)
+
+function onSiteSitesInput(e: Event) {
+  if (!settings.value?.egress) return
+  const raw = (e.target as HTMLTextAreaElement | null)?.value || ''
+  settings.value.egress.site_check_sites = raw
+    .split(String.fromCharCode(10))
+    .map((x: string) => x.trim())
+    .filter(Boolean)
+}
+
 function fmtTime(ts?: number | null) {
   if (!ts) return '--'
   const d = new Date(ts * 1000)
@@ -1141,6 +1154,24 @@ function ensureForms() {
     egr.rep_topk_full_cooldown_sec = 300
   if (egr.rep_topk_full_max_per_hour === undefined)
     egr.rep_topk_full_max_per_hour = 6
+  if (egr.rep_topk_fill_site_ok === undefined) egr.rep_topk_fill_site_ok = true
+  if (egr.site_check_enabled === undefined) egr.site_check_enabled = true
+  if (!Array.isArray(egr.site_check_sites)) {
+    egr.site_check_sites = [
+      'https://locmod.com/',
+      'https://www.xgdn.com/148.html',
+      'https://www.cloudflare.com/',
+    ]
+  }
+  if (egr.site_check_rounds === undefined) egr.site_check_rounds = 3
+  if (egr.site_check_pass_ratio === undefined) egr.site_check_pass_ratio = 0.5
+  if (egr.site_check_min_pass === undefined) egr.site_check_min_pass = 0
+  if (egr.site_check_interval_sec === undefined)
+    egr.site_check_interval_sec = 14400
+  if (egr.site_check_timeout_ms === undefined) egr.site_check_timeout_ms = 8000
+  if (egr.site_check_max_age_sec === undefined)
+    egr.site_check_max_age_sec = 43200
+  if (egr.site_gate_enabled === undefined) egr.site_gate_enabled = true
   if (!settings.value.groups) settings.value.groups = {}
   for (const name of targetGroupNames.value) {
     if (!settings.value.groups[name]) settings.value.groups[name] = {}
@@ -1470,6 +1501,20 @@ async function saveSettings() {
       rep_topk_full_max_per_hour: Number(
         s.egress?.rep_topk_full_max_per_hour ?? 6,
       ),
+      rep_topk_fill_site_ok: s.egress?.rep_topk_fill_site_ok !== false,
+      site_check_enabled: s.egress?.site_check_enabled !== false,
+      site_check_sites: Array.isArray(s.egress?.site_check_sites)
+        ? s.egress.site_check_sites
+        : [],
+      site_check_rounds: Number(s.egress?.site_check_rounds ?? 3),
+      site_check_pass_ratio: Number(s.egress?.site_check_pass_ratio ?? 0.5),
+      site_check_min_pass: Number(s.egress?.site_check_min_pass ?? 0),
+      site_check_interval_sec: Number(
+        s.egress?.site_check_interval_sec ?? 14400,
+      ),
+      site_check_timeout_ms: Number(s.egress?.site_check_timeout_ms ?? 8000),
+      site_check_max_age_sec: Number(s.egress?.site_check_max_age_sec ?? 43200),
+      site_gate_enabled: s.egress?.site_gate_enabled !== false,
     },
     freeze: {
       enabled: !!s.freeze.enabled,
@@ -4107,6 +4152,111 @@ onBeforeUnmount(() => {
                     开启后每个间隔只测最优 K 个备选 IP
                     组的代表；候选失败、过期或当前 IP
                     变化时触发一次全量代表轮询并重新补满 K 个。关闭则每次全量。
+                  </p>
+                  <label class="mt-2 flex items-center gap-2 text-xs">
+                    <input
+                      v-model="settings.egress.rep_topk_fill_site_ok"
+                      type="checkbox"
+                      class="toggle toggle-xs"
+                    />
+                    候选不足 K 时用站点合格 IP
+                    组补齐（旧分数高优先，进入代表轮询）
+                  </label>
+                </div>
+                <div
+                  class="rounded-xl border border-base-content/10 p-2 sm:col-span-2"
+                >
+                  <label class="flex items-center gap-2 text-xs">
+                    <input
+                      v-model="settings.egress.site_check_enabled"
+                      type="checkbox"
+                      class="toggle toggle-xs"
+                    />
+                    站点可达性体检（验证 proxyip fallback）
+                  </label>
+                  <div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label class="flex flex-col gap-1 sm:col-span-2">
+                      站点清单（每行一个 URL；空=不启用）
+                      <textarea
+                        :value="siteSitesText"
+                        rows="4"
+                        class="input-bordered textarea w-full textarea-xs"
+                        @input="onSiteSitesInput"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      体检轮数
+                      <input
+                        v-model.number="settings.egress.site_check_rounds"
+                        type="number"
+                        min="1"
+                        max="5"
+                        class="input-bordered input w-20 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      单站通过率
+                      <input
+                        v-model.number="settings.egress.site_check_pass_ratio"
+                        type="number"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        class="input-bordered input w-20 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      合格所需站点数（0=全部）
+                      <input
+                        v-model.number="settings.egress.site_check_min_pass"
+                        type="number"
+                        min="0"
+                        max="20"
+                        class="input-bordered input w-20 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      体检间隔（秒）
+                      <input
+                        v-model.number="settings.egress.site_check_interval_sec"
+                        type="number"
+                        min="0"
+                        max="86400"
+                        class="input-bordered input w-24 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      单次超时（毫秒）
+                      <input
+                        v-model.number="settings.egress.site_check_timeout_ms"
+                        type="number"
+                        min="1000"
+                        max="30000"
+                        class="input-bordered input w-24 input-xs"
+                      />
+                    </label>
+                    <label class="flex flex-col gap-1">
+                      结果有效期（秒）
+                      <input
+                        v-model.number="settings.egress.site_check_max_age_sec"
+                        type="number"
+                        min="3600"
+                        max="172800"
+                        class="input-bordered input w-24 input-xs"
+                      />
+                    </label>
+                  </div>
+                  <label class="mt-2 flex items-center gap-2 text-xs">
+                    <input
+                      v-model="settings.egress.site_gate_enabled"
+                      type="checkbox"
+                      class="toggle toggle-xs"
+                    />
+                    站点体检结果接入同 IP 优先 / Top-K 备选筛选
+                  </label>
+                  <p class="mt-1 text-[11px] text-base-content/40">
+                    对每组 50 个代表节点逐个站点做真实请求；站点合格才进入同 IP
+                    优先和 Top-K 备选。空清单或关闭开关即停用。
                   </p>
                 </div>
                 <label class="flex flex-col gap-1">

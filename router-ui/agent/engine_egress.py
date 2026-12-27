@@ -311,6 +311,320 @@ class EgressMixin:
         thread.join(timeout)
         return not thread.is_alive()
 
+    def _site_check_sites(self, cfg=None):
+        cfg = cfg if cfg is not None else self._egress_cfg()
+        raw = cfg.get("site_check_sites") or []
+        out = []
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                text = str(item or "").strip()
+                if text.startswith("http://") or text.startswith("https://"):
+                    if text not in out:
+                        out.append(text)
+        return out
+
+    def _site_check_max_age(self, cfg):
+        try:
+            return max(60, int(cfg.get("site_check_max_age_sec") or 43200))
+        except (TypeError, ValueError):
+            return 43200
+
+    def _site_pass_need(self, cfg, total):
+        try:
+            min_pass = int(cfg.get("site_check_min_pass") or 0)
+        except (TypeError, ValueError):
+            min_pass = 0
+        if min_pass <= 0:
+            return max(1, int(total))
+        return max(1, min(int(total) or 1, min_pass))
+
+    def _site_ok_from_rows(self, cfg, rows):
+        """rows -> {group: {"ts":..., "ips": {ip: {"pass":...,"sites":{...}}}}}."""
+        sites = self._site_check_sites(cfg)
+        if not sites and rows:
+            sites = sorted({str(r.get("site")) for r in rows if r.get("site")})
+        try:
+            pass_ratio = float(cfg.get("site_check_pass_ratio") or 0.5)
+        except (TypeError, ValueError):
+            pass_ratio = 0.5
+        agg = {}
+        latest_ts = 0
+        for r in rows or []:
+            grp = r.get("group_name")
+            ip = r.get("ip")
+            site = r.get("site")
+            if not grp or not ip or not site:
+                continue
+            key = (grp, ip, site)
+            item = agg.setdefault(key, {"n": 0, "ok": 0, "delay": 0})
+            item["n"] += 1
+            try:
+                delay = int(r.get("delay") or 0)
+            except (TypeError, ValueError):
+                delay = 0
+            if int(r.get("ok") or 0) > 0:
+                item["ok"] += 1
+                item["delay"] += delay
+            latest_ts = max(latest_ts, int(r.get("ts") or 0))
+        per_group = {}
+        for (grp, ip, site), item in agg.items():
+            g = per_group.setdefault(grp, {})
+            info = g.setdefault(ip, {"sites": {}})
+            rate = item["ok"] / item["n"] if item["n"] else 0.0
+            info["sites"][site] = {
+                "ok": rate >= pass_ratio,
+                "ok_rate": round(rate, 3),
+                "count": item["n"],
+                "avg_delay": round(item["delay"] / item["ok"]) if item["ok"] else None,
+            }
+        out = {}
+        need = self._site_pass_need(cfg, len(sites))
+        for grp, ipmap in per_group.items():
+            ips = {}
+            for ip, info in ipmap.items():
+                passed = sum(1 for s in info["sites"].values() if s.get("ok"))
+                ips[ip] = {
+                    "pass": passed >= need,
+                    "passed": passed,
+                    "total": len(sites),
+                    "sites": info["sites"],
+                }
+            out[grp] = {"ts": latest_ts, "ips": ips}
+        return out
+
+    def _ensure_site_ok(self):
+        if self.site_ok_loaded:
+            return
+        self.site_ok_loaded = True
+        cfg = self._egress_cfg()
+        try:
+            since = int(time.time()) - self._site_check_max_age(cfg)
+            rows = self.db.site_probes_since(since)
+        except Exception as exc:
+            self._record_subsystem_error("site_check_load", exc)
+            return
+        if not rows:
+            return
+        try:
+            self.site_ok = self._site_ok_from_rows(cfg, rows)
+        except Exception as exc:
+            self._record_subsystem_error("site_check_load", exc)
+
+    def _site_gate_enabled(self):
+        cfg = self._egress_cfg()
+        return (
+            bool(cfg.get("site_check_enabled", True))
+            and bool(cfg.get("site_gate_enabled", True))
+            and bool(self._site_check_sites(cfg))
+        )
+
+    def _site_gate_fail(self, group, ip):
+        """True 仅当明确知道该 IP 组的站点体检不合格且未过期（未知放行）。"""
+        if not ip:
+            return False
+        if not self._site_gate_enabled():
+            return False
+        self._ensure_site_ok()
+        cfg = self._egress_cfg()
+        st = self.site_ok.get(group) or {}
+        ts = int(st.get("ts") or 0)
+        if not ts:
+            return False
+        if int(time.time()) - ts > self._site_check_max_age(cfg):
+            return False
+        info = (st.get("ips") or {}).get(ip)
+        if not info:
+            return False
+        return info.get("pass") is False
+
+    def _site_view(self, group, ip):
+        self._ensure_site_ok()
+        cfg = self._egress_cfg()
+        st = self.site_ok.get(group) or {}
+        ts = int(st.get("ts") or 0)
+        if not ts:
+            return None
+        if int(time.time()) - ts > self._site_check_max_age(cfg):
+            return None
+        return (st.get("ips") or {}).get(ip)
+
+    def _spawn_site_check(self, trigger="manual"):
+        if not self._site_check_lock.acquire(False):
+            return False
+        self.site_check_state["running"] = True
+        self.site_check_state["trigger"] = trigger
+        thread = threading.Thread(
+            target=self._site_check_worker,
+            args=(trigger,),
+            name="site_check",
+            daemon=True,
+        )
+        self._site_check_thread = thread
+        try:
+            thread.start()
+        except Exception as exc:
+            self.site_check_state["running"] = False
+            self._site_check_lock.release()
+            self._record_subsystem_error("site_check_start", exc)
+            return False
+        return True
+
+    def wait_for_site_check(self, timeout=30.0):
+        thread = self._site_check_thread
+        if thread is None or not thread.is_alive():
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+    def _maybe_spawn_site_check(self, now=None):
+        cfg = self._egress_cfg()
+        if not cfg.get("site_check_enabled", True):
+            return False
+        if not self._site_check_sites(cfg):
+            return False
+        try:
+            interval = int(cfg.get("site_check_interval_sec") or 0)
+        except (TypeError, ValueError):
+            interval = 0
+        if interval <= 0:
+            return False
+        now = int(now or time.time())
+        last = int(self._site_check_last or 0)
+        if not last:
+            try:
+                last = int(self.db.get_meta("site_check_last") or 0)
+            except Exception:
+                last = 0
+        if last and now - last < interval:
+            return False
+        if self._spawn_site_check("auto"):
+            self._site_check_last = now
+            return True
+        return False
+
+    def _site_check_worker(self, trigger=""):
+        started = time.time()
+        ok = True
+        error = ""
+        tested = 0
+        try:
+            tested = self.site_check_once(trigger)
+        except Exception as exc:
+            ok = False
+            error = str(exc)
+            self._record_subsystem_error("site_check", exc)
+        finally:
+            self.site_check_state.update(
+                {
+                    "running": False,
+                    "last_ts": int(time.time()),
+                    "last_ms": int((time.time() - started) * 1000),
+                    "ok": ok,
+                    "error": error,
+                    "tested": tested,
+                    "trigger": trigger,
+                }
+            )
+            try:
+                self._site_check_lock.release()
+            except Exception:
+                pass
+
+    def site_check_once(self, trigger=""):
+        """对每个出口组的 __rep 代表做真实站点请求，写 site_probe 并更新缓存。"""
+        cfg = self._egress_cfg()
+        sites = self._site_check_sites(cfg)
+        if not sites:
+            return 0
+        rounds = max(1, min(5, int(cfg.get("site_check_rounds") or 3)))
+        timeout = max(1000, int(cfg.get("site_check_timeout_ms") or 8000))
+        pause_pct = float(cfg.get("cf_pause_pct") or 80)
+        now = int(time.time())
+        rows = []
+        for group, info in self._egress_groups().items():
+            if group not in self.groups():
+                continue
+            if not self._egress_rep_group_complete(group):
+                continue
+            provider = str(info.get("provider") or "")
+            if provider and pause_pct > 0:
+                summary = self.cf_scope_summary("provider", provider)
+                if (
+                    summary
+                    and summary.get("fresh")
+                    and float(summary.get("used_pct") or 0) >= pause_pct
+                ):
+                    continue
+            rep_group = info.get("rep_group")
+            ips_by_node = {
+                node: ip for ip, node in self._egress_ip_reps(group).items()
+            }
+            for round_no in range(rounds):
+                for site in sites:
+                    try:
+                        res = self.client.group_delay(rep_group, site, timeout)
+                    except Exception as exc:
+                        self._record_subsystem_error("site_check", exc)
+                        continue
+                    if not isinstance(res, dict):
+                        continue
+                    ts = int(time.time())
+                    seen_ok = set()
+                    for node, delay in res.items():
+                        ip = ips_by_node.get(node) or self._proxy_ip_of(node)
+                        if not ip:
+                            continue
+                        seen_ok.add(node)
+                        try:
+                            value = int(delay or 0)
+                        except (TypeError, ValueError):
+                            value = 0
+                        rows.append(
+                            (
+                                ts,
+                                group,
+                                ip,
+                                str(site),
+                                int(round_no),
+                                1 if value > 0 else 0,
+                                value,
+                            )
+                        )
+                    # group_delay 只返回成功节点；未返回的代表记为失败(ok=0)
+                    for node, ip in ips_by_node.items():
+                        if node in seen_ok:
+                            continue
+                        rows.append(
+                            (ts, group, ip, str(site), int(round_no), 0, 0)
+                        )
+        if rows:
+            self.db.insert_site_probes(rows)
+        self.site_ok_loaded = False
+        self._ensure_site_ok()
+        try:
+            self.db.set_meta("site_check_last", str(now))
+        except Exception:
+            pass
+        self._site_check_last = now
+        # 体检结果可能改变备选：按新 gate 过滤已选 Top-K（不重跑全量）
+        try:
+            k = self._rep_topk_k(cfg)
+            for grp, st in list((self.rep_topk or {}).items()):
+                items = [
+                    it
+                    for it in (st.get("items") or [])
+                    if not self._site_gate_fail(grp, it.get("ip"))
+                ]
+                seen = {it.get("ip") for it in items}
+                for it in self._egress_topk_select(grp):
+                    if it.get("ip") not in seen:
+                        items.append(it)
+                        seen.add(it.get("ip"))
+                st["items"] = items[:k]
+        except Exception as exc:
+            self._record_subsystem_error("site_check", exc)
+        return len(rows)
+
     def _rep_topk_k(self, cfg):
         try:
             k = int(cfg.get("rep_topk_count") or 5)
@@ -338,8 +652,19 @@ class EgressMixin:
                 out[ip] = node
         return out
 
+    def _site_rank(self, group, ip):
+        """站点体检优先级：0=合格，1=未知/未启用，2=已知不合格。"""
+        if not ip or not self._site_gate_enabled():
+            return 1
+        info = self._site_view(group, ip)
+        if info and info.get("pass") is True:
+            return 0
+        if info and info.get("pass") is False:
+            return 2
+        return 1
+
     def _egress_topk_select(self, group):
-        """按代表节点的有效分排序，取最优 K 个备选 IP 组（排除当前 IP 组）。"""
+        """站点合格优先 + 有效分排序取 K 个备选；不足时用站点合格组按旧分补齐(待测)。"""
         cfg = self._egress_cfg()
         k = self._rep_topk_k(cfg)
         try:
@@ -354,24 +679,52 @@ class EgressMixin:
         cur = self._current_leaf_of_group(group)
         cur_ip = self._proxy_ip_of(cur) if cur else None
         rows = []
+        fill_rows = []
         for ip, node in self._egress_ip_reps(group).items():
             if ip == cur_ip:
                 continue
+            rank = self._site_rank(group, ip)
+            if rank == 2:
+                continue
             info = self.node_score(node) or {}
             score = info.get("score")
-            if score is None or info.get("stale"):
-                continue
-            if float(score) < min_score:
-                continue
+            stale = bool(info.get("stale"))
             last_ts = int(info.get("last_ts") or 0)
-            if last_ts and now - last_ts > max_age:
-                continue
-            rows.append((float(score), ip, node))
-        rows.sort(key=lambda item: (-item[0], item[1]))
-        return [
-            {"ip": ip, "node": node, "score": round(score, 1)}
-            for score, ip, node in rows[:k]
+            fresh = (
+                score is not None
+                and not stale
+                and float(score) >= min_score
+                and (not last_ts or now - last_ts <= max_age)
+            )
+            if fresh:
+                rows.append((rank, -float(score), ip, node, round(float(score), 1)))
+            elif rank == 0:
+                old_score = float(score) if score is not None else -1.0
+                fill_rows.append((-old_score, -last_ts, ip, node, old_score))
+        rows.sort(key=lambda item: (item[0], item[1], item[2]))
+        out = [
+            {"ip": ip, "node": node, "score": score, "site_rank": rank}
+            for rank, _neg, ip, node, score in rows[:k]
         ]
+        if len(out) < k and cfg.get("rep_topk_fill_site_ok", True):
+            fill_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+            seen = {it["ip"] for it in out}
+            for _neg, _ts, ip, node, old_score in fill_rows:
+                if len(out) >= k:
+                    break
+                if ip in seen:
+                    continue
+                out.append(
+                    {
+                        "ip": ip,
+                        "node": node,
+                        "score": round(old_score, 1) if old_score >= 0 else None,
+                        "site_rank": 0,
+                        "pending": True,
+                    }
+                )
+                seen.add(ip)
+        return out
 
     def _rep_full_allowed(self, group, now):
         """全量补齐的冷却 + 每小时上限。"""
@@ -447,6 +800,8 @@ class EgressMixin:
             reason = "candidate_lost"
         else:
             for it in items:
+                if it.get("pending"):
+                    continue
                 info = self.node_score(it.get("node")) or {}
                 score = info.get("score")
                 if info.get("stale") or score is None or float(score) < min_score:
@@ -493,6 +848,7 @@ class EgressMixin:
                     continue
                 probed += 1
                 if int(delay) > 0:
+                    it.pop("pending", None)
                     kept.append(it)
             items = kept
             state["items"] = items
@@ -880,6 +1236,7 @@ class EgressMixin:
                 total_qualified += qualified
                 total_eligible += eligible
                 total_untested += untested
+                site_info = self._site_view(group, ip)
                 ip_groups.append(
                     {
                         "ip": ip,
@@ -890,12 +1247,27 @@ class EgressMixin:
                         "untested_count": untested,
                         "best_score": best.get("score") if best else None,
                         "best_node": best.get("name") if best else None,
+                        "site_ok": (
+                            site_info.get("pass") if site_info else None
+                        ),
+                        "site_pass_count": (
+                            site_info.get("passed") if site_info else None
+                        ),
+                        "site_total": (
+                            site_info.get("total") if site_info else None
+                        ),
+                        "site_results": (
+                            site_info.get("sites") if site_info else None
+                        ),
                         "nodes": views,
                     }
                 )
             ip_groups.sort(
                 key=lambda g: (
                     0 if g["is_current"] else 1,
+                    0
+                    if g.get("site_ok") is True
+                    else (1 if g.get("site_ok") is None else 2),
                     -(float(g["best_score"]) if g["best_score"] is not None else -1),
                     -int(g["qualified_count"]),
                     tuple(int(p) for p in g["ip"].split(".")),
@@ -979,6 +1351,16 @@ class EgressMixin:
                     "last_sibling_probe_ts": int(
                         self.last_egress_sibling_probe.get(group, 0)
                     ),
+                    "site_check_ts": int(
+                        (self.site_ok.get(group) or {}).get("ts") or 0
+                    ),
+                    "site_ok_count": sum(
+                        1
+                        for it in (
+                            (self.site_ok.get(group) or {}).get("ips") or {}
+                        ).values()
+                        if it.get("pass")
+                    ),
                     "cf": cf_account,
                     "cf_summary": cf_summary,
                     "groups": ip_groups,
@@ -994,6 +1376,7 @@ class EgressMixin:
                 cfg.get("current_ip_sibling_probe", True)
             ),
             "freeze_hours": int((self.cfg.data.get("freeze") or {}).get("hours") or 6),
+            "site_check": dict(getattr(self, "site_check_state", {}) or {}),
             "providers": providers,
         }
 

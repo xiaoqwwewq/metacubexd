@@ -178,6 +178,19 @@ CREATE TABLE IF NOT EXISTS passive_minute (
 );
 CREATE INDEX IF NOT EXISTS idx_passive_minute_ts ON passive_minute(ts_minute);
 CREATE INDEX IF NOT EXISTS idx_passive_minute_node_ts ON passive_minute(node, ts_minute);
+
+CREATE TABLE IF NOT EXISTS site_probe (
+  ts INTEGER NOT NULL,
+  group_name TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  site TEXT NOT NULL,
+  round_no INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 0,
+  delay INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (ts, group_name, ip, site, round_no)
+);
+CREATE INDEX IF NOT EXISTS idx_site_probe_group_ts ON site_probe(group_name, ts);
+CREATE INDEX IF NOT EXISTS idx_site_probe_ip_ts ON site_probe(ip, ts);
 """
 
 
@@ -304,6 +317,29 @@ class DB:
             )
             self.conn.commit()
             return cur.rowcount
+
+    def insert_site_probes(self, rows):
+        """rows: [(ts, group, ip, site, ok, delay), ...]"""
+        if not rows:
+            return 0
+        with self.lock:
+            cur = self.conn.executemany(
+                "INSERT OR REPLACE INTO site_probe"
+                " (ts, group_name, ip, site, round_no, ok, delay)"
+                " VALUES (?,?,?,?,?,?,?)",
+                rows,
+            )
+            self.conn.commit()
+            return cur.rowcount
+
+    def site_probes_since(self, since):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT ts, group_name, ip, site, ok, delay FROM site_probe"
+                " WHERE ts >= ? ORDER BY ts ASC",
+                (int(since),),
+            )
+            return [dict(r) for r in cur.fetchall()]
 
     def samples_since(self, node, url, since):
         with self.lock:
@@ -987,7 +1023,7 @@ class DB:
             return [dict(r) for r in cur.fetchall()]
 
     # ---- retention -----------------------------------------------------
-    def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3, cf_days=30, connection_days=3, passive_days=14):
+    def prune(self, samples_days=7, decisions_days=30, max_mb=100, snapshots_days=3, cf_days=30, connection_days=3, passive_days=14, site_days=7):
         now = int(time.time())
         deleted = {}
         with self.lock:
@@ -1038,6 +1074,11 @@ class DB:
                 (now - int(passive_days) * 86400,),
             )
             deleted["passive_minute"] = cur.rowcount or 0
+            cur = self.conn.execute(
+                "DELETE FROM site_probe WHERE ts < ?",
+                (now - int(site_days) * 86400,),
+            )
+            deleted["site_probe"] = cur.rowcount or 0
             self.conn.commit()
         self.checkpoint("TRUNCATE")
         vacuumed = False

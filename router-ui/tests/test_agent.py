@@ -2301,7 +2301,7 @@ class EgressTopKTest(unittest.TestCase):
         def fake_score(node, group=None):
             return {
                 "score": scores.get(node),
-                "stale": False,
+                "stale": node in getattr(engine, "_test_stale", set()),
                 "last_ts": int(time.time()),
                 "eligible": True,
                 "qualified": True,
@@ -2355,6 +2355,94 @@ class EgressTopKTest(unittest.TestCase):
         self.assertEqual(len(engine.client.group_delays), 2)
         self.assertEqual(engine.client.delays, [])
         engine.db.close()
+    def test_site_ok_groups_rank_before_unknown(self):
+        engine = self._engine(k=1)
+        engine.site_ok = {
+            "G": {
+                "ts": int(time.time()),
+                "ips": {
+                    "2.2.2.2": {
+                        "pass": True,
+                        "passed": 3,
+                        "total": 3,
+                        "sites": {},
+                    },
+                },
+            }
+        }
+        engine.site_ok_loaded = True
+        engine._test_scores["D-3.3.3.3"] = 95.0
+        items = engine._egress_topk_select("G")
+        self.assertEqual([it["ip"] for it in items], ["2.2.2.2"])
+        engine.db.close()
+
+    def test_fill_site_ok_stale_group_and_probe_pending(self):
+        engine = self._engine(k=1)
+        engine.site_ok = {
+            "G": {
+                "ts": int(time.time()),
+                "ips": {
+                    "1.1.1.1": {
+                        "pass": True,
+                        "passed": 3,
+                        "total": 3,
+                        "sites": {},
+                    },
+                    "2.2.2.2": {
+                        "pass": True,
+                        "passed": 3,
+                        "total": 3,
+                        "sites": {},
+                    },
+                    "3.3.3.3": {
+                        "pass": False,
+                        "passed": 0,
+                        "total": 3,
+                        "sites": {},
+                    },
+                },
+            }
+        }
+        engine.site_ok_loaded = True
+        engine._test_stale = {"C-2.2.2.2"}
+        engine.egress_rep_probe()
+        state = engine.rep_topk.get("G") or {}
+        items = state.get("items") or []
+        self.assertEqual([it["ip"] for it in items], ["2.2.2.2"])
+        self.assertTrue(items[0].get("pending"))
+        self.assertEqual(len(engine.client.group_delays), 1)
+        engine.last_egress_rep_probe["G"] = 0
+        engine.egress_rep_probe()
+        self.assertEqual(len(engine.client.group_delays), 1, "pending 不应触发全量")
+        self.assertEqual(len(engine.client.delays), 1)
+        self.assertEqual(engine.client.selects[-1], ("P", "C-2.2.2.2"))
+        items = (engine.rep_topk.get("G") or {}).get("items") or []
+        self.assertFalse((items[0] or {}).get("pending"))
+
+    def test_fill_switch_off_no_pending(self):
+        engine = self._engine(k=1)
+        engine.cfg.data["egress"]["rep_topk_fill_site_ok"] = False
+        engine.site_ok = {
+            "G": {
+                "ts": int(time.time()),
+                "ips": {
+                    "2.2.2.2": {
+                        "pass": True,
+                        "passed": 3,
+                        "total": 3,
+                        "sites": {},
+                    },
+                },
+            }
+        }
+        engine.site_ok_loaded = True
+        engine._test_stale = {"C-2.2.2.2"}
+        items = engine._egress_topk_select("G")
+        self.assertEqual([it["ip"] for it in items], ["3.3.3.3"])
+        self.assertEqual([it for it in items if it.get("pending")], [])
+        engine.db.close()
+
+
     def test_current_ip_moves_into_topk_is_dropped_when_cooldown_blocks(self):
         engine = self._engine(k=1)
         engine.egress_rep_probe()
@@ -2370,6 +2458,180 @@ class EgressTopKTest(unittest.TestCase):
         ips = [it["ip"] for it in engine.rep_topk["G"]["items"]]
         self.assertNotIn("2.2.2.2", ips)
         self.assertIn("1.1.1.1", ips)
+        engine.db.close()
+
+class EgressSiteCheckTest(unittest.TestCase):
+    """站点可达性体检：写入统计，并按 site_gate 过滤同 IP / Top-K 候选。"""
+
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save(
+            {
+                "data_dir": tmp,
+                "manage_all_groups": True,
+                "mode": "switch",
+                "egress": {
+                    "enabled": True,
+                    "groups": {
+                        "G": {
+                            "provider": "prov",
+                            "rep_group": "R",
+                            "probe_group": "P",
+                        }
+                    },
+                    "site_check_enabled": True,
+                    "site_check_sites": [
+                        "https://a.example/",
+                        "https://b.example/",
+                    ],
+                    "site_check_rounds": 2,
+                    "site_check_pass_ratio": 0.5,
+                    "site_check_min_pass": 0,
+                    "site_check_timeout_ms": 8000,
+                    "site_check_max_age_sec": 43200,
+                    "site_gate_enabled": True,
+                },
+            }
+        )
+        engine = Engine(cfg_path)
+        engine.proxies = {
+            "G": {
+                "name": "G",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2", "D-3.3.3.3"],
+                "now": "A-1.1.1.1",
+            },
+            "R": {
+                "name": "R",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2", "D-3.3.3.3"],
+                "now": "A-1.1.1.1",
+            },
+            "P": {
+                "name": "P",
+                "type": "Selector",
+                "all": ["A-1.1.1.1", "C-2.2.2.2", "D-3.3.3.3"],
+                "now": "A-1.1.1.1",
+            },
+            "A-1.1.1.1": {"name": "A-1.1.1.1", "type": "Vless"},
+            "C-2.2.2.2": {"name": "C-2.2.2.2", "type": "Vless"},
+            "D-3.3.3.3": {"name": "D-3.3.3.3", "type": "Vless"},
+        }
+        engine.fp_map = {}
+        engine.node_provider_map = {}
+
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+
+            def group_delay(self, group, url, timeout_ms=5000):
+                self.calls.append((group, url))
+                if "a.example" in url:
+                    return {"A-1.1.1.1": 100, "C-2.2.2.2": 90, "D-3.3.3.3": 80}
+                return {"A-1.1.1.1": 110, "D-3.3.3.3": 80}
+
+        engine.client = FakeClient()
+        scores = {"A-1.1.1.1": 90.0, "C-2.2.2.2": 85.0, "D-3.3.3.3": 70.0}
+
+        def fake_score(node, group=None):
+            return {
+                "score": scores.get(node),
+                "stale": False,
+                "last_ts": int(time.time()),
+                "eligible": True,
+                "qualified": True,
+            }
+
+        engine.node_score = fake_score
+        return engine
+
+    def test_site_check_stats_and_gate(self):
+        engine = self._engine()
+        n = engine.site_check_once()
+        self.assertEqual(n, 12, "2 轮 x 2 站点 x 3 个代表（失败也记 ok=0）")
+        # A 两个站都过 -> pass；C 只过 a 站 -> fail
+        self.assertFalse(engine._site_gate_fail("G", "1.1.1.1"))
+        self.assertTrue(engine._site_gate_fail("G", "2.2.2.2"))
+        info = engine._site_view("G", "2.2.2.2")
+        self.assertFalse(info["pass"])
+        self.assertEqual(info["passed"], 1)
+        self.assertEqual(info["total"], 2)
+
+        items = engine._egress_topk_select("G")
+        self.assertEqual([it["ip"] for it in items], ["3.3.3.3"])
+        engine.cfg.data["egress"]["site_gate_enabled"] = False
+        items2 = engine._egress_topk_select("G")
+        self.assertIn("2.2.2.2", [it["ip"] for it in items2])
+        engine.db.close()
+
+    def test_site_metrics_for_rules(self):
+        engine = self._engine()
+        engine.site_check_once()
+        self.assertEqual(
+            engine.current_health_metric("group", "G", "current_site_ok"), 1
+        )
+        engine.proxies["G"]["now"] = "C-2.2.2.2"
+        self.assertEqual(
+            engine.current_health_metric("group", "G", "current_site_ok"), 0
+        )
+        count = engine.metric_value_v2(
+            "group_site_ok_count", {"type": "group", "name": "G"}
+        )
+        self.assertEqual(count, 2)
+        engine.db.close()
+
+
+    def test_best_leaf_switches_off_site_fail_current_even_with_small_delta(self):
+        engine = self._engine()
+        engine.site_check_once()
+        engine.proxies["G"]["now"] = "C-2.2.2.2"
+        scores = {"A-1.1.1.1": 90.0, "C-2.2.2.2": 96.0, "D-3.3.3.3": 97.0}
+        engine.node_score = lambda node, group=None: {
+            "eligible": True,
+            "qualified": True,
+            "score": scores[node],
+            "median_ms": 100,
+            "last_ts": int(time.time()),
+            "stale": False,
+        }
+        engine.effective_node_score = (
+            lambda node, group=None: (scores[node], 0.0, 0)
+        )
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "D-3.3.3.3")
+        engine.db.close()
+
+
+    def test_best_leaf_skips_site_fail_ip(self):
+        engine = self._engine()
+        engine.site_check_once()
+        scores = {"A-1.1.1.1": 40.0, "C-2.2.2.2": 99.0, "D-3.3.3.3": 50.0}
+        engine.node_score = lambda node, group=None: {
+            "eligible": True,
+            "qualified": True,
+            "score": scores[node],
+            "median_ms": 100,
+            "last_ts": int(time.time()),
+            "stale": False,
+        }
+        engine.effective_node_score = (
+            lambda node, group=None: (scores[node], 0.0, 0)
+        )
+        detail = engine.resolve_action_target_detail("G", "best_leaf")
+        self.assertEqual(detail["target"], "D-3.3.3.3")
+        engine.db.close()
+
+
+    def test_site_rows_persisted_and_reload(self):
+        engine = self._engine()
+        engine.site_check_once()
+        rows = engine.db.site_probes_since(0)
+        self.assertEqual(len(rows), 12)
+        engine.site_ok = {}
+        engine.site_ok_loaded = False
+        self.assertFalse(engine._site_gate_fail("G", "1.1.1.1"))
+        self.assertTrue(engine._site_gate_fail("G", "2.2.2.2"))
         engine.db.close()
 
 if __name__ == "__main__":

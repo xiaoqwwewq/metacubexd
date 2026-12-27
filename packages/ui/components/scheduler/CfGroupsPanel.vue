@@ -55,6 +55,10 @@ interface IpGroup {
   untested_count?: number
   best_score?: number | null
   best_node?: string | null
+  site_ok?: boolean | null
+  site_pass_count?: number | null
+  site_total?: number | null
+  site_results?: Record<string, any> | null
   nodes: EgressNode[]
 }
 interface CfAccount {
@@ -103,12 +107,14 @@ interface Overview {
   enabled: boolean
   same_ip_min_score: number
   freeze_hours: number
+  site_check?: any
   providers: ProviderBlock[]
 }
 
 const { api } = useSchedulerApi()
 const data = ref<Overview | null>(null)
 const loading = ref(false)
+const siteBusy = ref(false)
 const switching = ref('')
 const error = ref('')
 const collapsed = ref<Record<string, boolean>>({})
@@ -863,6 +869,33 @@ function fmtTickTime(ts: number) {
   return `${hh}:${mm}`
 }
 
+async function runSiteCheck() {
+  if (siteBusy.value) return
+  siteBusy.value = true
+  try {
+    const res = await api('/api/egress/site-check', { method: 'POST' })
+    if (res?.started) toast.success('站点体检已开始，稍后刷新查看结果')
+    else toast.info('已有体检在运行')
+    setTimeout(load, 5000, true)
+  } catch (e: any) {
+    toast.error(String(e?.message || e))
+  } finally {
+    siteBusy.value = false
+  }
+}
+
+function siteTitle(group: IpGroup) {
+  const results = group.site_results || {}
+  const parts: string[] = []
+  for (const [site, value] of Object.entries(results)) {
+    const item = value as any
+    const ok = item?.ok ? '✓' : '✗'
+    const rate = Math.round(Number(item?.ok_rate ?? 0) * 100)
+    parts.push(`${site} ${ok}${rate}%`)
+  }
+  return parts.join(' | ')
+}
+
 async function load(silent = false) {
   if (refreshing) return
   refreshing = true
@@ -1111,6 +1144,13 @@ onBeforeUnmount(() => {
         </span>
         <button
           class="btn gap-1 btn-ghost btn-sm"
+          :disabled="siteBusy"
+          @click="runSiteCheck"
+        >
+          站点体检
+        </button>
+        <button
+          class="btn gap-1 btn-ghost btn-sm"
           :disabled="loading"
           @click="load()"
         >
@@ -1190,6 +1230,10 @@ onBeforeUnmount(() => {
             </span>
             <span v-if="data">
               同 IP 优先最低分 {{ data.same_ip_min_score }}
+            </span>
+            <span v-if="provider.site_check_ts">
+              站点体检 {{ fmtTime(provider.site_check_ts) }} · 合格 IP 组
+              {{ provider.site_ok_count ?? 0 }}
             </span>
             <span v-if="provider.rep_topk_enabled">
               Top-K 备选 {{ provider.rep_topk_count ?? 5 }} 个（当前选了
@@ -1338,6 +1382,24 @@ onBeforeUnmount(() => {
                 class="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-primary"
               >
                 当前出口
+              </span>
+              <span
+                v-if="group.site_ok === true"
+                class="rounded-full bg-success/15 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-success"
+                :title="siteTitle(group)"
+              >
+                站点 ✓{{ group.site_pass_count ?? '?' }}/{{
+                  group.site_total ?? '?'
+                }}
+              </span>
+              <span
+                v-else-if="group.site_ok === false"
+                class="rounded-full bg-error/15 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-error"
+                :title="siteTitle(group)"
+              >
+                站点 ✗{{ group.site_pass_count ?? '?' }}/{{
+                  group.site_total ?? '?'
+                }}
               </span>
               <span
                 v-if="onDemandGroup(provider, group.ip)"

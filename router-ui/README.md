@@ -396,3 +396,21 @@ chmod +x /etc/init.d/router-ui
 - 测试：新增 `EgressTopKTest` 3 条（首轮全量后只测 K、失效触发全量、关闭回退全量）；总数 137 → 140。
 
 注意：只测 Top-K 后，其它 IP 组代表的样本超过 `stale_minutes` 会变 stale，`group_usable_count` / `group_qualified_count` 对 cf456/cf789 的计数会从约 55 降到约 K+当前（现有规则阈值 ≥1/<1 仍成立）；`best_score`/`score_delta` 取最大值基本不变。
+
+## 站点可达性体检与同 IP 筛选（v37）
+
+背景：CF 节点的 `proxyip` 对部分 Cloudflare 托管站点会失败（`locmod.com`、`www.xgdn.com` 等出现 `ERR_CONNECTION_CLOSED`），而 gstatic 延迟分很高也照无不误。实测 50 个代表里约一半能过、一半不能，属 IP 组（proxyip）级别差异。
+
+- 新配置（`egress.*`，默认开，可自定义）：`site_check_enabled`、`site_check_sites`（默认 3 个：locmod / xgdn / cloudflare；空=停用）、`site_check_rounds`（3）、`site_check_pass_ratio`（0.5）、`site_check_min_pass`（0=全部站点都要通过）、`site_check_interval_sec`（14400=4h，0=只手动）、`site_check_timeout_ms`（8000）、`site_check_max_age_sec`（43200）、`site_gate_enabled`。
+- 体检：后台单飞线程，对每个出口组的 `__rep_*` 50 个代表分别用 `group_delay(url=站点)` 测 `rounds` 轮；`group_delay` 只返回成功节点，未返回的代表也记 `ok=0`（关键，否则失败会被当未知放行）。结果写 `site_probe(ts, group, ip, site, round_no, ok, delay)`（保留 `database.site_days=7` 天），并重建 `site_ok` 缓存。
+- 筛选：`_egress_topk_select` 与 `resolve_action_target_detail`（`best_leaf` / `set:`）对出口组过滤“已知站点不合格且未过期”的 IP 组（未知放行、全失败时回退不拦逻辑）；局部参数 `same_ip_min_score` 不变。
+- 接口/UI：`POST /api/egress/site-check` 手动触发（已有运行时返回 started=false）；`/api/egress/groups` 增加 `site_check` 状态、每个 provider 的 `site_check_ts/site_ok_count`、每个 IP 组 `site_ok / site_pass_count / site_total / site_results`；设置页新增体检配置区，CF 同 IP 分组页新增「站点体检」按钮与每个 IP 组的 `站点 ✓x/3` 徽标（悬停看各站成功率）。
+- 线上首轮实测：cf456 50 个 IP 组 27 过 / 23 败，cf789 26 过 / 24 败；两组当前 IP 都是 `0/3`（正是打不开两个站的原因）；Top-K 备选自动切到了合格 IP。耗时约 119 s / 900 行。
+- 测试：`EgressSiteCheckTest` 3 条（体检写入/门禁过滤/重载与 best_leaf 跳过失败 IP）；总数 144；ruff 0。
+
+### 备选（Top-K）排序与不足补齐（v37 补充）
+
+- `_egress_topk_select` 排序改为：站点体检 ✓（`site_ok=true`）的 IP 组优先，未知其次，已知 ✗ 不选；同档按有效分降序。
+- 新增 `egress.rep_topk_fill_site_ok`（默认 true）：当候选不足 K 个时，从站点 ✓ 的 IP 组里按“旧分数高优先（无旧分最后）”补足；补入项标 `pending`，下一轮代表轮询会测它们（pending 不会误触发全量补齐），测出分数后转为正式候选。
+- CF 同 IP 分组页排序：当前 → 站点 ✓ → 未知 → 站点 ✗，同档按分数/合格数/IP。
+- 测试 149 条。

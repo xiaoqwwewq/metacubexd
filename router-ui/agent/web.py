@@ -80,6 +80,7 @@ POST_ROUTES = {
     "/api/db/backup": "_post_api_db_backup",
     "/api/db/prune": "_post_api_db_prune",
     "/api/egress/switch": "_post_api_egress_switch",
+    "/api/egress/site-check": "_post_api_egress_site_check",
     "/api/manual-switch": "_post_api_manual_switch",
     "/api/node-stats/export": "_post_api_node_stats_export",
     "/api/node-stats/query": "_post_api_node_stats_query",
@@ -280,6 +281,7 @@ def make_handler(engine, static_dir):
                 ("database", "cf_days", "CF 统计历史保留（天）", 1, 365),
                 ("database", "connection_days", "连接统计保留（天）", 1, 60),
                 ("database", "passive_days", "被动流量统计保留（天）", 1, 90),
+                ("database", "site_days", "站点体检保留（天）", 1, 30),
             ]
             router = patch.get("router")
             if isinstance(router, dict) and isinstance(router.get("access"), dict):
@@ -378,6 +380,12 @@ def make_handler(engine, static_dir):
                     ("rep_topk_full_cooldown_sec", "全量补齐冷却（秒）", 0, 3600),
                     ("rep_topk_full_max_per_hour", "每小时全量上限", 1, 60),
                     ("rep_timeout_ms", "出口代表节点超时（毫秒）", 1000, 15000),
+                    ("site_check_rounds", "站点体检轮数", 1, 5),
+                    ("site_check_pass_ratio", "单站通过率", 0, 1),
+                    ("site_check_min_pass", "合格所需站点数（0=全部）", 0, 20),
+                    ("site_check_interval_sec", "站点体检间隔（秒）", 0, 86400),
+                    ("site_check_timeout_ms", "站点体检超时（毫秒）", 1000, 30000),
+                    ("site_check_max_age_sec", "站点体检结果有效期（秒）", 3600, 172800),
                     ("same_ip_min_score", "同出口 IP 最低分", 0, 100),
                     ("same_ip_timeout_ms", "同 IP 候选探测超时（毫秒）", 1000, 15000),
                     ("other_ip_candidates", "跨 IP 候选数", 0, 20),
@@ -397,6 +405,25 @@ def make_handler(engine, static_dir):
                     egress.get("rep_topk_enabled"), bool
                 ):
                     return "Top-K 备选轮询开关必须是布尔值"
+                for bkey, blabel in (
+                    ("site_check_enabled", "站点体检开关"),
+                    ("rep_topk_fill_site_ok", "Top-K 不足时用站点合格组补齐开关"),
+                    ("site_gate_enabled", "站点体检接入选择开关"),
+                ):
+                    if bkey in egress and not isinstance(egress.get(bkey), bool):
+                        return "%s必须是布尔值" % blabel
+                if "site_check_sites" in egress:
+                    sites = egress.get("site_check_sites")
+                    if not isinstance(sites, list):
+                        return "站点清单必须是列表"
+                    if len(sites) > 20:
+                        return "站点清单最多 20 个"
+                    for item in sites:
+                        if not isinstance(item, str) or not (
+                            item.startswith("http://")
+                            or item.startswith("https://")
+                        ):
+                            return "站点清单里的每一项必须是 http(s) URL"
                 if "groups" in egress and not isinstance(egress.get("groups"), dict):
                     return "出口 IP 分组配置必须是对象"
             anti = patch.get("anti_flap")
@@ -1303,6 +1330,12 @@ def make_handler(engine, static_dir):
                 "manual", "-", "", "", "db_prune", stats
             )
             return self._json({"ok": True, "stats": stats})
+
+        def _post_api_egress_site_check(self, path, body):
+            if not engine._site_check_sites():
+                return self._json({"error": "未配置站点清单"}, 400)
+            started = engine._spawn_site_check("manual")
+            return self._json({"ok": True, "started": bool(started)})
 
         def _post_api_egress_switch(self, path, body):
             group_name = str(body.get("group") or "").strip()

@@ -200,6 +200,21 @@ class Engine(
         self.rep_topk = {}
         self.rep_topk_full = {}
         self.rep_topk_full_history = {}
+        # 站点可达性体检（proxyip fallback）状态与结果
+        self.site_ok = {}
+        self.site_ok_loaded = False
+        self.site_check_state = {
+            "running": False,
+            "last_ts": 0,
+            "last_ms": 0,
+            "ok": None,
+            "error": "",
+            "tested": 0,
+            "trigger": "",
+        }
+        self._site_check_lock = threading.Lock()
+        self._site_check_thread = None
+        self._site_check_last = 0
         self.egress_note = ""
         self.need_probe = False
         self.rule_log_seen = {}
@@ -975,6 +990,7 @@ class Engine(
                 self._spawn_hot_probe()
                 mark("hot_probe")
                 self._spawn_egress_probe()
+                self._maybe_spawn_site_check(now)
                 mark("egress_probe")
                 self.evaluate_all()
                 mark("evaluate")
@@ -1068,6 +1084,7 @@ class Engine(
                 cf_days=dbc.get("cf_days", 30),
                 connection_days=dbc.get("connection_days", 3),
                 passive_days=dbc.get("passive_days", 14),
+                site_days=dbc.get("site_days", 7),
             )
             self.subsystem_errors.pop("db_prune", None)
         except Exception as exc:
