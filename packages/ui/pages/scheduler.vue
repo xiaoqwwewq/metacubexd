@@ -1368,15 +1368,17 @@ async function savePatch(patch: Record<string, any>) {
 }
 
 async function setMode(mode: string) {
-  if (
-    mode === 'switch' &&
-    !confirm('开启“推荐并自动切换”？干跑期内只记录，不会真的切换。')
-  ) {
-    return
+  if (status.value?.mode === mode) return
+  const tips: Record<string, string> = {
+    off: '关闭智能调度（切到「关闭」）？将停止自动推荐、自动切换与规则执行。',
+    recommend: '切到「仅推荐」？只推荐节点，不会自动切换。',
+    switch:
+      '开启「推荐并自动切换」？干跑期内只记录，不会真的切换；干跑结束后会按规则自动切换。',
   }
+  const text = tips[mode] || `确认切换到「${modeLabel(mode)}」？`
+  if (!confirm(text)) return
   await savePatch({ mode })
 }
-
 function setAllSettingsCards(open: boolean) {
   if (typeof document === 'undefined') return
   document
