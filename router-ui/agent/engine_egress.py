@@ -1262,17 +1262,30 @@ class EgressMixin:
                         "nodes": views,
                     }
                 )
-            ip_groups.sort(
-                key=lambda g: (
-                    0 if g["is_current"] else 1,
-                    0
-                    if g.get("site_ok") is True
-                    else (1 if g.get("site_ok") is None else 2),
+            topk_ips = {
+                it.get("ip")
+                for it in ((self.rep_topk.get(group) or {}).get("items") or [])
+            }
+
+            def _ip_group_sort_key(g):
+                if g.get("is_current"):
+                    rank = 0
+                elif g.get("site_ok") is True and g.get("ip") in topk_ips:
+                    rank = 1
+                elif g.get("site_ok") is True:
+                    rank = 2
+                elif g.get("site_ok") is None:
+                    rank = 3
+                else:
+                    rank = 4
+                return (
+                    rank,
                     -(float(g["best_score"]) if g["best_score"] is not None else -1),
                     -int(g["qualified_count"]),
                     tuple(int(p) for p in g["ip"].split(".")),
                 )
-            )
+
+            ip_groups.sort(key=_ip_group_sort_key)
             cf_account = None
             for account in accounts:
                 acc_providers = [str(p) for p in (account.get("providers") or [])]
