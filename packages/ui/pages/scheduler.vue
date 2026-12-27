@@ -4822,7 +4822,7 @@ onBeforeUnmount(() => {
             </p>
             <details class="mb-2">
               <summary
-                class="settings-toggle cursor-pointer text-[11px] text-base-content/50"
+                class="sub-toggle cursor-pointer text-[11px] text-base-content/50"
               >
                 <span class="when-closed"
                   >▸ 策略组列表（管理 / 冻结 / 仅规则，点击展开勾选）</span
@@ -4877,7 +4877,7 @@ onBeforeUnmount(() => {
 
             <details v-if="poolGroups.length" class="mt-3">
               <summary
-                class="settings-toggle cursor-pointer text-[11px] text-base-content/50"
+                class="sub-toggle cursor-pointer text-[11px] text-base-content/50"
               >
                 <span class="when-closed"
                   >▸ 候选池配置（仅“组套组”的组，点击展开）</span
@@ -4945,7 +4945,7 @@ onBeforeUnmount(() => {
             </details>
             <details class="mt-3">
               <summary
-                class="settings-toggle cursor-pointer text-[11px] text-base-content/50"
+                class="sub-toggle cursor-pointer text-[11px] text-base-content/50"
               >
                 <span class="when-closed"
                   >▸
@@ -6050,6 +6050,36 @@ details[open] > .settings-toggle .when-open {
   display: inline;
 }
 details[open] > .settings-toggle .when-closed {
+  display: none;
+}
+.sub-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin: 0.5rem 0 0.25rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 0.45rem;
+  border: 1px solid
+    color-mix(in oklab, var(--color-base-content) 14%, transparent);
+  background: color-mix(in oklab, var(--color-base-content) 6%, transparent);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  line-height: 1.4;
+}
+.sub-toggle:hover {
+  background: color-mix(in oklab, var(--color-base-content) 10%, transparent);
+}
+.sub-toggle::-webkit-details-marker {
+  display: none;
+}
+.sub-toggle .when-open {
+  display: none;
+}
+details[open] > .sub-toggle .when-open {
+  display: inline;
+}
+details[open] > .sub-toggle .when-closed {
   display: none;
 }
 </style>
