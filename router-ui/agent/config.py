@@ -139,6 +139,7 @@ DEFAULT_CONFIG = {
         "site_check_timeout_ms": 8000,
         "site_check_max_age_sec": 43200,
         "site_gate_enabled": True,
+        "proxyip_geo_dir": "/www",
     },
     "dry_run": {"hours": 24, "until": None},
     "freeze": {"enabled": True, "hours": 6},

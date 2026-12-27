@@ -2546,6 +2546,49 @@ class EgressSiteCheckTest(unittest.TestCase):
         engine.node_score = fake_score
         return engine
 
+    def test_proxy_ip_of_ipv4_ipv6_and_port_names(self):
+        engine = self._engine()
+        self.assertEqual(
+            engine._proxy_ip_of("cf456-r2.dev-104.168.56.73"), "104.168.56.73"
+        )
+        self.assertEqual(
+            engine._proxy_ip_of("cf456-proxyip.us.cmliussss.net-2606:4700::1"),
+            "2606:4700::1",
+        )
+        self.assertEqual(
+            engine._proxy_ip_of("cf456-visa.com-p8443-104.168.56.73"),
+            "104.168.56.73",
+        )
+        self.assertIsNone(engine._proxy_ip_of("cf456-not-an-ip"))
+        self.assertLess(
+            engine._ip_sort_key("1.2.3.4"), engine._ip_sort_key("10.0.0.1")
+        )
+        self.assertEqual(engine._ip_sort_key("2606:4700::1")[0], 6)
+        engine.db.close()
+
+
+    def test_proxyip_geo_file_loaded(self):
+        engine = self._engine()
+        tmp = tempfile.mkdtemp()
+        engine.cfg.data["egress"]["proxyip_geo_dir"] = tmp
+        path = os.path.join(tmp, "proxyip_geo_prov.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "ts": 123,
+                    "ips": {
+                        "1.1.1.1": {"country": "US", "city": "Miami"},
+                    },
+                },
+                f,
+            )
+        data = engine._proxyip_geo("prov")
+        self.assertEqual(data["ts"], 123)
+        self.assertEqual(data["ips"]["1.1.1.1"]["city"], "Miami")
+        self.assertEqual(engine._proxyip_geo("nope"), {})
+        engine.db.close()
+
+
     def test_site_check_stats_and_gate(self):
         engine = self._engine()
         n = engine.site_check_once()

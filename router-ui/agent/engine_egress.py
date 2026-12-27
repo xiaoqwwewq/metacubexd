@@ -3,6 +3,9 @@
 Methods moved verbatim out of engine.py; behaviour unchanged.
 """
 
+import ipaddress
+import json
+import os
 import re
 import threading
 import time
@@ -28,16 +31,21 @@ class EgressMixin:
         return name in self._egress_groups()
 
     def _proxy_ip_of(self, node):
-        m = re.search(r"-(?:\d{1,3}\.){3}\d{1,3}$", str(node or ""))
+        """节点名末尾的 IP（支持 IPv4 与 IPv6，返回规范化字符串）。"""
+        m = re.search(r"-([0-9A-Fa-f:.]+)$", str(node or ""))
         if not m:
             return None
-        ip = m.group(0)[1:]
         try:
-            if all(0 <= int(p) <= 255 for p in ip.split(".")):
-                return ip
-        except Exception as exc:
-            self._record_subsystem_error("_proxy_ip_of", exc)
-        return None
+            return str(ipaddress.ip_address(m.group(1)))
+        except ValueError:
+            return None
+
+    def _ip_sort_key(self, ip):
+        try:
+            addr = ipaddress.ip_address(str(ip))
+            return (addr.version, addr.packed)
+        except ValueError:
+            return (0, str(ip).encode("utf-8", "replace"))
 
     def _egress_rep_nodes(self, group):
         info = self._egress_groups().get(group) or {}
@@ -310,6 +318,36 @@ class EgressMixin:
             return True
         thread.join(timeout)
         return not thread.is_alive()
+
+    def _proxyip_geo(self, provider):
+        """读取 sub2 脚本写的 proxyip_geo_<provider>.json（按 mtime 缓存）。"""
+        if not provider:
+            return {}
+        cache = getattr(self, "_proxyip_geo_cache", None)
+        if cache is None:
+            cache = {}
+            self._proxyip_geo_cache = cache
+        cfg = self._egress_cfg()
+        base = str(cfg.get("proxyip_geo_dir") or "/www")
+        path = os.path.join(base, "proxyip_geo_%s.json" % provider)
+        try:
+            st = os.stat(path)
+        except OSError:
+            cache.pop(provider, None)
+            return {}
+        key = (st.st_mtime, st.st_size)
+        old = cache.get(provider)
+        if old and old.get("key") == key:
+            return old.get("data") or {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        cache[provider] = {"key": key, "data": data}
+        return data
 
     def _site_check_sites(self, cfg=None):
         cfg = cfg if cfg is not None else self._egress_cfg()
@@ -1205,6 +1243,10 @@ class EgressMixin:
             if not group_def:
                 continue
             provider = str(info.get("provider") or "")
+            geo_map = self._proxyip_geo(provider)
+            geo_ips = (
+                geo_map.get("ips") if isinstance(geo_map.get("ips"), dict) else {}
+            )
             current = self._current_leaf_of_group(group)
             current_ip = self._proxy_ip_of(current) if current else None
             leaves = []
@@ -1237,9 +1279,11 @@ class EgressMixin:
                 total_eligible += eligible
                 total_untested += untested
                 site_info = self._site_view(group, ip)
+                geo_info = geo_ips.get(ip)
                 ip_groups.append(
                     {
                         "ip": ip,
+                        "geo": geo_info,
                         "is_current": ip == current_ip,
                         "node_count": len(views),
                         "qualified_count": qualified,
@@ -1282,7 +1326,7 @@ class EgressMixin:
                     rank,
                     -(float(g["best_score"]) if g["best_score"] is not None else -1),
                     -int(g["qualified_count"]),
-                    tuple(int(p) for p in g["ip"].split(".")),
+                    self._ip_sort_key(g["ip"]),
                 )
 
             ip_groups.sort(key=_ip_group_sort_key)
@@ -1374,6 +1418,7 @@ class EgressMixin:
                         ).values()
                         if it.get("pass")
                     ),
+                    "geo_ts": int(geo_map.get("ts") or 0),
                     "cf": cf_account,
                     "cf_summary": cf_summary,
                     "groups": ip_groups,

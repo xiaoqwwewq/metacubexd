@@ -414,3 +414,11 @@ chmod +x /etc/init.d/router-ui
 - 新增 `egress.rep_topk_fill_site_ok`（默认 true）：当候选不足 K 个时，从站点 ✓ 的 IP 组里按“旧分数高优先（无旧分最后）”补足；补入项标 `pending`，下一轮代表轮询会测它们（pending 不会误触发全量补齐），测出分数后转为正式候选。
 - CF 同 IP 分组页排序：当前 → 站点 ✓ → 未知 → 站点 ✗，同档按分数/合格数/IP。
 - 测试 149 条。
+
+## proxyip 地区显示 + CheckProxyIP 预筛 + IPv6/非443（v38）
+
+- 新配置 `egress.proxyip_geo_dir="/www"`；agent 按 mtime 缓存读取 `/www/proxyip_geo_<provider>.json`，`egress_overview` 每个 IP 组返回 `geo`（country/region/city/asn/org/loc/timezone…）、每个 provider 返回 `geo_ts`；CF 同 IP 分组页在每个 IP 旁显示 `国家 · 城市 · ASN · 机构`。
+- sub2 脚本流程改为 **Worker `/resolve` 优先**（`https://check.proxyip.dns123.de5.net/resolve?proxyip=域名` → 50 个 `ip:443`）；失败/空/少于 `PROXYIP_RESOLVE_MIN_IPS=5` 时回退本地 mosdns 解析并取并集；随后 Worker `/check` 逐目标预筛（batch=1、并发 32、2 轮、`MIN_OK=1`、timeout 120s、probe 10s、`require_ipv4=1`、retry=0），只保留通过目标再展开节点；Worker 不可用/全失败 fail-open 回退候选列表。
+- 支持 IPv4 / IPv4:port / `[IPv6]` / `[IPv6]:port`：节点 path `/proxyip=<target>`，节点名 443 `{server}-{ip}`、非 443 `{server}-p{port}-{ip}`（结尾仍是 IP，agent 可解析）；geo 文件按规范化 IP 存。
+- agent `_proxy_ip_of` 改用 `ipaddress`（IPv4+IPv6），IP 组排序改用 `_ip_sort_key` 安全键；`egress.large_group_threshold=80`。
+- 线上实测（2026-12-27）：cf456 27/50 通过 → 162 节点；cf789 28/50 通过 → 168 节点；provider PUT 刷新成功；tests 151。

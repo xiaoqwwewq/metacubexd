@@ -48,6 +48,7 @@ interface EgressNode {
 }
 interface IpGroup {
   ip: string
+  geo?: any
   is_current: boolean
   node_count: number
   qualified_count: number
@@ -1027,6 +1028,16 @@ function colorBg(color?: string | null) {
   return 'bg-base-content/20'
 }
 
+function geoText(geo: any) {
+  if (!geo || typeof geo !== 'object') return ''
+  const parts: string[] = []
+  if (geo.country) parts.push(String(geo.country))
+  if (geo.region || geo.city) parts.push(String(geo.city || geo.region))
+  if (geo.asn) parts.push(`AS${  geo.asn}`)
+  if (geo.org) parts.push(String(geo.org))
+  return parts.join(' · ')
+}
+
 function onDemandGroup(provider: ProviderBlock, ip: string) {
   if (!provider?.rep_topk_enabled) return false
   if (provider.current_ip === ip) return false
@@ -1377,6 +1388,13 @@ onBeforeUnmount(() => {
               <span class="font-mono text-sm font-semibold">{{
                 group.ip
               }}</span>
+              <span
+                v-if="group.geo && geoText(group.geo)"
+                class="max-w-[18rem] truncate text-[11px] text-base-content/50"
+                :title="geoText(group.geo)"
+              >
+                {{ geoText(group.geo) }}
+              </span>
               <span
                 v-if="group.is_current"
                 class="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-primary"

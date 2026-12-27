@@ -78,7 +78,7 @@
     "other_ip_candidates": 3,
     "cf_pause_pct": 80,
     "same_ip_recent_sec": 900,
-    "large_group_threshold": 150,
+    "large_group_threshold": 80,
     "rep_topk_enabled": true,
     "rep_topk_count": 5,
     "rep_topk_candidate_min_score": 60,
@@ -99,7 +99,8 @@
     "site_check_interval_sec": 14400,
     "site_check_timeout_ms": 8000,
     "site_check_max_age_sec": 43200,
-    "site_gate_enabled": true
+    "site_gate_enabled": true,
+    "proxyip_geo_dir": "/www"
   },
   "fallback": {
     "allow_direct": false
