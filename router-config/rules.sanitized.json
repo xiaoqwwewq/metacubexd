@@ -1989,6 +1989,94 @@
       ],
       "for_minutes": 0,
       "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-cf456-site",
+      "name": "紧急:cf456站点不合格切最佳",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ cf456节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_site_ok",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_site_ok_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf456节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ cf456节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-cf789-site",
+      "name": "紧急:cf789站点不合格切最佳",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "✈ cf789节点",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_site_ok",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_site_ok_count",
+            "scope": {
+              "type": "group",
+              "name": "✈ cf789节点"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "✈ cf789节点",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
     }
   ]
 }

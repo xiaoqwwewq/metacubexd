@@ -6,8 +6,8 @@
 - 在其它路由器/其它机场上复用同一套项目时，让 AI 或人按模板快速生成对应设置和规则；
 - 跟踪规则与设置的历史变化。
 
-> 快照日期：2026-12-23
-> 适用代码：`feat/smart-scheduler-v2` 最新提交及之后（含 80% 暂停阈值、无样本显示修复、故障快速补测）
+> 快照日期：2026-12-27
+> 适用代码：`feat/smart-scheduler-v2` 最新提交及之后（含 80% 暂停阈值、无样本显示修复、故障快速补测、Top-K 备选轮询、站点可达性体检与筛选、站点不合格紧急切换）
 > 适用内核：mihomo v1.19.33（已在路由器验证；v1.19.33 的提供商单节点 healthcheck 返回 404，热探测使用 `GET /proxies/{策略组名}/delay` 测当前选中节点）
 
 ## 文件说明
@@ -15,7 +15,7 @@
 | 文件                      | 用途                                                                                                   |
 | ------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `settings.sanitized.json` | 当前实际设置的脱敏快照，可直接作为 `POST /api/settings` 的 patch 导入（需先配置好自己的 Token 等凭据） |
-| `rules.sanitized.json`    | 当前实际 26 条规则的脱敏快照，可直接作为 `POST /api/rules` 的 payload：`{"rules":[...]}`               |
+| `rules.sanitized.json`    | 当前实际 28 条规则的脱敏快照，可直接作为 `POST /api/rules` 的 payload：`{"rules":[...]}`               |
 | `settings.template.json`  | 同上设置的占位符模板，把 `{{...}}` 替换成实际策略组/提供商/集合名称即可复用                            |
 | `rules.template.json`     | 同上规则的占位符模板                                                                                   |
 | `README.md`               | 本说明：需求原因、规则作用、设置项解释、复用步骤、AI 提示词、维护流程                                  |
@@ -81,7 +81,7 @@
    - 规则层新增当前节点健康指标，紧急规则判断当前不可用或连续失败 ≥2 次即可在组内切到最佳可用节点；整个当前子组不可用时父组切到另一个可用 CF 组。
    - 紧急切换绕过普通 300 秒冷却/冻结/每轮目标组数限制，但有独立紧急冷却 60 秒与每小时 15 次上限，避免候选也坏时反复切。
 
-## 当前规则清单（26 条，完整条件见 `rules.sanitized.json`）
+## 当前规则清单（28 条，完整条件见 `rules.sanitized.json`）
 
 > 执行顺序：`emergency=true` 规则最先；同优先级按列表顺序。默认 `rule_priority_mode=per_target`（每个目标组取第一条命中），普通规则每轮最多改 6 个目标组，紧急规则不受该限制。
 
@@ -148,6 +148,24 @@
 
 > 紧急规则触发的典型时间线：节点坏掉 → 最多约 90 秒热探测发现第 1 次失败 → 再约 90 秒第 2 次失败（或健康门槛判定不合格）→ 紧急规则立即切走。普通规则仍受 300 秒冷却与每小时 10 次限制；紧急规则使用独立冷却 60 秒/每小时 15 次。
 
+### 站点可达性紧急规则（规则 27–28，`emergency=true`）
+
+| #   | 规则名                       | 触发条件（简）                                                                                                                     | 动作                 | 备注                                                                                               |
+| --- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------- |
+| 27  | `紧急:cf456站点不合格切最佳` | cf456 当前节点所在 IP 组站点体检不合格（`current_site_ok < 1`），且组内存在至少 1 个站点合格可用候选（`group_site_ok_count >= 1`） | cf456 组 → best_leaf | `priority=1`、`for_minutes=0`、`cooldown_sec=0`；当前 IP 站点不合格时不适用“领先不足 3 分保持当前” |
+| 28  | `紧急:cf789站点不合格切最佳` | 同上，作用于 cf789                                                                                                                 | cf789 组 → best_leaf | 同上                                                                                               |
+
+## 站点可达性体检与 Top-K 备选（v37）
+
+- **站点体检**：`site_check_once()` 对 `__rep_cf456/789` 的 50 个代表逐个站点做真实请求（`/group/{rep}/delay?url=...`），每个站点 `site_check_rounds=3` 轮；`group_delay` 只返回成功节点，**未返回的代表也记 `ok=0`**。结果写 `site_probe(ts, group_name, ip, site, round_no, ok, delay)` 表（保留 `database.site_days=7` 天）。
+- **判定**：单站成功率 ≥ `site_check_pass_ratio`（0.5）算该站通过；合格站点数 ≥ `site_check_min_pass`（0=**全部站点都通过**）算该 IP 组合格；超过 `site_check_max_age_sec`（12h）视为未知。
+- **手动/自动**：`POST /api/egress/site-check` 手动触发；`site_check_interval_sec=14400` 自动 4h 一次；CF 用量 ≥ `cf_pause_pct`(80%) 时跳过；后台单飞线程。
+- **Top-K 备选**：`egress.rep_topk_enabled=true`，每 `rep_probe_interval_sec=420` 只测最优 `rep_topk_count=5` 个备选 IP 组的代表（逐个 `_egress_probe_single`），其余按需补测；首轮/当前 IP 变化/候选不足/失效/过期/周期（`rep_topk_full_interval_sec=21600`）→ 一次全量 50 代表后重选；全量受 `rep_topk_full_cooldown_sec=300` 与 `rep_topk_full_max_per_hour=6` 限制。
+- **备选排序与补齐**：`_egress_topk_select` 站点合格（✓）IP 组优先，未知其次，✗ 不选，同档按有效分降序；候选不足 K 且 `rep_topk_fill_site_ok=true` 时，从站点 ✓ 组按旧分数高优先补齐（无旧分最后），标 `pending` 并进入下一轮代表轮询（pending 不触发全量），测出分数后转正式候选。
+- **筛选接入**：`resolve_action_target_detail` 的 `best_leaf` / `set:` 与 `_egress_topk_select` 过滤已知站点不合格的 IP 组（未知放行，过滤后为空回退原逻辑）；`rule_margin`“领先不足 3 分保持当前”在当前 IP 站点不合格时不生效。
+- **指标**：`current_site_ok`（当前节点所在 IP 组：1 合格/未知、0 已知不合格、非出口组或未启用为空）、`group_site_ok_count`（组内健康且非站点失败的活跃叶子数）。
+- **UI**：CF 同 IP 分组页顶部“站点体检”按钮；每个 IP 组显示 `站点 ✓3/3` / `✗x/3` 徽标（悬停看各站成功率）；列表排序：当前 → 站点 ✓ → 未知 → 站点 ✗，同档按分数/合格数/IP；设置页有站点清单（默认 3 站）、轮数、通过率、所需站点数、间隔、超时、有效期、接入开关与补齐开关。
+
 ## 出口 IP 单元 / CF 同 IP 分组（新增）
 
 CF 节点名称末尾带 `-IPv4`（例如 `cf456-r2.dev-166.1.160.221`），末尾 IP 即该节点的 proxy IP，也就是访问 CF 托管网站时对端看到的出口 IP。为减少出口乱跳，同时避免 300/500 节点整组测速压垮路由器：
@@ -167,19 +185,36 @@ CF 节点名称末尾带 `-IPv4`（例如 `cf456-r2.dev-166.1.160.221`），末�
 - 同 IP 优先选择：`best_leaf` / `set:` 在当前出口组当前 IP 下存在 ≥ `same_ip_min_score`（当前 60）的合格候选时，优先选同 IP 最高分，否则回退全局最高分；日志记录 `egress_ip` / `same_egress_preferred`。
 - 新 UI 页签“智能调度 → CF 同 IP 分组”：每个 CF 提供商显示当前节点/IP、CF 每日额度进度条、IP 分组列表；当前 IP 分组默认展开，其余折叠；节点行显示状态、延迟、评分、颜色点与最近延迟历史小条；支持“切换到此节点 / 切到此 IP 最佳”（手动切换仍按 `freeze.hours` 冻结对应策略组，`__probe_*` 不受冻结影响）。
 
-| 设置                              | 当前值                                                       | 作用与影响                                                                                              |
-| --------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `egress.enabled`                  | `true`                                                       | 开启出口 IP 单元模型与同 IP 优先；关闭后恢复普通评分筛选                                                |
-| `egress.groups`                   | `✈ cf456节点` / `✈ cf789节点` 映射到 provider + rep/probe 组 | 决定哪些策略组启用同 IP 优先与代表轮询                                                                  |
-| `egress.rep_probe_interval_sec`   | `420`                                                        | 代表节点轮询间隔；按 90 秒节拍实际约 7.5 分钟，45 分钟窗口保留约 6 轮样本                               |
-| `egress.current_ip_sibling_probe` | `true`                                                       | 当前 IP 组内其他节点（除当前节点和代表节点）随代表轮询补测；额外约 0.77% 日额度，故障时同 IP 备用已预热 |
-| `egress.rep_timeout_ms`           | `3000`                                                       | 代表组轮询超时                                                                                          |
-| `egress.same_ip_min_score`        | `60`                                                         | 当前 IP 下候选达到该评分才优先于其他 IP；越高越保守                                                     |
-| `egress.same_ip_timeout_ms`       | `2000`                                                       | 热探测失败后单测同 IP 节点的超时                                                                        |
-| `egress.other_ip_candidates`      | `3`                                                          | 同 IP 全部失败后，额外测几个其他 IP 的代表节点                                                          |
-| `egress.cf_pause_pct`             | `80`                                                         | 对应 CF 账户已用达到该百分比后暂停代表轮询；建议 80，与额度切换规则阈值对齐；`0` 表示不暂停             |
-| `egress.same_ip_recent_sec`       | `900`                                                        | 最近探测过的同 IP 节点在多少秒内仍参与候选/评分                                                         |
-| `egress.large_group_threshold`    | `150`                                                        | 叶子数超过该值的组不再整组补测，改用出口单元探测                                                        |
+| 设置                                    | 当前值                                                                                | 作用与影响                                                                                              |
+| --------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `egress.enabled`                        | `true`                                                                                | 开启出口 IP 单元模型与同 IP 优先；关闭后恢复普通评分筛选                                                |
+| `egress.groups`                         | `✈ cf456节点` / `✈ cf789节点` 映射到 provider + rep/probe 组                          | 决定哪些策略组启用同 IP 优先与代表轮询                                                                  |
+| `egress.rep_probe_interval_sec`         | `420`                                                                                 | 代表节点轮询间隔；按 90 秒节拍实际约 7.5 分钟，45 分钟窗口保留约 6 轮样本                               |
+| `egress.current_ip_sibling_probe`       | `true`                                                                                | 当前 IP 组内其他节点（除当前节点和代表节点）随代表轮询补测；额外约 0.77% 日额度，故障时同 IP 备用已预热 |
+| `egress.rep_timeout_ms`                 | `3000`                                                                                | 代表组轮询超时                                                                                          |
+| `egress.same_ip_min_score`              | `60`                                                                                  | 当前 IP 下候选达到该评分才优先于其他 IP；越高越保守                                                     |
+| `egress.same_ip_timeout_ms`             | `2000`                                                                                | 热探测失败后单测同 IP 节点的超时                                                                        |
+| `egress.other_ip_candidates`            | `3`                                                                                   | 同 IP 全部失败后，额外测几个其他 IP 的代表节点                                                          |
+| `egress.cf_pause_pct`                   | `80`                                                                                  | 对应 CF 账户已用达到该百分比后暂停代表轮询；建议 80，与额度切换规则阈值对齐；`0` 表示不暂停             |
+| `egress.same_ip_recent_sec`             | `900`                                                                                 | 最近探测过的同 IP 节点在多少秒内仍参与候选/评分                                                         |
+| `egress.large_group_threshold`          | `150`                                                                                 | 叶子数超过该值的组不再整组补测，改用出口单元探测                                                        |
+| `egress.rep_topk_enabled`               | `true`                                                                                | Top-K 备选轮询开关；关闭回到每次全量 `group_delay(__rep_*)`                                             |
+| `egress.rep_topk_count`                 | `5`                                                                                   | 每轮只测最优 K 个备选 IP 组的代表（1–20）                                                               |
+| `egress.rep_topk_candidate_min_score`   | `60`                                                                                  | 备选合规最低分（独立于 `same_ip_min_score`）                                                            |
+| `egress.rep_topk_candidate_max_age_sec` | `840`                                                                                 | 备选代表样本有效期（秒）                                                                                |
+| `egress.rep_topk_full_interval_sec`     | `21600`                                                                               | 周期全量刷新（6 小时，0=关闭）                                                                          |
+| `egress.rep_topk_full_cooldown_sec`     | `300`                                                                                 | 失效触发全量的最小间隔（秒）                                                                            |
+| `egress.rep_topk_full_max_per_hour`     | `6`                                                                                   | 每小时全量上限                                                                                          |
+| `egress.rep_topk_fill_site_ok`          | `true`                                                                                | 备选不足 K 时从站点合格 IP 组补齐（旧分数高优先，pending 进入代表轮询）                                 |
+| `egress.site_check_enabled`             | `true`                                                                                | 站点可达性体检开关                                                                                      |
+| `egress.site_check_sites`               | `https://locmod.com/`、`https://www.xgdn.com/148.html`、`https://www.cloudflare.com/` | 站点清单（每行一个 URL，空=停用）                                                                       |
+| `egress.site_check_rounds`              | `3`                                                                                   | 每站点测试轮数                                                                                          |
+| `egress.site_check_pass_ratio`          | `0.5`                                                                                 | 单站通过率阈值                                                                                          |
+| `egress.site_check_min_pass`            | `0`                                                                                   | 合格 IP 组所需通过站点数（0=全部站点都要通过）                                                          |
+| `egress.site_check_interval_sec`        | `14400`                                                                               | 自动体检间隔（4 小时，0=只手动）                                                                        |
+| `egress.site_check_timeout_ms`          | `8000`                                                                                | 单次站点请求超时                                                                                        |
+| `egress.site_check_max_age_sec`         | `43200`                                                                               | 体检结果有效期（12 小时，过期视为未知）                                                                 |
+| `egress.site_gate_enabled`              | `true`                                                                                | 体检结果接入 Top-K / 同 IP 优先 / 规则候选筛选                                                          |
 
 ## 设置项说明（当前值见 `settings.sanitized.json`）
 
@@ -361,3 +396,5 @@ CF 节点名称末尾带 `-IPv4`（例如 `cf456-r2.dev-166.1.160.221`），末�
 | 日期       | 变化                                                                                                                                                                       |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 2026-12-21 | 初始脱敏快照：19 条基础规则（CF 额度/均衡/评分选择、备用流量均摊、组内最佳）+ 7 条紧急规则（当前节点故障 5 条、父组 CF 故障兜底 2 条），共 26 条；热探测/紧急防抖/滞回设置 |
+
+| 2026-12-27 | 同步规则 26→28：新增站点不合格紧急切换规则 ×2（`紧急:cf456站点不合格切最佳` / `紧急:cf789站点不合格切最佳`），新增指标 `current_site_ok` / `group_site_ok_count`；设置新增 Top-K 备选（K=5、6h 全量、300s 冷却、每小时 6 次、`rep_topk_fill_site_ok` 站点合格补齐）与站点体检（3 站 / 3 轮 / 4h / 12h 有效 / 门禁），数据库 `site_days=7`；快照同步 2026-12-27 线上值 |

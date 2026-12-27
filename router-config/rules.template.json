@@ -1989,6 +1989,94 @@
       ],
       "for_minutes": 0,
       "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{CF_A_PROVIDER}}-site",
+      "name": "紧急:{{CF_A_PROVIDER}}站点不合格切最佳",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{CF_A_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_site_ok",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_site_ok_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_A_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{CF_A_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
+    },
+    {
+      "id": "r-emg-{{CF_B_PROVIDER}}-site",
+      "name": "紧急:{{CF_B_PROVIDER}}站点不合格切最佳",
+      "enabled": true,
+      "emergency": true,
+      "priority": 1,
+      "rule_type": "group",
+      "group": "{{CF_B_GROUP}}",
+      "condition": {
+        "type": "and",
+        "logic": "all",
+        "items": [
+          {
+            "type": "metric",
+            "metric": "current_site_ok",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "lt",
+            "value": "1"
+          },
+          {
+            "type": "metric",
+            "metric": "group_site_ok_count",
+            "scope": {
+              "type": "group",
+              "name": "{{CF_B_GROUP}}"
+            },
+            "op": "gte",
+            "value": "1"
+          }
+        ]
+      },
+      "actions": [
+        {
+          "type": "switch_group",
+          "group": "{{CF_B_GROUP}}",
+          "to": "best_leaf"
+        }
+      ],
+      "for_minutes": 0,
+      "cooldown_sec": 0
     }
   ]
 }
