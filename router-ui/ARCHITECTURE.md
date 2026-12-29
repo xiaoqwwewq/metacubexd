@@ -2,6 +2,8 @@
 
 > 面向维护者：这份文档记录模块边界、数据模型、调度流程，以及"新增一个功能要改哪里"。
 > 每次大的结构调整后请同步更新本文件。
+> 全部文件的清单与职责（agent、前端、脚本、配置快照、外层工作区）见仓库根
+> `FILE-INVENTORY.md`，由 `tests/test_file_inventory.py` 门禁保持与代码树同步。
 
 ## 1. 目录与模块职责（`router-ui/agent/`）
 
@@ -47,6 +49,14 @@ class Engine(CfMixin, EgressMixin, PassiveMixin, AdminMixin, RulesMixin, Scoring
 - 单个类 **≤ 120 个方法**（当前最大：`Engine` 99、`DB` 59）。
 
 超限即测试失败，并提示按本文件拆到 mixin / helper。改动若想让门禁通过，先拆再改，不允许调高阈值绕过。
+
+## 1.2 前端巨型文件门禁（对应物）
+
+前端尺寸门禁在 `packages/ui/__tests__/file-size-guard.spec.ts`（vitest；`pnpm --filter @metacubexd/ui test:unit`，CI unit-tests.yml 自动跑），纪律与本文件 1.1 相同：
+
+- 全局上限 1500 行（上游最大文件 1265 行，留裕量）；新增文件不得超过。
+- 已超限的 4 个文件冻结在 `packages/ui/__tests__/file-size-baseline.json`（CfGroupsPanel.vue 2461 等）：基线只降不升——基线值必须等于当前实测行数，增长即失败；缩行必须同步下调基线（否则失败）；悬空条目（文件消失或已缩到 ≤1500）同样失败。scheduler.vue 已于 2026-12-29 完成三轮拆分（6087 → 1365，低于 1500，已移出冻结基线；脚本层 `packages/ui/composables/scheduler/` + 设置卡片 + 各 tab 组件）；ConfigCenter.vue 同轮拆入 useConfigCenter.ts / configCenterSchema.ts / configCenterUtils.ts（2938 → 1481，移出冻结基线）。
+- 拆分方向建议与门禁命令见 `FILE-INVENTORY.md` §8。
 
 ## 2. 数据模型（单库）
 

@@ -1,0 +1,11 @@
+{
+  "$note": "Ratchet baseline for file-size-guard.spec.ts. Each entry must equal the current line count of a file that already exceeds the global cap (1500). Discipline (same as router-ui/tests/test_architecture.py): growth fails; shrinking is welcome but the entry must be lowered in the same change (never raised); stale entries (file gone or already <= cap) fail. Split plans: FILE-INVENTORY.md section 8.",
+  "globalCap": 1500,
+  "measuredAt": "2026-12-29",
+  "files": {
+    "components/scheduler/CfGroupsPanel.vue": 2461,
+    "components/scheduler/NodeStatsPanel.vue": 1991,
+    "components/scheduler/ResourcesPanel.vue": 1869,
+    "components/scheduler/RuleBuilder.vue": 1550
+  }
+}

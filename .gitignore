@@ -45,6 +45,7 @@ __pycache__/
 # router-ui 本地开发数据与打包产物
 router-ui/dev-data/
 router-ui/dev-*.log
+router-ui/dev-*.json
 *.tar.gz
 
 # 部署标记（路由器侧生成，不入库）

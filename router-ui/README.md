@@ -16,20 +16,25 @@ router-ui/
   static/index.html # 基础状态页（正式界面在 metacubexd 的 /scheduler）
   etc/init.d/router-ui  # procd 自启脚本
   tests/            # unittest
-  dev-config.json   # 本机只读联调配置示例
+  # dev-config.json / dev-recommend.json：本地自建联调配置，不入库（见下）
 ```
 
 ## 本机联调（只读）
 
 ```bash
 cd router-ui
-python -m agent --config dev-config.json --once   # 跑一轮并打印状态
+python -m agent --config dev-config.json --once   # 跑一轮并打印状态（文件不存在时先写默认配置）
 python -m agent --config dev-recommend.json       # 常驻，mode=recommend，只记录不切换
-python -m unittest discover -s tests              # 单元测试
+python -m unittest discover -s tests              # 单元测试 + 架构/清单门禁
 ```
 
-`dev-config.json` 的 `mihomo.base_url` 指向路由器 `http://10.10.10.1:9090`，
-`mode` 默认 `off`；`recommend` 只记录推荐，不调用 PUT。
+`dev-config.json` / `dev-recommend.json` 是**本地自建的联调配置**（已在
+`.gitignore` 忽略，也不在 `FILE-INVENTORY.md` 清单门禁范围内）：配置不存在时
+agent 启动（含 `--once`）会把代码默认配置写到该路径；把其中的
+`mihomo.base_url` 指向路由器 `http://10.10.10.1:9090`，`mode` 默认 `off`；
+`recommend` 只记录推荐，不调用 PUT。测试含 `test_architecture.py`
+（模块/类尺寸门禁）与 `test_file_inventory.py`（仓库根 `FILE-INVENTORY.md`
+清单同步门禁）。
 
 ## 配置要点（config.json）
 
