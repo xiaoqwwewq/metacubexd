@@ -875,7 +875,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col gap-4 overflow-y-auto p-3 sm:p-5"
+    class="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col gap-4 overflow-y-auto p-3 sm:p-5 [&>*]:shrink-0"
   >
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -962,18 +962,20 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Status tab -->
-    <StatusTab
-      :status="status"
-      :frozen-groups="frozenGroups"
-      :groups="groups"
-      :saving="saving"
-      :fmt-time="fmtTime"
-      :score-class="scoreClass"
-      :unfreeze-all="unfreezeAll"
-      :unfreeze-group="unfreezeGroup"
-      :add-current-to-pool="addCurrentToPool"
-      :switch-pool-best="switchPoolBest"
-    />
+    <template v-if="activeTab === 'status'">
+      <StatusTab
+        :status="status"
+        :frozen-groups="frozenGroups"
+        :groups="groups"
+        :saving="saving"
+        :fmt-time="fmtTime"
+        :score-class="scoreClass"
+        :unfreeze-all="unfreezeAll"
+        :unfreeze-group="unfreezeGroup"
+        :add-current-to-pool="addCurrentToPool"
+        :switch-pool-best="switchPoolBest"
+      />
+    </template>
 
     <!-- Recommend tab -->
     <template v-if="activeTab === 'recommend'">
@@ -1026,43 +1028,47 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- Charts tab -->
-    <ChartsTab
-      v-model:chart-range-hours="chartRangeHours"
-      :chart-selection="chartSelection"
-      :load-charts="loadCharts"
-      :set-tab="setTab"
-      :traffic-options="trafficOptions"
-      :score-options="scoreOptions"
-      :qualified-options="qualifiedOptions"
-      :connections-options="connectionsOptions"
-      :latency-charts="latencyCharts"
-      :provider-traffic-options="providerTrafficOptions"
-      :usage-options="usageOptions"
-      :tick-options="tickOptions"
-      :distribution-options="distributionOptions"
-      :decision-options="decisionOptions"
-      :quota-options="quotaOptions"
-      :rule-hit-options="ruleHitOptions"
-      :notify-options="notifyOptions"
-      :heatmap-groups="heatmapGroups"
-    />
+    <template v-if="activeTab === 'charts'">
+      <ChartsTab
+        v-model:chart-range-hours="chartRangeHours"
+        :chart-selection="chartSelection"
+        :load-charts="loadCharts"
+        :set-tab="setTab"
+        :traffic-options="trafficOptions"
+        :score-options="scoreOptions"
+        :qualified-options="qualifiedOptions"
+        :connections-options="connectionsOptions"
+        :latency-charts="latencyCharts"
+        :provider-traffic-options="providerTrafficOptions"
+        :usage-options="usageOptions"
+        :tick-options="tickOptions"
+        :distribution-options="distributionOptions"
+        :decision-options="decisionOptions"
+        :quota-options="quotaOptions"
+        :rule-hit-options="ruleHitOptions"
+        :notify-options="notifyOptions"
+        :heatmap-groups="heatmapGroups"
+      />
+    </template>
 
     <!-- Rules tab -->
-    <RulesTab
-      v-model:rules="rules"
-      :saving="saving"
-      :test-results="testResults"
-      :target-group-names="targetGroupNames"
-      :providers="providers"
-      :metrics="metrics"
-      :operators="operators"
-      :action-targets="actionTargets"
-      :add-rule="addRule"
-      :test-rules="testRules"
-      :save-rules="saveRules"
-      :move-rule="moveRule"
-      :remove-rule="removeRule"
-    />
+    <template v-if="activeTab === 'rules'">
+      <RulesTab
+        v-model:rules="rules"
+        :saving="saving"
+        :test-results="testResults"
+        :target-group-names="targetGroupNames"
+        :providers="providers"
+        :metrics="metrics"
+        :operators="operators"
+        :action-targets="actionTargets"
+        :add-rule="addRule"
+        :test-rules="testRules"
+        :save-rules="saveRules"
+        :move-rule="moveRule"
+        :remove-rule="removeRule"
+      />
+    </template>
 
     <!-- Settings tab -->
     <template v-if="activeTab === 'settings' && settings">
@@ -1191,27 +1197,29 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- Logs tab -->
-    <LogsTab
-      v-model:log-scope="logScope"
-      v-model:log-mode-filter="logModeFilter"
-      v-model:log-search="logSearch"
-      v-model:log-selected-groups="logSelectedGroups"
-      :decisions="decisions"
-      :enabled-group-set="enabledGroupSet"
-      :filtered-decisions="filteredDecisions"
-      :log-group-options="logGroupOptions"
-      :log-mode-options="logModeOptions"
-      :notify-rows="notifyRows"
-      :fmt-time="fmtTime"
-      :format-detail="formatDetail"
-      :log-mode-label="logModeLabel"
-      :log-reason-text="logReasonText"
-      :log-result-text="logResultText"
-      :log-summary-text="logSummaryText"
-      :rule-of="ruleOf"
-      :toggle-log-group="toggleLogGroup"
-      :export-decisions-csv="exportDecisionsCsv"
-    />
+    <template v-if="activeTab === 'logs'">
+      <LogsTab
+        v-model:log-scope="logScope"
+        v-model:log-mode-filter="logModeFilter"
+        v-model:log-search="logSearch"
+        v-model:log-selected-groups="logSelectedGroups"
+        :decisions="decisions"
+        :enabled-group-set="enabledGroupSet"
+        :filtered-decisions="filteredDecisions"
+        :log-group-options="logGroupOptions"
+        :log-mode-options="logModeOptions"
+        :notify-rows="notifyRows"
+        :fmt-time="fmtTime"
+        :format-detail="formatDetail"
+        :log-mode-label="logModeLabel"
+        :log-reason-text="logReasonText"
+        :log-result-text="logResultText"
+        :log-summary-text="logSummaryText"
+        :rule-of="ruleOf"
+        :toggle-log-group="toggleLogGroup"
+        :export-decisions-csv="exportDecisionsCsv"
+      />
+    </template>
   </div>
 </template>
 
