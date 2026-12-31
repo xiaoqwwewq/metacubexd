@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 
+from .db import TeeConnection
 from .identity import node_fingerprint, uid_from_fingerprint
 from .mihomo import provider_file_map
 from .vendor import yaml
@@ -218,7 +219,7 @@ class NodeStats:
         conn.executescript(SCHEMA)
         conn.commit()
         self._migrate_legacy(conn, path)
-        self._conn = conn
+        self._conn = TeeConnection(conn)
         self._db_path_used = path
 
     def _migrate_legacy(self, conn, path):
@@ -553,6 +554,129 @@ class NodeStats:
         if delay_val <= yellow:
             return "Y"
         return "R"
+
+    # ---- rolling database helpers (双库滚动) ---------------------------
+    @staticmethod
+    def _copy_ns_table(conn, table, where="", params=()):
+        try:
+            cols = [
+                r[1]
+                for r in conn.execute(
+                    'PRAGMA main.table_info("%s")' % table
+                ).fetchall()
+            ]
+        except Exception:
+            return 0
+        if not cols:
+            return 0
+        collist = ",".join('"%s"' % c for c in cols)
+        try:
+            cur = conn.execute(
+                'INSERT OR IGNORE INTO main."%s" (%s) SELECT %s FROM old."%s" %s'
+                % (table, collist, collist, table, where),
+                params,
+            )
+            return cur.rowcount or 0
+        except Exception:
+            return 0
+
+    def roll_prepare(self, next_path, warm_since):
+        """在 next 库里建 ns_* 表并拷入身份/汇总 + 最近窗口样本与快照。"""
+        with self.lock:
+            conn = sqlite3.connect(next_path, check_same_thread=False, timeout=30)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(SCHEMA)
+                conn.commit()
+                src = self.db_path()
+                if os.path.abspath(src) == os.path.abspath(next_path):
+                    return
+                conn.execute("ATTACH DATABASE ? AS old", (src,))
+                for table in (
+                    "ns_identities",
+                    "ns_scoring_versions",
+                    "ns_meta",
+                    "ns_hourly",
+                ):
+                    self._copy_ns_table(conn, table)
+                for table in ("ns_samples", "ns_snapshots"):
+                    self._copy_ns_table(
+                        conn, table, 'WHERE "ts" >= ?', (int(warm_since),)
+                    )
+                conn.commit()
+                conn.execute("DETACH DATABASE old")
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def roll_attach_mirror(self, next_path):
+        with self.lock:
+            if not isinstance(self._conn, TeeConnection):
+                return False
+            if self._conn.has_mirror():
+                return False
+            m = sqlite3.connect(next_path, check_same_thread=False, timeout=30)
+            m.row_factory = sqlite3.Row
+            m.execute("PRAGMA journal_mode=WAL")
+            m.execute("PRAGMA synchronous=NORMAL")
+            self._conn.set_mirror(m)
+            return True
+
+    def roll_detach_mirror(self):
+        with self.lock:
+            conn = self._conn
+            if isinstance(conn, TeeConnection):
+                m = conn.clear_mirror()
+                if m is not None:
+                    try:
+                        m.close()
+                    except Exception:
+                        pass
+
+    def roll_suspend(self):
+        """切库前：提交并关闭镜像与主连接（由调用方持锁保证没有并发写）。"""
+        with self.lock:
+            conn = self._conn
+            if conn is None:
+                return
+            try:
+                conn.commit()
+            except Exception:
+                pass
+            m = None
+            if isinstance(conn, TeeConnection):
+                m = conn.clear_mirror()
+            if m is not None:
+                try:
+                    m.commit()
+                except Exception:
+                    pass
+                try:
+                    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
+                try:
+                    m.close()
+                except Exception:
+                    pass
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            self._db_path_used = None
+
+    def roll_reopen(self):
+        with self.lock:
+            self._conn = None
+            self._db_path_used = None
+            self._ensure_db()
 
     def record_samples(self, filled):
         self._invalidate_overview()

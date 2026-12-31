@@ -251,6 +251,10 @@ class Engine(
             self._passive_provider_of,
             lambda: self.cfg.data.get("passive_traffic") or {},
         )
+        try:
+            self._roll_recover()
+        except Exception as exc:
+            self._record_subsystem_error("db_roll_recover", exc)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -1076,6 +1080,11 @@ class Engine(
         now = int(now or time.time())
         dbc = self.cfg.data["database"]
         try:
+            self._rolling_step(now)
+            self.subsystem_errors.pop("db_roll", None)
+        except Exception as exc:
+            self._record_subsystem_error("db_roll", exc)
+        try:
             self.db.prune(
                 samples_days=dbc["samples_days"],
                 decisions_days=dbc["decisions_days"],
@@ -1102,6 +1111,262 @@ class Engine(
             return True
         thread.join(timeout)
         return not thread.is_alive()
+
+    # ---- rolling database (双库滚动) -----------------------------------
+    def _roll_cfg(self):
+        d = self.cfg.data.get("database") or {}
+
+        def _f(key, default):
+            try:
+                return float(d.get(key, default))
+            except (TypeError, ValueError):
+                return float(default)
+
+        return {
+            "enabled": bool(d.get("roll_enabled", True)),
+            "start_pct": min(95.0, max(5.0, _f("roll_start_pct", 60))),
+            "switch_pct": min(99.0, max(10.0, _f("roll_switch_pct", 88))),
+            "warm_hours": max(0.5, _f("roll_warm_hours", 2)),
+            "cleanup_sec": max(0.0, _f("roll_cleanup_sec", 600)),
+        }
+
+    def _roll_record(self, action, detail=None):
+        rec = {"ts": int(time.time()), "action": action}
+        rec.update(detail or {})
+        try:
+            self.db.add_decision("db_roll", "-", "", "", "db_roll_%s" % action, rec)
+        except Exception:
+            pass
+        try:
+            raw = self.db.get_meta("db_roll_history")
+            hist = json.loads(raw) if raw else []
+            if not isinstance(hist, list):
+                hist = []
+            hist.append(rec)
+            self.db.set_meta(
+                "db_roll_history", json.dumps(hist[-50:], ensure_ascii=False)
+            )
+        except Exception:
+            pass
+
+    def roll_status(self):
+        """滚动库当前状态（给 /api/status 和 /api/db/stats 展示）。"""
+        try:
+            st = self.db.roll_load_state()
+        except Exception:
+            st = {"state": "idle"}
+        st = dict(st) if isinstance(st, dict) else {"state": "idle"}
+        size = 0
+        cap = 0
+        try:
+            size = self.db.total_size_bytes()
+            cap = float(
+                (self.cfg.data.get("database") or {}).get("max_mb") or 0
+            ) * 1048576.0
+        except Exception:
+            pass
+        st["size_mb"] = round(size / 1048576.0, 2) if size else 0
+        st["cap_mb"] = round(cap / 1048576.0, 2) if cap else 0
+        st["pct"] = round(size * 100.0 / cap, 1) if cap else 0
+        try:
+            conn = self.db.conn
+            st["mirror"] = conn.mirror_stats() if hasattr(conn, "mirror_stats") else {}
+        except Exception:
+            st["mirror"] = {}
+        return st
+
+    def _roll_recover(self):
+        """启动时：清理未完成的 next；按 sidecar 恢复改名中断或待删旧库。"""
+        st = self.db.roll_load_state()
+        state = st.get("state") or "idle"
+        nxt = self.db.path + ".next"
+        if state == "mirroring":
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.remove(nxt + suf)
+                except OSError:
+                    pass
+            self.db.roll_save_state({"state": "idle"})
+        elif state == "switching":
+            active = self.db.path
+            prev = st.get("prev") or ""
+            if not os.path.exists(active):
+                if os.path.exists(nxt):
+                    try:
+                        os.replace(nxt, active)
+                    except OSError:
+                        pass
+                elif prev and os.path.exists(prev):
+                    try:
+                        os.replace(prev, active)
+                    except OSError:
+                        pass
+            for suf in ("-wal", "-shm"):
+                try:
+                    os.remove(nxt + suf)
+                except OSError:
+                    pass
+            if prev and os.path.exists(prev):
+                self.db.roll_save_state(
+                    {
+                        "state": "switched",
+                        "prev": prev,
+                        "switched_at": int(time.time()),
+                    }
+                )
+            else:
+                self.db.roll_save_state({"state": "idle"})
+        elif state == "switched":
+            prev = st.get("prev") or ""
+            if not prev or not os.path.exists(prev):
+                self.db.roll_save_state({"state": "idle"})
+        else:
+            if os.path.exists(nxt):
+                for suf in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(nxt + suf)
+                    except OSError:
+                        pass
+
+    def _rolling_step(self, now):
+        cfg = self._roll_cfg()
+        st = self.db.roll_load_state()
+        state = st.get("state") or "idle"
+        cap_mb = float((self.cfg.data.get("database") or {}).get("max_mb") or 100)
+        cap = max(20.0, cap_mb) * 1048576.0
+        size = self.db.total_size_bytes()
+        if not cfg["enabled"]:
+            if state == "mirroring":
+                self._roll_abort("disabled")
+            return "disabled"
+        if state == "idle":
+            if size >= cap * cfg["start_pct"] / 100.0:
+                self._roll_begin(now, cfg, cap, size)
+        elif state == "mirroring":
+            conn = self.db.conn
+            mstats = conn.mirror_stats() if hasattr(conn, "mirror_stats") else {}
+            if not conn.has_mirror() or int(mstats.get("errors") or 0) > 0:
+                self._roll_abort(
+                    "mirror_error:%s" % (mstats.get("last_error") or "no_mirror")
+                )
+                return "idle"
+            if size >= cap * cfg["switch_pct"] / 100.0:
+                self._roll_switch(now, cfg, st, size)
+        elif state == "switching":
+            self._roll_recover()
+            return self.db.roll_load_state().get("state", "idle")
+        elif state == "switched":
+            prev = st.get("prev") or ""
+            switched_at = int(st.get("switched_at") or 0)
+            if not prev or not os.path.exists(prev):
+                self.db.roll_save_state({"state": "idle"})
+                return "idle"
+            healthy = (
+                not self.last_error
+                and self.maint_state.get("ok") is not False
+                and not self.subsystem_errors.get("db_prune")
+            )
+            if healthy and now - switched_at >= cfg["cleanup_sec"]:
+                self._roll_cleanup(prev, now, st)
+        return self.db.roll_load_state().get("state", "idle")
+
+    def _roll_begin(self, now, cfg, cap, size):
+        warm_since = int(now - cfg["warm_hours"] * 3600)
+        t0 = time.time()
+        nxt = self.db.path + ".next"
+        try:
+            self.db.roll_begin(warm_since)
+            self.node_stats.roll_prepare(nxt, warm_since)
+            self.node_stats.roll_attach_mirror(nxt)
+        except Exception as exc:
+            self._roll_abort("begin_error:%s" % str(exc)[:160])
+            raise
+        warm_ms = int((time.time() - t0) * 1000)
+        st = {
+            "state": "mirroring",
+            "started_at": int(now),
+            "warm_ms": warm_ms,
+            "warm_since": warm_since,
+            "size_mb": round(size / 1048576.0, 2),
+            "cap_mb": round(cap / 1048576.0, 2),
+        }
+        self.db.roll_save_state(st)
+        self._roll_record("begin", st)
+
+    def _roll_abort(self, reason):
+        try:
+            self.node_stats.roll_detach_mirror()
+        except Exception:
+            pass
+        try:
+            self.db.roll_abort()
+        except Exception:
+            pass
+        try:
+            self.db.roll_save_state({"state": "idle"})
+        except Exception:
+            pass
+        self._roll_record("abort", {"reason": reason})
+
+    def _roll_switch(self, now, cfg, st, size):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        prev = self.db.path + ".prev-" + stamp
+        self.db.roll_save_state(
+            {
+                "state": "switching",
+                "prev": prev,
+                "started_at": st.get("started_at"),
+                "warm_ms": st.get("warm_ms"),
+                "switched_at": 0,
+            }
+        )
+        t0 = time.time()
+        with self.db.lock:
+            self.node_stats.roll_suspend()
+            try:
+                prev_real = self.db.roll_switch(stamp)
+            except Exception:
+                try:
+                    self.node_stats.roll_reopen()
+                except Exception:
+                    pass
+                raise
+            self.node_stats.roll_reopen()
+        switched_at = int(time.time())
+        info = {
+            "state": "switched",
+            "prev": prev_real,
+            "prev_mb": round(size / 1048576.0, 2),
+            "switched_at": switched_at,
+            "warm_ms": st.get("warm_ms"),
+            "switch_ms": int((time.time() - t0) * 1000),
+            "mirror_age_sec": switched_at - int(st.get("started_at") or switched_at),
+        }
+        self.db.roll_save_state(info)
+        self._roll_record(
+            "switch", {k: v for k, v in info.items() if k != "state"}
+        )
+
+    def _roll_cleanup(self, prev, now, st):
+        removed = []
+        for suf in ("", "-wal", "-shm"):
+            p = prev + suf
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                    removed.append(os.path.basename(p))
+                except OSError as exc:
+                    self._record_subsystem_error("db_roll_cleanup", exc)
+                    return
+        self.db.roll_save_state({"state": "idle"})
+        self._roll_record(
+            "cleanup",
+            {
+                "prev": os.path.basename(prev),
+                "removed": removed,
+                "age_sec": int(now - int(st.get("switched_at") or now)),
+            },
+        )
 
     def _provider_sync_due(self, now):
         sampling = self.cfg.data["sampling"]
@@ -3120,6 +3385,7 @@ class Engine(
                 "note": self.egress_note,
                 "stats": self.egress_probe_stats,
             },
+            "db_roll": self.roll_status(),
             "counts": {
                 "groups": len(self.groups()),
                 "providers": len(self.providers),

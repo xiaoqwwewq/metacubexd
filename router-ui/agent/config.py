@@ -166,6 +166,11 @@ DEFAULT_CONFIG = {
         "connection_days": 3,
         "passive_days": 14,
         "site_days": 7,
+        "roll_enabled": True,
+        "roll_start_pct": 60,
+        "roll_switch_pct": 88,
+        "roll_warm_hours": 2,
+        "roll_cleanup_sec": 600,
     },
     "node_stats": {
         "enabled": True,

@@ -282,7 +282,23 @@ def make_handler(engine, static_dir):
                 ("database", "connection_days", "连接统计保留（天）", 1, 60),
                 ("database", "passive_days", "被动流量统计保留（天）", 1, 90),
                 ("database", "site_days", "站点体检保留（天）", 1, 30),
+                ("database", "roll_start_pct", "滚动库建新库阈值（%）", 10, 80),
+                ("database", "roll_switch_pct", "滚动库切换阈值（%）", 40, 98),
+                ("database", "roll_warm_hours", "滚动库预热小时数", 0.5, 24),
+                ("database", "roll_cleanup_sec", "切换后清理旧库等待（秒）", 0, 86400),
             ]
+            dbp = patch.get("database")
+            if isinstance(dbp, dict) and (
+                "roll_start_pct" in dbp or "roll_switch_pct" in dbp
+            ):
+                _dbcur = engine.cfg.data.get("database") or {}
+                try:
+                    _sp = float(dbp.get("roll_start_pct", _dbcur.get("roll_start_pct", 60)))
+                    _wp = float(dbp.get("roll_switch_pct", _dbcur.get("roll_switch_pct", 88)))
+                except (TypeError, ValueError):
+                    return "滚动库阈值必须是数字"
+                if _wp <= _sp:
+                    return "滚动库切换阈值必须大于建新库阈值"
             router = patch.get("router")
             if isinstance(router, dict) and isinstance(router.get("access"), dict):
                 acc = router["access"]
@@ -839,6 +855,7 @@ def make_handler(engine, static_dir):
                         "size_mb": round(engine._db_size_mb(), 2),
                         "limits": engine.cfg.data.get("database"),
                         "last_prune": last_prune,
+                        "roll": engine.roll_status(),
                     }
                 )
 

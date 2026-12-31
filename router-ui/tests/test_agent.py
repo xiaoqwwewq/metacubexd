@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -2743,6 +2744,158 @@ class EgressSiteCheckTest(unittest.TestCase):
         self.assertFalse(engine._site_gate_fail("G", "1.1.1.1"))
         self.assertTrue(engine._site_gate_fail("G", "2.2.2.2"))
         engine.db.close()
+
+class RollingDBTest(unittest.TestCase):
+    def _engine(self):
+        tmp = tempfile.mkdtemp()
+        cfg_path = os.path.join(tmp, "config.json")
+        Config(cfg_path).save(
+            {
+                "data_dir": tmp,
+                "database": {
+                    "max_mb": 100,
+                    "roll_enabled": True,
+                    "roll_start_pct": 60,
+                    "roll_switch_pct": 88,
+                    "roll_warm_hours": 2,
+                    "roll_cleanup_sec": 0,
+                },
+            }
+        )
+        engine = Engine(cfg_path)
+        engine.notifier.send = lambda *a, **k: None
+        return engine
+
+    def test_roll_begin_copies_state_and_warm_window_then_mirrors(self):
+        engine = self._engine()
+        db = engine.db
+        now = int(time.time())
+        url = engine.cfg.data["sampling"]["test_url"]
+        old_ts = now - 6 * 3600
+        db.insert_samples(
+            [
+                ("node-old", "fp", "prov", url, old_ts, 100, 1, "kernel"),
+                ("node-new", "fp", "prov", url, now - 60, 100, 1, "kernel"),
+            ]
+        )
+        db.set_meta("probe_marker", "kept")
+        st = db.get_group_state("G")
+        st["frozen_until"] = now + 3600
+        db.save_group_state(st)
+
+        engine._roll_begin(
+            now, engine._roll_cfg(), 100 * 1048576.0, db.total_size_bytes()
+        )
+        nxt = db.path + ".next"
+        self.assertTrue(os.path.exists(nxt))
+        self.assertEqual(db.roll_load_state().get("state"), "mirroring")
+        self.assertTrue(db.conn.has_mirror())
+
+        # mirrored writes: samples (DB conn) and ns_meta (nodestats conn)
+        db.insert_samples([("node-m", "fp", "prov", url, now + 5, 90, 1, "kernel")])
+        engine.node_stats._conn.execute(
+            "INSERT INTO ns_meta(key,value) VALUES(?,?)", ("rolltest", "1")
+        )
+        engine.node_stats._conn.commit()
+
+        c = sqlite3.connect(nxt)
+        names = [r[0] for r in c.execute("SELECT DISTINCT node FROM samples").fetchall()]
+        self.assertIn("node-new", names)
+        self.assertIn("node-m", names)
+        self.assertNotIn("node-old", names)  # 比预热窗口更早的样本不复制
+        self.assertEqual(
+            c.execute("SELECT value FROM meta WHERE key='probe_marker'").fetchone()[0],
+            "kept",
+        )
+        self.assertEqual(
+            c.execute("SELECT frozen_until FROM group_state WHERE name='G'").fetchone()[0],
+            now + 3600,
+        )
+        self.assertEqual(
+            c.execute("SELECT value FROM ns_meta WHERE key='rolltest'").fetchone()[0],
+            "1",
+        )
+        c.close()
+
+        # active DB still has old history
+        self.assertIsNotNone(db.latest_sample_ts("node-old", url))
+
+        # switch
+        cfg = engine._roll_cfg()
+        state = db.roll_load_state()
+        engine._roll_switch(now + 10, cfg, state, db.total_size_bytes())
+        st2 = db.roll_load_state()
+        self.assertEqual(st2.get("state"), "switched")
+        prev = st2.get("prev")
+        self.assertTrue(prev and os.path.exists(prev))
+        self.assertFalse(db.conn.mirror_stats().get("active"))
+        # new active has mirrored data, not the old-only row
+        self.assertIsNotNone(db.latest_sample_ts("node-new", url))
+        self.assertEqual(db.latest_sample_ts("node-old", url), 0)
+        # writes after switch hit the new active
+        db.insert_samples([("node-after", "fp", "prov", url, now + 11, 80, 1, "kernel")])
+        self.assertIsNotNone(db.latest_sample_ts("node-after", url))
+        engine.node_stats._conn.execute(
+            "INSERT INTO ns_meta(key,value) VALUES(?,?)", ("after", "1")
+        )
+        engine.node_stats._conn.commit()
+        dec = db.list_decisions(50)
+        self.assertTrue(
+            any("db_roll_switch" in str(d.get("reason")) for d in dec), dec[:3]
+        )
+
+        # cleanup after healthy check (roll_cleanup_sec=0)
+        engine._rolling_step(now + 20)
+        self.assertEqual(db.roll_load_state().get("state"), "idle")
+        self.assertFalse(os.path.exists(prev))
+        dec = db.list_decisions(50)
+        self.assertTrue(
+            any("db_roll_cleanup" in str(d.get("reason")) for d in dec)
+        )
+        engine.stop()
+        db.close()
+
+    def test_roll_abort_restores_idle_and_leaves_active_untouched(self):
+        engine = self._engine()
+        db = engine.db
+        now = int(time.time())
+        url = engine.cfg.data["sampling"]["test_url"]
+        db.insert_samples([("n1", "fp", "prov", url, now, 100, 1, "kernel")])
+        engine._roll_begin(
+            now, engine._roll_cfg(), 100 * 1048576.0, db.total_size_bytes()
+        )
+        self.assertTrue(os.path.exists(db.path + ".next"))
+        # prune during mirroring must not run the size-cap VACUUM loop
+        stats = db.prune(
+            samples_days=30,
+            decisions_days=30,
+            max_mb=0.01,
+            snapshots_days=30,
+            cf_days=30,
+            connection_days=30,
+        )
+        self.assertNotIn("error", stats)
+        engine._roll_abort("test")
+        self.assertEqual(db.roll_load_state().get("state"), "idle")
+        self.assertFalse(db.conn.has_mirror())
+        self.assertFalse(os.path.exists(db.path + ".next"))
+        db.insert_samples([("n2", "fp", "prov", url, now + 1, 100, 1, "kernel")])
+        self.assertIsNotNone(db.latest_sample_ts("n2", url))
+        engine.stop()
+        db.close()
+
+    def test_roll_recover_cleans_stale_next_on_idle(self):
+        engine = self._engine()
+        db = engine.db
+        with open(db.path + ".next", "w") as f:
+            f.write("stale")
+        db.roll_save_state({"state": "mirroring"})
+        engine._roll_recover()
+        self.assertFalse(os.path.exists(db.path + ".next"))
+        self.assertEqual(db.roll_load_state().get("state"), "idle")
+        engine.stop()
+        db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

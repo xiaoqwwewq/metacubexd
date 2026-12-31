@@ -194,13 +194,196 @@ CREATE INDEX IF NOT EXISTS idx_site_probe_ip_ts ON site_probe(ip, ts);
 """
 
 
+
+# ---------------------------------------------------------------------------
+# Rolling database (双库滚动): 把新写入镜像到下一份库文件，到阈值时直接换文件
+# ---------------------------------------------------------------------------
+
+class TeeConnection:
+    """sqlite3 连接代理：读/写走主连接；若挂了 mirror，写语句同步写到 mirror。
+
+    这样不必改所有 INSERT 调用点，也能让 agent.db.next 与在用库保持同步。
+    """
+
+    WRITE_HEADS = frozenset(
+        ("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER",
+         "VACUUM", "ANALYZE", "REINDEX")
+    )
+
+    def __init__(self, primary):
+        object.__setattr__(self, "_p", primary)
+        object.__setattr__(self, "_m", None)
+        object.__setattr__(self, "_mlock", threading.RLock())
+        object.__setattr__(self, "_mirror_errors", 0)
+        object.__setattr__(self, "_mirror_writes", 0)
+        object.__setattr__(self, "_mirror_last_error", "")
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_p"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_p"), name, value)
+
+    @staticmethod
+    def _is_write(sql):
+        if not isinstance(sql, str):
+            return False
+        s = sql.lstrip()
+        if not s:
+            return False
+        head = s.split(None, 1)[0].upper()
+        return head in TeeConnection.WRITE_HEADS
+
+    def set_mirror(self, conn):
+        object.__setattr__(self, "_m", conn)
+        object.__setattr__(self, "_mirror_errors", 0)
+        object.__setattr__(self, "_mirror_writes", 0)
+        object.__setattr__(self, "_mirror_last_error", "")
+
+    def clear_mirror(self):
+        m = object.__getattribute__(self, "_m")
+        object.__setattr__(self, "_m", None)
+        return m
+
+    def has_mirror(self):
+        return object.__getattribute__(self, "_m") is not None
+
+    def mirror_stats(self):
+        return {
+            "active": self.has_mirror(),
+            "writes": object.__getattribute__(self, "_mirror_writes"),
+            "errors": object.__getattribute__(self, "_mirror_errors"),
+            "last_error": object.__getattribute__(self, "_mirror_last_error"),
+        }
+
+    def _note_mirror_error(self, exc):
+        object.__setattr__(
+            self, "_mirror_errors",
+            int(object.__getattribute__(self, "_mirror_errors")) + 1,
+        )
+        object.__setattr__(
+            self, "_mirror_last_error",
+            "%s: %s" % (type(exc).__name__, str(exc)[:200]),
+        )
+
+    def _mirror_call(self, method, *args):
+        m = object.__getattribute__(self, "_m")
+        if m is None:
+            return
+        with object.__getattribute__(self, "_mlock"):
+            try:
+                getattr(m, method)(*args)
+                object.__setattr__(
+                    self, "_mirror_writes",
+                    int(object.__getattribute__(self, "_mirror_writes")) + 1,
+                )
+            except Exception as exc:  # 镜像失败只标注，不能影响主库
+                self._note_mirror_error(exc)
+
+    def execute(self, sql, parameters=()):
+        p = object.__getattribute__(self, "_p")
+        cur = p.execute(sql, parameters)
+        if object.__getattribute__(self, "_m") is not None and self._is_write(sql):
+            self._mirror_call("execute", sql, parameters)
+        return cur
+
+    def executemany(self, sql, seq_of_parameters):
+        p = object.__getattribute__(self, "_p")
+        if object.__getattribute__(self, "_m") is not None and self._is_write(sql):
+            if not isinstance(seq_of_parameters, (list, tuple)):
+                seq_of_parameters = list(seq_of_parameters)
+            cur = p.executemany(sql, seq_of_parameters)
+            self._mirror_call("executemany", sql, seq_of_parameters)
+            return cur
+        return p.executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql):
+        p = object.__getattribute__(self, "_p")
+        cur = p.executescript(sql)
+        if object.__getattribute__(self, "_m") is not None:
+            self._mirror_call("executescript", sql)
+        return cur
+
+    def commit(self):
+        p = object.__getattribute__(self, "_p")
+        p.commit()
+        m = object.__getattribute__(self, "_m")
+        if m is not None:
+            with object.__getattribute__(self, "_mlock"):
+                try:
+                    m.commit()
+                except Exception as exc:
+                    self._note_mirror_error(exc)
+
+    def rollback(self):
+        p = object.__getattribute__(self, "_p")
+        p.rollback()
+        m = object.__getattribute__(self, "_m")
+        if m is not None:
+            with object.__getattribute__(self, "_mlock"):
+                try:
+                    m.rollback()
+                except Exception as exc:
+                    self._note_mirror_error(exc)
+
+    def close(self):
+        object.__getattribute__(self, "_p").close()
+
+
+ROLL_STATE_TABLES = (
+    "group_state", "rule_state", "meta", "sqlite_sequence", "traffic_daily",
+    "provider_snapshot", "cf_account_stats", "cf_history", "notify_log",
+    "traces",
+)
+
+ROLL_WARM_TABLES = (
+    ("samples", "ts"),
+    ("node_score_snapshots", "ts"),
+    ("metrics", "ts"),
+    ("selections", "ts"),
+    ("decisions", "ts"),
+    ("connection_minute", "ts_minute"),
+    ("passive_minute", "ts_minute"),
+    ("site_probe", "ts"),
+)
+
+
+def _recover_roll_files(path):
+    """If the process died in the middle of the rename during a rolling switch,
+    make sure a usable active file exists before sqlite3.connect creates a blank one."""
+    side = path + ".roll.json"
+    try:
+        with open(side, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        return
+    if not isinstance(st, dict) or st.get("state") != "switching":
+        return
+    if os.path.exists(path):
+        return
+    nxt = path + ".next"
+    prev = st.get("prev") or ""
+    if os.path.exists(nxt):
+        try:
+            os.replace(nxt, path)
+        except OSError:
+            pass
+    elif prev and os.path.exists(prev):
+        try:
+            os.replace(prev, path)
+        except OSError:
+            pass
+
+
 class DB:
     def __init__(self, path):
         self.path = path
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        _recover_roll_files(path)
         self.lock = threading.RLock()
-        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self.conn.row_factory = sqlite3.Row
+        raw = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        raw.row_factory = sqlite3.Row
+        self.conn = TeeConnection(raw)
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -284,7 +467,17 @@ class DB:
 
     def close(self):
         with self.lock:
-            self.conn.close()
+            mirror = None
+            if isinstance(self.conn, TeeConnection):
+                mirror = self.conn.clear_mirror()
+            try:
+                self.conn.close()
+            finally:
+                if mirror is not None:
+                    try:
+                        mirror.close()
+                    except Exception:
+                        pass
 
     # ---- samples -------------------------------------------------------
     def insert_samples(self, rows):
@@ -1097,7 +1290,11 @@ class DB:
                 ("passive_minute", "ts_minute"),
                 ("notify_log", "ts"),
             )
-            while cap > 0 and self.total_size_bytes() > cap:
+            while (
+                cap > 0
+                and self.total_size_bytes() > cap
+                and not self.conn_has_mirror()
+            ):
                 deleted_any = 0
                 with self.lock:
                     for table, col in trim_order:
@@ -1189,6 +1386,8 @@ class DB:
 
     def vacuum(self):
         with self.lock:
+            if self.conn_has_mirror():
+                raise RuntimeError("滚动库双写进行中，暂时不能 VACUUM")
             self.checkpoint("TRUNCATE")
             self.conn.execute("VACUUM")
             self.checkpoint("TRUNCATE")
@@ -1210,6 +1409,172 @@ class DB:
             "path": target,
             "size_mb": round(os.path.getsize(target) / (1024.0 * 1024.0), 2),
         }
+
+    # ---- rolling database (双库滚动) ------------------------------------
+    def conn_has_mirror(self):
+        conn = self.conn
+        if isinstance(conn, TeeConnection):
+            return conn.has_mirror()
+        return False
+
+    def roll_sidecar_path(self):
+        return self.path + ".roll.json"
+
+    def roll_load_state(self):
+        try:
+            with open(self.roll_sidecar_path(), encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {"state": "idle"}
+
+    def roll_save_state(self, state):
+        path = self.roll_sidecar_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state or {"state": "idle"}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _copy_table(dst, table, where="", params=()):
+        try:
+            cols = [
+                r[1]
+                for r in dst.execute(
+                    'PRAGMA main.table_info("%s")' % table
+                ).fetchall()
+            ]
+        except Exception:
+            return 0
+        if not cols:
+            return 0
+        collist = ",".join('"%s"' % c for c in cols)
+        try:
+            cur = dst.execute(
+                'INSERT INTO main."%s" (%s) SELECT %s FROM old."%s" %s'
+                % (table, collist, collist, table, where),
+                params,
+            )
+            return cur.rowcount or 0
+        except Exception:
+            return 0
+
+    def roll_begin(self, warm_since):
+        """建 <path>.next 并拷入运行状态 + 最近窗口数据，随后把写操作镜像进去。"""
+        with self.lock:
+            if self.conn_has_mirror():
+                return False
+            nxt = self.path + ".next"
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.remove(nxt + suf)
+                except OSError:
+                    pass
+            tmp = DB(nxt)
+            tmp.close()
+            dst = sqlite3.connect(nxt, check_same_thread=False, timeout=30)
+            try:
+                dst.row_factory = sqlite3.Row
+                dst.execute("PRAGMA journal_mode=WAL")
+                dst.execute("PRAGMA synchronous=NORMAL")
+                dst.execute("ATTACH DATABASE ? AS old", (self.path,))
+                for t in ROLL_STATE_TABLES:
+                    self._copy_table(dst, t)
+                for t, col in ROLL_WARM_TABLES:
+                    self._copy_table(
+                        dst, t, 'WHERE "%s" >= ?' % col, (int(warm_since),)
+                    )
+                dst.commit()
+                dst.execute("DETACH DATABASE old")
+                self.conn.set_mirror(dst)
+            except Exception:
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+                for suf in ("", "-wal", "-shm"):
+                    try:
+                        os.remove(nxt + suf)
+                    except OSError:
+                        pass
+                raise
+        return True
+
+    def roll_abort(self):
+        """放弃镜像并删除 next 文件（主库不受影响）。"""
+        with self.lock:
+            m = None
+            if isinstance(self.conn, TeeConnection):
+                m = self.conn.clear_mirror()
+            if m is not None:
+                try:
+                    m.rollback()
+                except Exception:
+                    pass
+                try:
+                    m.close()
+                except Exception:
+                    pass
+            nxt = self.path + ".next"
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.remove(nxt + suf)
+                except OSError:
+                    pass
+
+    def roll_switch(self, stamp):
+        """把 <path>.next 提升为在用库，返回旧库改成的路径。"""
+        with self.lock:
+            nxt = self.path + ".next"
+            m = None
+            if isinstance(self.conn, TeeConnection):
+                m = self.conn.clear_mirror()
+            try:
+                self.conn.commit()
+            except Exception:
+                pass
+            if m is not None:
+                try:
+                    m.commit()
+                except Exception:
+                    pass
+                try:
+                    m.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
+                try:
+                    m.close()
+                except Exception:
+                    pass
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            prev = self.path + ".prev-" + stamp
+            os.replace(self.path, prev)
+            for suf in ("-wal", "-shm"):
+                try:
+                    os.remove(self.path + suf)
+                except OSError:
+                    pass
+            os.replace(nxt, self.path)
+            for suf in ("-wal", "-shm"):
+                try:
+                    os.remove(nxt + suf)
+                except OSError:
+                    pass
+            raw = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
+            raw.row_factory = sqlite3.Row
+            raw.execute("PRAGMA journal_mode=WAL")
+            raw.execute("PRAGMA synchronous=NORMAL")
+            self.conn = TeeConnection(raw)
+            return prev
 
     def samples_for_nodes(self, nodes):
         nodes = [n for n in (nodes or []) if n]
