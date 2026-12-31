@@ -1156,8 +1156,10 @@ onBeforeUnmount(() => {
         <SettingsDatabaseCard
           v-model:settings="settings"
           :storage="storage"
+          :db-stats="dbStats"
           :saving="saving"
           :load-storage="loadStorage"
+          :load-db-stats="loadDbStats"
           :restart-agent="restartAgent"
           :save-settings="saveSettings"
         />

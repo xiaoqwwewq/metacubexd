@@ -140,6 +140,21 @@ export function ensureSettingsForms(
   if (settings.database.passive_days === undefined) {
     settings.database.passive_days = 14
   }
+  if (settings.database.roll_enabled === undefined) {
+    settings.database.roll_enabled = true
+  }
+  if (settings.database.roll_start_pct === undefined) {
+    settings.database.roll_start_pct = 60
+  }
+  if (settings.database.roll_switch_pct === undefined) {
+    settings.database.roll_switch_pct = 88
+  }
+  if (settings.database.roll_warm_hours === undefined) {
+    settings.database.roll_warm_hours = 2
+  }
+  if (settings.database.roll_cleanup_sec === undefined) {
+    settings.database.roll_cleanup_sec = 600
+  }
   if (!settings.router) settings.router = {}
   if (!settings.router.access) {
     settings.router.access = {
@@ -401,6 +416,11 @@ export function buildSettingsPayload(s: any): Record<string, any> {
       cf_days: Number(s.database?.cf_days ?? 30),
       connection_days: Number(s.database?.connection_days ?? 3),
       passive_days: Number(s.database?.passive_days ?? 14),
+      roll_enabled: s.database?.roll_enabled !== false,
+      roll_start_pct: Number(s.database?.roll_start_pct ?? 60),
+      roll_switch_pct: Number(s.database?.roll_switch_pct ?? 88),
+      roll_warm_hours: Number(s.database?.roll_warm_hours ?? 2),
+      roll_cleanup_sec: Number(s.database?.roll_cleanup_sec ?? 600),
     },
     node_stats: {
       enabled: !!s.node_stats?.enabled,

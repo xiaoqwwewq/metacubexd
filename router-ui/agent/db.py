@@ -1430,6 +1430,19 @@ class DB:
             pass
         return {"state": "idle"}
 
+    def roll_history(self):
+        """Recent rolling-database events, newest first."""
+        try:
+            raw = self.get_meta("db_roll_history")
+            hist = json.loads(raw) if raw else []
+            if not isinstance(hist, list):
+                hist = []
+            out = [dict(x) for x in hist if isinstance(x, dict)]
+            out.reverse()
+            return out[:50]
+        except Exception:
+            return []
+
     def roll_save_state(self, state):
         path = self.roll_sidecar_path()
         tmp = path + ".tmp"

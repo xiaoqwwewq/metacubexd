@@ -856,6 +856,7 @@ def make_handler(engine, static_dir):
                         "limits": engine.cfg.data.get("database"),
                         "last_prune": last_prune,
                         "roll": engine.roll_status(),
+                        "roll_history": engine.db.roll_history(),
                     }
                 )
 
